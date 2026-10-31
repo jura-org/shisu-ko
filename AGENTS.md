@@ -72,7 +72,10 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   (any port; the pinned loopback host permissions carry none) and falls back to `:8780`. The token
   (`jct_…`, from `POST /v1/clients/request` and its poll, kept in storage.local under
   `juracoreAccess`) and the request's secret never reach the content script or the popup
-  (`publicAccess()`). A 401 drops the token and asks again; a deny, a request nobody answered or a
+  (`publicAccess()`). The token goes only to a server that proved itself (`proveServer()`: `GET
+  /v1/proof` with the grant id kept from the approval and a fresh nonce, no token; the MAC checked
+  with WebCrypto in constant time against the port connected to; held until a request fails to
+  connect), else nothing is sent and the tab and popup say "JuraCore could not be verified". A 401 drops the token and asks again; a deny, a request nobody answered or a
   429 is asked again only from the popup's "Ask again". `/v1/info`'s `contract` must be `1.x` and a
   feature runs only on an advertised capability and a granted scope (`gate()`); a missing one is said,
   never guessed around. Request bodies are rebuilt from the contract's keys (`mineBody()`,

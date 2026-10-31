@@ -133,3 +133,17 @@ Chromium 156 on a Japanese news video: 27 transcript lines, 10 `shisuko-word` sp
 程度, 先ほど, 攻撃) and two were forms the matcher derives (評価して from 評価, いただきたいんです
 from いただく). A line read `<span learned>かなり</span>広い<span learned>範囲</span>に…`:
 the rest stayed plain text. The screenshot shows them in the learned colour in the transcript.
+
+## Proving the server (2026-10-31, JuraCore dev d0774da)
+
+The bundle as built, a throwaway data dir, Anki at a dead port. Chromium 156 through Playwright,
+a watch page served by the harness, its video JuraCore's to fetch.
+
+| Step | Result |
+|---|---|
+| Approve | the proof passed; popup *JuraCore online*; the tab's sync went through ("Fetching audio…") |
+| Stop the daemon | tab "JuraCore is not running…", popup *JuraCore offline* |
+| A Python squatter on 8780, answering `/v1/info` like JuraCore and `/v1/proof` with a MAC it cannot make | popup *JuraCore not verified*, tab "Shisu-ko: JuraCore could not be verified"; in 12 s it saw 24 requests (6 `/v1/info`, 18 `/v1/proof`), **none with an Authorization header** |
+| Start the daemon again | proved anew, popup *JuraCore online*, the tab back to "Transcribing…" |
+
+The extension has no events socket yet, so "prove before opening it" has nothing to guard today.
