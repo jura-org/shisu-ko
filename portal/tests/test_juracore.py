@@ -326,6 +326,11 @@ def test_the_portals_own_template_is_saved_to_juracore(tmp_path, core):
         "tags": ["shisu-ko-portal", "phone"], "audio": {"format": "mp3", "pad_ms": 0}}
     assert info["mining"] == {"template": "shisu-ko-portal"} and info["decks"] == ["Mining", "日本語"]
     assert services.info()["card"] == {"template": "shisu-ko-portal", "deck": "Mining", "note_type": "Lapis"}
+    # A JuraCore without the deck list leaves the deck to be typed, and is not asked.
+    fake.capabilities.remove("anki.decks")
+    services.core.refresh_info(force=True)
+    asked = len(fake.sent("GET", "/v1/anki/decks"))
+    assert services.card_info()["decks"] is None and len(fake.sent("GET", "/v1/anki/decks")) == asked
 
 
 def test_a_template_anki_cannot_hold_is_refused_by_name(tmp_path, core):

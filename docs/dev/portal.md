@@ -663,8 +663,8 @@ What the portal needs from JuraCore that API v1 1.0 does not give, and what this
   (`modelNames`, `modelFieldNames`), so the setup takes them typed, and the portal's old field
   guesses (`guess_fields()`) went with the portal's AnkiConnect calls. A
   `GET /v1/anki/note-types` → `{note_types: [{name, fields}]}` would give the setup pickers and
-  seed onboarding's suggestion (mining.md). `GET /v1/anki/decks` is read when JuraCore has it; it
-  is not in the 1.0 contract and has no capability of its own.
+  seed onboarding's suggestion (mining.md). `GET /v1/anki/decks` (`{decks, automatic}`) is read
+  when JuraCore advertises `anki.decks`; neither is in the 1.0 contract file yet.
 - **The duplicate scope and per-mine tags.** JuraCore checks duplicates in the deck; the portal's
   `duplicate_scope` and its per-mine extra tags have no field in a template or `create`.
 - **words.js** is still served from this checkout (`WORDS_JS`); the plan wants it as an explicit,
@@ -672,5 +672,11 @@ What the portal needs from JuraCore that API v1 1.0 does not give, and what this
 - **The launchers** still run the old server's Python environment (`~/.shisu-ko/venv`) for yt-dlp,
   and the YouTube cookies (for `--watch-history` and a signed-in stream) still come from the old
   server's `config.json`.
-- **Unverified:** a real JuraCore daemon (the tests and the browser check use the fake), and a real
-  phone.
+- **Checked against a real JuraCore** (a build of the integration branch, 2026-10-31, on a port and
+  data folder of its own, with no inference engine and Anki pointed at a closed port): the access
+  request ("a program on this computer"), Always allow, Allow once, a revocation (the next request
+  is 401 and the portal asks again at once), a deny and its one-minute backoff before Ask again
+  goes through, a session opened (`model: default`, `words: true`, no unknown field refused),
+  synced by cursor and closed, the deck's `no_deck`, "no transcription engine" said, the template
+  save refused as `anki_unavailable`, and no template, no mine. **Unverified:** transcription and
+  cues from a real JuraCore, a card created through it into a real Anki, and a real phone.

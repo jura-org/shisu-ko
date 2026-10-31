@@ -23,7 +23,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SCOPES = {"transcribe", "media", "anki.read", "anki.write", "models", "settings"}
-ALL_CAPABILITIES = ["clients", "sessions", "sources.youtube", "transcription", "deck", "anki.status",
+ALL_CAPABILITIES = ["clients", "sessions", "sources.youtube", "transcription", "deck", "anki.status", "anki.decks",
                     "anki.templates", "mining.create", "mining.attach", "media.clip", "media.frame"]
 RESULT = "youtube_dQw4w9WgXcQ.0123456789abcdef"
 

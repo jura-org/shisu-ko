@@ -740,7 +740,7 @@ class Core:
             log.warning("waiting for JuraCore access: allow \"%s\" in JuraCore, or run "
                         "`juracore clients approve %s --always`", CORE_NAME, pending["id"])
         elif state == "denied":
-            log.warning("JuraCore refused the portal access; ask again from the page (Settings), or restart the portal")
+            log.warning("JuraCore refused the portal access; ask again from the page's home screen, or restart the portal")
         elif state == "error":
             log.error("JuraCore refused the access request: %s", self.error)
 
@@ -775,6 +775,7 @@ class Core:
                 wait = exc.retry_after if isinstance(exc.retry_after, (int, float)) else 60
                 with self.lock:
                     self.ask_after = self.clock() + wait
+                log.warning("JuraCore asks the portal to wait %.0f s before asking for access again", wait)
                 return
             if exc.status == 400:
                 with self.lock:
@@ -1395,14 +1396,15 @@ class Services:
         except CoreError as exc:
             out["error"] = str(exc)
             return out
-        try:
-            # Not in the 1.0 contract yet: a JuraCore without it leaves the deck to be typed.
-            _, answer = self.core.call("GET", "/v1/anki/decks", timeout=10)
-            decks = (answer or {}).get("decks")
-            if isinstance(decks, list):
-                out["decks"] = sorted(d for d in decks if isinstance(d, str))
-        except CoreError as exc:
-            log.info("JuraCore's deck list: %s", exc)
+        if self.core.has("anki.decks"):
+            # Newer than the 1.0 contract: a JuraCore without it leaves the deck to be typed.
+            try:
+                _, answer = self.core.call("GET", "/v1/anki/decks", timeout=10)
+                decks = (answer or {}).get("decks")
+                if isinstance(decks, list):
+                    out["decks"] = sorted(d for d in decks if isinstance(d, str))
+            except CoreError as exc:
+                log.info("JuraCore's deck list: %s", exc)
         return out
 
     def save_card(self, body: dict) -> dict:
