@@ -44,28 +44,142 @@ from pathlib import Path
 #
 # A mined word becomes a card through JuraCore (POST /v1/mine, kind create) from a card template:
 # a deck, a note type, and which field holds each role (word, reading, sentence, sentence audio,
-# picture, meaning, source). JuraCore stores the templates and validates them against Anki; the
-# portal remembers which one it mines with (`mining` in portal-state.json), and may edit one of
-# its own, PORTAL_TEMPLATE. ~/.shisu-ko/portal.json, when present, fixes any of MINING_KEYS (a
-# hand-written choice that the page cannot change). There is no built-in layout: until a template
-# is chosen, the page asks for one.
+# picture, meaning, source). JuraCore stores the templates, validates them against Anki and fills
+# the roles. The portal's own template (PORTAL_TEMPLATE) is set up in the page as a layout, one
+# template string per field of the note type, as the portal always wrote them: a field holding
+# exactly a role's marker becomes that role, and every other field is rendered here, through the
+# Yomitan API, and sent with the mine as `create.fields`. `mining` in portal-state.json keeps the
+# choice; ~/.shisu-ko/portal.json, when present, fixes any of MINING_KEYS (a hand-written choice
+# that the page cannot change). There is no built-in layout: until a template is chosen, the page
+# asks for one.
 
-MINING_KEYS = ("template", "default_gloss_dictionary")
+MINING_KEYS = ("template", "default_gloss_dictionary", "layout")
 PORTAL_TEMPLATE = "shisu-ko-portal"
 TEMPLATE_ID_RE = re.compile(r"^[a-z0-9_-]{1,40}$")
-# The roles of a v1 card template (api/openapi.yaml, CardTemplate), in the order the setup shows them.
+# The roles of a v1 card template (api/openapi.yaml, CardTemplate).
 TEMPLATE_ROLES = ("word", "reading", "sentence", "sentence_audio", "picture", "meaning", "source")
 FIELD_NAME_RE = re.compile(r'^[^\x00-\x1f\x7f"{}:<>]{1,64}$')
 TAG_RE = re.compile(r"^[^\s\x00-\x1f]{1,60}$")
+EXTRA_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")  # the page's per-mine tags (portal.extraTags)
 TEMPLATE_TAGS = ["shisu-ko-portal"]
+DUPLICATE_SCOPES = ("deck", "collection")
 # The clip of exactly the line, as the portal always cut it: no padding.
 TEMPLATE_AUDIO = {"format": "mp3", "pad_ms": 0}
+CREATE_FIELDS_MAX = 32  # the contract's maxProperties
+CREATE_FIELD_CHARS = 32768
+LAYOUT_TEMPLATE_CHARS = 500
+
+# The portal's own markers, filled by the portal (or, for a role, by JuraCore) rather than by Yomitan.
+PORTAL_MARKERS = {"popup-selection-text", "cloze-prefix", "cloze-body", "cloze-suffix",
+                  "portal-sentence", "portal-picture", "portal-sentence-audio"}
+SENTENCE_CLOZE = "{cloze-prefix}<b>{cloze-body}</b>{cloze-suffix}"
+# What the setup screen offers for a field, besides Yomitan's markers and "empty".
+PORTAL_SOURCES = {
+    "sentence-cloze": {"label": "Sentence, word in bold", "template": SENTENCE_CLOZE},
+    "sentence": {"label": "Sentence", "template": "{portal-sentence}"},
+    "picture": {"label": "Picture of the video", "template": "{portal-picture}"},
+    "sentence-audio": {"label": "Sentence audio", "template": "{portal-sentence-audio}"},
+    "definition": {"label": "Selected definition", "template": "{popup-selection-text}"},
+}
+# A field holding exactly one of these is that role of JuraCore's template. {expression} and
+# {reading} are Yomitan's markers, and JuraCore writes the same word and reading the portal sends.
+ROLE_OF = {"{expression}": "word", "{reading}": "reading", SENTENCE_CLOZE: "sentence",
+           "{portal-sentence}": "sentence", "{portal-sentence-audio}": "sentence_audio",
+           "{portal-picture}": "picture", "{popup-selection-text}": "meaning"}
+# Markers the portal cannot fill outside a role: media a field would reference but nobody stores
+# (JuraCore stores only the media it makes; the portal never writes to Anki).
+UNSTORABLE_MARKERS = {"audio", "portal-picture", "portal-sentence-audio"}
+# Yomitan's own markers (the ones its Anki settings offer for terms) shown in the setup screen.
+YOMITAN_MARKERS = [
+    "expression", "reading", "furigana", "furigana-plain", "glossary", "glossary-brief",
+    "glossary-no-dictionary", "glossary-first", "glossary-first-brief", "glossary-first-no-dictionary",
+    "audio", "pitch-accents", "pitch-accent-graphs", "pitch-accent-positions", "pitch-accent-categories",
+    "frequencies", "frequency-harmonic-rank", "frequency-average-rank", "part-of-speech", "conjugation",
+    "phonetic-transcriptions", "tags", "dictionary", "url",
+]
+
+# Field-name guesses for a note type the page has not seen: (pattern, template), first match wins.
+# Names are compared lower-cased with spaces, dashes and underscores removed. The extension's own
+# defaults, "Picture" and "SentenceAudio", come first, so both tools fill the same fields.
+FIELD_GUESSES = [
+    (r"sentenceaudio|sentaudio|audiosentence|sentencesound|例文音声|文音声", "{portal-sentence-audio}"),
+    (r"picture|image|screenshot|photo|snapshot|bild|imagen|画像|写真|スクショ", "{portal-picture}"),
+    (r"sentencefurigana|sentencereading", ""),
+    (r"sentence|context|example|satz|frase|phrase|例文|文", SENTENCE_CLOZE),
+    (r"wordaudio|termaudio|vocabaudio|^audio$|^sound$|pronunciation|発音|音声", "{audio}"),
+    (r"furigana|ふりがな|振り仮名", "{furigana}"),
+    (r"reading|kana|yomi|pronunciationtext|読み|よみ", "{reading}"),
+    (r"pitchaccentgraph|pitchgraph|graph", "{pitch-accent-graphs}"),
+    (r"pitchaccentposition|pitchposition|pitchnumber", "{pitch-accent-positions}"),
+    (r"pitch|accent|アクセント", "{pitch-accents}"),
+    (r"freq|frequency|rank|頻度", "{frequency-harmonic-rank}"),
+    (r"selected|chosen|picked|mydefinition", "{popup-selection-text}"),
+    (r"^back$|def$|definition|glossary|meaning|bedeutung|significado|signification|意味|定義|translation|english", "{glossary}"),
+    (r"^(word|expression|term|vocab|vocabulary|target|front|kanji|headword|lemma|wort|palabra|mot|単語|語)$", "{expression}"),
+    (r"word|expression|term|vocab", "{expression}"),
+]
+
+
+def guess_fields(names: list[str]) -> dict[str, str]:
+    """A first layout for a note type's fields (JuraCore's GET /v1/anki/note-types); whatever
+    matches nothing stays empty. It seeds the setup screen and never decides without the viewer.
+    The first field, which Anki's duplicate check compares, gets the word when nothing else did."""
+    out = {}
+    for name in names:
+        key = re.sub(r"[\s_\-]+", "", name).lower()
+        out[name] = next((tpl for pattern, tpl in FIELD_GUESSES if re.search(pattern, key)), "")
+    if names and not out[names[0]] and "{expression}" not in out.values():
+        out[names[0]] = "{expression}"
+    return out
+
+
+def render_template(template: str, values: dict) -> str:
+    return re.sub(r"\{([a-z0-9-]+)\}", lambda m: values.get(m.group(1), ""), template)
+
+
+def template_markers(fields: dict) -> set[str]:
+    found = set()
+    for template in fields.values():
+        found.update(re.findall(r"\{([a-z0-9-]+)\}", template))
+    return found
+
+
+def split_layout(layout: dict) -> tuple[dict, dict, bool]:
+    """A layout (field -> template string, in the note type's order) as JuraCore sees it:
+    (roles: role -> field, extras: field -> template the portal renders, bold: whether the sentence
+    field bolds the word). The first field holding exactly a role's marker takes the role; any
+    other non-empty field is an extra."""
+    roles, extras, bold = {}, {}, False
+    for name, template in layout.items():
+        template = template.strip()
+        role = ROLE_OF.get(template)
+        if role and role not in roles:
+            roles[role] = name
+            if role == "sentence":
+                bold = template == SENTENCE_CLOZE
+        elif template:
+            extras[name] = template
+    return roles, extras, bold
+
+
+def validate_layout(layout) -> dict:
+    if not (isinstance(layout, dict) and layout and len(layout) <= 64):
+        raise ValueError("layout: an object of field name to template")
+    for name, template in layout.items():
+        if not (isinstance(name, str) and FIELD_NAME_RE.match(name)):
+            raise ValueError(f"bad field name {name!r}")
+        if not (isinstance(template, str) and len(template) <= LAYOUT_TEMPLATE_CHARS):
+            raise ValueError(f"bad template for {name!r}")
+    if "sentence" not in split_layout(layout)[0]:
+        raise ValueError("a card needs a field for the sentence")
+    return dict(layout)
 
 
 def validate_mining(data, partial: bool = False) -> dict:
-    """The portal's mining choice, checked: which JuraCore template it mines with, and the
-    dictionary whose first gloss is a card's meaning when none is picked. Unknown keys are
-    refused, so a typo in portal.json is an error at start. `partial` allows missing keys."""
+    """The portal's mining choice, checked: which JuraCore template it mines with, the layout of
+    its own template, and the dictionary whose first gloss is a card's meaning when none is picked.
+    Unknown keys are refused, so a typo in portal.json is an error at start. `partial` allows
+    missing keys."""
     if not isinstance(data, dict):
         raise ValueError("the mining setup must be a JSON object")
     out = {}
@@ -73,10 +187,11 @@ def validate_mining(data, partial: bool = False) -> dict:
         if key not in MINING_KEYS:
             raise ValueError(f"unknown key {key!r} (known: {', '.join(MINING_KEYS)})")
         if key == "template":
-            ok = isinstance(value, str) and bool(TEMPLATE_ID_RE.match(value))
-        else:
-            ok = isinstance(value, str) and len(value) <= 200
-        if not ok:
+            if not (isinstance(value, str) and TEMPLATE_ID_RE.match(value)):
+                raise ValueError(f"bad value for {key!r}")
+        elif key == "layout":
+            value = validate_layout(value)
+        elif not (isinstance(value, str) and len(value) <= 200):
             raise ValueError(f"bad value for {key!r}")
         out[key] = value
     if not partial and "template" not in out:
@@ -84,38 +199,56 @@ def validate_mining(data, partial: bool = False) -> dict:
     return out
 
 
-def template_body(body: dict) -> dict:
-    """The portal's own card template (PORTAL_TEMPLATE) from the setup page, as JuraCore's
-    CardTemplate: only the contract's keys, every value checked. JuraCore checks the deck, the
-    note type and the field names against Anki when it saves the template."""
+def template_body(body: dict) -> tuple[dict, dict]:
+    """The portal's own card template from the setup page: (JuraCore's CardTemplate, with only
+    the contract's keys and every value checked; the layout the portal keeps). JuraCore checks the
+    deck, the note type and the field names against Anki when it saves the template."""
     deck, note_type = body.get("deck"), body.get("note_type")
     for key, value in (("deck", deck), ("note_type", note_type)):
         if not (isinstance(value, str) and value.strip() and len(value) <= 200):
             raise ValueError(f"{key}: a name of 1-200 characters")
-    fields = body.get("fields")
-    if not isinstance(fields, dict):
-        raise ValueError("fields: an object of role to field name")
-    roles = {}
-    for role, name in fields.items():
-        if role not in TEMPLATE_ROLES:
-            raise ValueError(f"unknown role {role!r} (known: {', '.join(TEMPLATE_ROLES)})")
-        if name in ("", None):
-            continue
-        if not (isinstance(name, str) and FIELD_NAME_RE.match(name)):
-            raise ValueError(f"bad field name for {role}")
-        roles[role] = name
-    if "sentence" not in roles:
-        raise ValueError("a card template needs a sentence field")
+    layout = validate_layout(body.get("layout"))
     tags = body.get("tags", TEMPLATE_TAGS)
     if not (isinstance(tags, list) and len(tags) <= 20 and all(isinstance(t, str) and TAG_RE.match(t) for t in tags)):
         raise ValueError("tags: up to 20 words without spaces")
-    return {"id": PORTAL_TEMPLATE, "name": "Shisu-ko portal", "deck": deck.strip(), "note_type": note_type.strip(),
-            "fields": roles, "tags": list(tags), "audio": dict(TEMPLATE_AUDIO)}
+    scope = body.get("duplicate_scope", "deck")
+    if scope not in DUPLICATE_SCOPES:
+        raise ValueError("duplicate_scope: deck or collection")
+    card = {"id": PORTAL_TEMPLATE, "name": "Shisu-ko portal", "deck": deck.strip(), "note_type": note_type.strip(),
+            "fields": split_layout(layout)[0], "tags": list(tags), "audio": dict(TEMPLATE_AUDIO),
+            "duplicate_scope": scope}
+    return card, layout
+
+
+def utf16_span(text: str, span) -> list[int] | None:
+    """The page's span of the word in the line, [start, end) in UTF-16 code units (JavaScript's
+    own), checked: inside the text, not empty, cutting no character in half. None otherwise."""
+    try:
+        start, end = int(span[0]), int(span[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    units = text.encode("utf-16-le", "surrogatepass")
+    if not 0 <= start < end <= len(units) // 2:
+        return None
+    try:
+        for a, b in ((0, start), (start, end)):
+            units[a * 2:b * 2].decode("utf-16-le")
+    except UnicodeDecodeError:
+        return None
+    return [start, end]
+
+
+def build_cloze(text: str, span: list[int]) -> tuple[str, str, str]:
+    """The sentence split around the word, each part HTML-escaped, for a field the portal renders."""
+    units = text.encode("utf-16-le", "surrogatepass")
+    parts = [units[a * 2:b * 2].decode("utf-16-le") for a, b in ((0, span[0]), span, (span[1], len(units) // 2))]
+    return tuple(html.escape(part, quote=False) for part in parts)
 
 
 # portal.json keys that no longer mean anything: accepted, warned about once at start, ignored.
 # auto_sync switched the portal's own Anki sync (0.20.0, 0.21.0); the card keys described a note
-# the portal wrote itself through AnkiConnect, before JuraCore's card templates.
+# the portal wrote itself through AnkiConnect, before JuraCore's card templates (`layout` holds
+# what `fields` did, for the portal's own template).
 RETIRED_KEYS = ("auto_sync", "deck", "note_model", "tags", "duplicate_scope", "fields", "first_field",
                 "sentence_field")
 
@@ -1381,45 +1514,121 @@ class Services:
             create["meaning"] = definition
         if body.get("force") is True:
             create["force"] = True
+        # The portal's own template: the fields no role fills are rendered here, and the sentence
+        # bolds the word only when its field asks for it. Any other template bolds it.
+        layout = self.mining().get("layout") if template == PORTAL_TEMPLATE else None
+        _, extras, bold = split_layout(layout) if layout else ({}, {}, True)
+        span = utf16_span(text, body.get("span") or [])
+        if bold and span:
+            create["highlight"] = span
+        tags = [t for t in body.get("extra_tags") or [] if isinstance(t, str) and EXTRA_TAG_RE.match(t)][:3]
+        if tags:
+            create["tags"] = tags
+        if extras:
+            fields = self.render_extras(extras, term, reading, text, span, definition)
+            if fields:
+                create["fields"] = fields
         return {"operation_id": job, "kind": "create",
                 "selection": {"source": f"youtube:{video_id}", "range": [start, end], "text": text[:2000], "cue": ref},
                 "create": create}
+
+    def render_extras(self, extras: dict, term: str, reading: str, text: str, span, definition: str) -> dict:
+        """The fields of the portal's own template that no role fills, as HTML: Yomitan's markers
+        through the Yomitan API (with Yomitan's current profile, as the portal always rendered
+        them), the portal's own from the line. Media nobody stores (Yomitan's word audio, a
+        picture or clip outside its role) renders empty: JuraCore stores only the media it makes,
+        and the portal never writes to Anki."""
+        values = {"popup-selection-text": html.escape(definition, quote=False),
+                  "portal-sentence": html.escape(text, quote=False)}
+        prefix, body_, suffix = build_cloze(text, span) if span else (html.escape(text, quote=False), "", "")
+        values.update({"cloze-prefix": prefix, "cloze-body": body_, "cloze-suffix": suffix})
+        wanted = template_markers(extras) - PORTAL_MARKERS - UNSTORABLE_MARKERS
+        dictionary_media = []
+        if wanted:
+            found = self.anki_fields(term, reading, wanted)
+            values.update({k: v for k, v in found["fields"].items() if isinstance(v, str)})
+            dictionary_media = [m.get("ankiFilename") for m in found["dictionaryMedia"] if m.get("ankiFilename")]
+        for marker in UNSTORABLE_MARKERS:
+            values[marker] = ""
+        out = {}
+        for name, template in list(extras.items())[:CREATE_FIELDS_MAX]:
+            value = render_template(template, values)[:CREATE_FIELD_CHARS]
+            if value:
+                out[name] = value
+                if any(f in value for f in dictionary_media):
+                    log.info("field %s names a dictionary image the portal cannot store in Anki", name)
+        return out
+
+    def anki_fields(self, term: str, reading: str, markers) -> dict:
+        """Yomitan's rendered card fields for the entry with this headword and reading."""
+        markers = sorted(set(markers) | {"expression", "reading"})
+        entries = yomitan("termEntries", {"term": term}).get("dictionaryEntries", [])
+        index = 0
+        for i, entry in enumerate(entries[:20]):
+            head = (entry.get("headwords") or [{}])[0]
+            if head.get("term") == term and (not reading or head.get("reading") == reading):
+                index = i
+                break
+        result = yomitan("ankiFields", {"text": term, "type": "term", "markers": markers,
+                                        "maxEntries": index + 1, "includeMedia": True}, timeout=45)
+        fields = result.get("fields") or []
+        if not fields:
+            raise UpstreamError(f"Yomitan found no entry for {term}", 404)
+        chosen = fields[-1]
+        for f in fields:
+            if f.get("expression") == term and (not reading or f.get("reading") == reading):
+                chosen = f
+                break
+        return {"fields": chosen, "dictionaryMedia": result.get("dictionaryMedia") or []}
 
     def card_info(self) -> dict:
         """Settings > Anki: the choice in force, JuraCore's templates, its decks, and what is fixed."""
         out = {"ok": True, "mining": self.mining(), "saved": self.state.mining(),
                "overrides": sorted(self.mining_file or {}), "override_file": str(self.args.config),
-               "roles": list(TEMPLATE_ROLES), "own": PORTAL_TEMPLATE, "tags": TEMPLATE_TAGS,
-               "templates": [], "decks": None, "error": None}
+               "own": PORTAL_TEMPLATE, "tags": TEMPLATE_TAGS, "scopes": list(DUPLICATE_SCOPES),
+               "sources": PORTAL_SOURCES, "markers": YOMITAN_MARKERS,
+               "templates": [], "decks": None, "note_types": None, "error": None}
         try:
             out["templates"] = self.templates(fresh=True)
         except CoreError as exc:
             out["error"] = str(exc)
             return out
+        # The pickers: Anki's decks, and its note types with their fields, each with a first guess.
         if self.core.has("anki.decks"):
-            # Newer than the 1.0 contract: a JuraCore without it leaves the deck to be typed.
             try:
                 _, answer = self.core.call("GET", "/v1/anki/decks", timeout=10)
-                decks = (answer or {}).get("decks")
-                if isinstance(decks, list):
-                    out["decks"] = sorted(d for d in decks if isinstance(d, str))
+                out["decks"] = [d for d in (answer or {}).get("decks") or [] if isinstance(d, str)]
             except CoreError as exc:
-                log.info("JuraCore's deck list: %s", exc)
+                out["error"] = str(exc)
+        if self.core.has("anki.note_types"):
+            try:
+                _, answer = self.core.call("GET", "/v1/anki/note-types", timeout=10)
+                out["note_types"] = [
+                    {"name": n["name"], "fields": n["fields"], "guess": guess_fields(n["fields"])}
+                    for n in (answer or {}).get("note_types") or []
+                    if isinstance(n, dict) and isinstance(n.get("name"), str) and isinstance(n.get("fields"), list)]
+            except CoreError as exc:
+                out["error"] = str(exc)
         return out
 
     def save_card(self, body: dict) -> dict:
         """The page's choice: one of JuraCore's templates, or the portal's own, saved to JuraCore
         here (JuraCore checks the deck, the note type and every field against Anki)."""
         locked = set(self.mining_file or {})
-        wanted = validate_mining({k: body[k] for k in MINING_KEYS if k in body and k not in locked}, partial=True)
+        try:
+            wanted = validate_mining({k: body[k] for k in MINING_KEYS if k in body and k not in locked}, partial=True)
+        except ValueError as exc:
+            raise UpstreamError(str(exc), 400) from None
         template = wanted.get("template")
         if template == PORTAL_TEMPLATE and "deck" in body:
             self.core.require("anki.write", "anki.templates")
             try:
-                card = template_body(body)
+                card, layout = template_body(body)
             except ValueError as exc:
                 raise UpstreamError(str(exc), 400) from None
             self.core.call("PUT", f"/v1/anki/templates/{PORTAL_TEMPLATE}", card, timeout=20)
+            if "layout" not in locked:
+                wanted["layout"] = layout
             log.info("card template %s saved: deck %s, note type %s", PORTAL_TEMPLATE, card["deck"], card["note_type"])
         elif template and not any(t["id"] == template for t in self.templates(fresh=True)):
             raise UpstreamError(f"JuraCore has no card template {template!r}", 400)

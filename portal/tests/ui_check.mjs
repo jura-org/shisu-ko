@@ -114,31 +114,35 @@ try {
   check("the access hint goes once JuraCore approves; the card template is what is left", approved);
   await page.screenshot({ path: join(SHOTS, "2-approved-needs-template.png") });
 
-  // 3. The card template: a field Anki lacks is refused by name, then the right one is saved.
+  // 3. The card template: note types and fields picked from JuraCore's lists, each field guessed;
+  // a save while Anki is away is refused with JuraCore's reason, then goes through.
   await page.locator("#setup-list button", { hasText: "Set up Anki" }).tap();
   await page.locator("#anki-own").waitFor({ state: "visible" });
-  const decks = await page.locator("#anki-decks option").evaluateAll((os) => os.map((o) => o.value));
-  check("the deck field suggests JuraCore's decks", decks.join(",") === "Mining,日本語", decks.join(","));
-  await page.fill("#anki-deck", "Mining");
-  await page.fill("#anki-note-type", "Lapis");
-  await page.fill('#anki-fields input[data-role="sentence"]', "Satz");
+  const decks = await page.locator("#anki-deck option").evaluateAll((os) => os.map((o) => o.value));
+  check("the deck picker lists JuraCore's decks", decks.join(",") === "Mining,日本語", decks.join(","));
+  await page.selectOption("#anki-note-type", "Lapis");
+  const guesses = await page.locator("#anki-fields select").evaluateAll((ss) => Object.fromEntries(ss.map((s) => [s.dataset.field, s.value])));
+  check("each field of the note type is guessed", guesses.Sentence === "{cloze-prefix}<b>{cloze-body}</b>{cloze-suffix}"
+    && guesses.Glossary === "{glossary}" && guesses.Picture === "{portal-picture}" && guesses.Audio === "{audio}", JSON.stringify(guesses));
+  await page.waitForTimeout(600); // the sheet's slide in
+  await page.evaluate(() => { document.querySelector("#anki-sheet .sheet-scroll").scrollTop = 0; });
+  await page.screenshot({ path: join(SHOTS, "3b-template-filled.png"), scale: "css" });
+  await fake("/_fake/anki?down=1", "POST");
   await page.locator("#anki-save").tap();
   const refused = await until(async () => {
     const text = await page.locator("#anki-message").innerText();
-    return /Satz/.test(text) && text;
+    return /AnkiConnect/.test(text) && text;
   });
-  check("a field the note type lacks is refused, named", refused, refused || "");
+  check("a save while Anki is away is refused, with JuraCore's reason", refused, refused || "");
   await page.screenshot({ path: join(SHOTS, "3-template-refused.png") });
-  for (const [role, field] of [["word", "Word"], ["reading", "Reading"], ["sentence", "Sentence"], ["sentence_audio", "SentenceAudio"],
-    ["picture", "Picture"], ["meaning", "Meaning"]]) await page.fill(`#anki-fields input[data-role="${role}"]`, field);
-  await page.evaluate(() => { document.querySelector("#anki-sheet .sheet-scroll").scrollTop = 0; });
-  await page.screenshot({ path: join(SHOTS, "3b-template-filled.png"), scale: "css" });
+  await fake("/_fake/anki?down=0", "POST");
   await page.locator("#anki-save").tap();
   const saved = await until(async () => (await page.locator("#toasts").innerText()).includes("Anki setup saved"));
   const state = await fake("/_fake/state");
   const template = state.templates["shisu-ko-portal"];
-  check("the template is saved to JuraCore with the roles typed", saved && template && template.fields.sentence === "Sentence"
-    && template.fields.picture === "Picture" && template.deck === "Mining", JSON.stringify(template && template.fields));
+  check("the template is saved to JuraCore with the roles the fields hold", saved && template && template.fields.sentence === "Sentence"
+    && template.fields.picture === "Picture" && template.fields.word === "Word" && !template.fields.meaning
+    && template.deck === "Mining" && template.note_type === "Lapis", JSON.stringify(template && template.fields));
   // What is left is the machine's own (yt-dlp, when the Python running the portal lacks it).
   const hintsGone = await until(async () => {
     const hidden = await page.locator("#setup-hints").isHidden();
@@ -174,6 +178,10 @@ try {
   check("the mine is one create naming the cue, its result and revision", mine && mine.kind === "create"
     && mine.create.template === "shisu-ko-portal" && mine.create.word === "領域" && mine.selection.cue
     && mine.selection.cue.revision === 1 && mine.selection.text === "領域まで行きましょう", JSON.stringify(mine && mine.selection));
+  const extra = mine && mine.create.fields;
+  check("fields no role fills go along, rendered by Yomitan, word audio left out", extra && extra.Glossary === "<span>glossary of 領域</span>"
+    && extra.PitchAccent === "<span>pitch-accents of 領域</span>" && !("Audio" in extra), JSON.stringify(extra));
+  check("the word is bolded by its span", mine && JSON.stringify(mine.create.highlight) === "[0,2]", JSON.stringify(mine && mine.create.highlight));
   check("one card, however the answer travelled", after.notes.length === 1, String(after.notes.length));
   await page.waitForTimeout(400);
   await page.screenshot({ path: join(SHOTS, "6-mined.png") });

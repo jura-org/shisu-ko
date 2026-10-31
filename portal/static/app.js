@@ -2445,10 +2445,12 @@
       session: state.session,
       cue_id: s.cue.id, // the portal names JuraCore's cue and its revision from it
       cue: { start: s.cue.start, end: s.cue.end, text: s.cue.text },
+      span: [...s.span], // JuraCore bolds the word here in the sentence (`highlight`)
       term: entry.term,
       reading: entry.reading,
       definition: s.def || entry.gloss || "",
       force: state.inDeck.get(entry.term) === true,
+      extra_tags: readJson("portal.extraTags", []),
       // One id per mine, JuraCore's operation id: a retry of it (a lost answer) is answered with
       // the first outcome, never a second card.
       job_id: newJobId(),
@@ -2936,10 +2938,6 @@
 
   // ---- Settings > Anki: the JuraCore card template a mine creates its card from
 
-  // The roles of a card template, in the order shown, with their names on the page.
-  const ROLES = [["word", "roleWord"], ["reading", "roleReading"], ["sentence", "roleSentence"],
-    ["sentence_audio", "roleSentenceAudio"], ["picture", "rolePicture"], ["meaning", "roleMeaning"], ["source", "roleSource"]];
-
   let ankiBound = false;
   function bindAnkiSetup() {
     if (ankiBound) return;
@@ -2948,6 +2946,7 @@
     $("anki-sheet").querySelector(".sheet-close").addEventListener("click", closeAnkiSetup);
     makeDraggable($("anki-sheet"), $("anki-sheet").querySelector(".sheet-scroll"), closeAnkiSetup);
     $("anki-template").addEventListener("change", renderTemplateChoice);
+    $("anki-note-type").addEventListener("change", () => renderFieldRows($("anki-note-type").value, null));
     $("anki-save").addEventListener("click", saveAnkiSetup);
     // JuraCore's refusal stays until the viewer changes something.
     $("anki-own").addEventListener("input", () => { if ($("anki-message").dataset.error) ankiMessage(""); });
@@ -2973,7 +2972,7 @@
     $("anki-chosen").hidden = true;
     const res = await getJSON("/api/card").catch(() => null);
     const info = res && res.status === 200 && res.data && res.data.ok ? res.data : null;
-    if (!info || info.error) {
+    if (!info || (info.error && !info.templates.length && !info.note_types)) {
       ankiMessage((info && info.error) || (res && res.data && res.data.error) || S.ankiLoadFailed);
       return;
     }
@@ -2993,17 +2992,11 @@
     const locked = info.overrides || [];
     select.disabled = locked.includes("template");
     ankiMessage(locked.length ? S.ankiOverride(locked.join(", "), info.override_file) : "");
-    const decks = $("anki-decks");
-    decks.replaceChildren(...(info.decks || []).map((d) => {
-      const o = document.createElement("option");
-      o.value = d;
-      return o;
-    }));
     renderTemplateChoice();
   }
 
-  // The portal's own template is edited here, a role to a field name each; any other is JuraCore's,
-  // shown as it is.
+  // The portal's own template is edited here, a template string per field of the note type, as the
+  // portal always set its cards up; any other is JuraCore's, shown as it is.
   function renderTemplateChoice() {
     const info = state.cardSetup;
     const id = $("anki-template").value;
@@ -3011,33 +3004,91 @@
     const own = id === info.own;
     $("anki-own").hidden = !own;
     $("anki-chosen").hidden = own;
-    if (own) {
-      $("anki-deck").value = (template && template.deck) || "";
-      $("anki-note-type").value = (template && template.note_type) || "";
-      $("anki-tags").value = ((template && template.tags) || info.tags).join(" ");
-      const box = $("anki-fields");
-      box.replaceChildren(...ROLES.map(([role, label]) => {
-        const row = document.createElement("label");
-        row.className = "row-item";
-        const name = document.createElement("span");
-        name.className = "field-name";
-        name.textContent = S[label];
-        const input = document.createElement("input");
-        input.className = "select";
-        input.dataset.role = role;
-        input.autocomplete = "off";
-        input.spellcheck = false;
-        input.placeholder = role === "sentence" ? S.roleSentence : S.fieldUnused;
-        input.value = (template && template.fields && template.fields[role]) || "";
-        row.append(name, input);
-        return row;
-      }));
-    } else if (template) {
-      $("anki-chosen-summary").textContent = S.templateSummary(template);
-      const filled = ROLES.filter(([role]) => template.fields && template.fields[role]).map(([role, label]) => `${S[label]} → ${template.fields[role]}`);
-      $("anki-chosen-fields").textContent = S.templateFields(filled.join(", "));
-    }
     $("anki-save").disabled = false;
+    if (!own) {
+      if (template) {
+        $("anki-chosen-summary").textContent = S.templateSummary(template);
+        $("anki-chosen-fields").textContent = S.templateFields(Object.values(template.fields || {}).join(", "));
+      }
+      return;
+    }
+    const locked = info.overrides || [];
+    if (!info.note_types) {
+      // Without JuraCore's note types there is nothing to pick a field from.
+      ankiMessage(info.error || S.noNoteTypes);
+      $("anki-own").hidden = true;
+      $("anki-save").disabled = true;
+      return;
+    }
+    const decks = info.decks || [];
+    const deck = (template && template.deck) || decks.find((d) => d !== "Default") || decks[0] || "";
+    fillSelect($("anki-deck"), decks.includes(deck) || !deck ? decks : [deck, ...decks], deck);
+    const names = info.note_types.map((n) => n.name);
+    const noteType = template && names.includes(template.note_type) ? template.note_type : names[0];
+    fillSelect($("anki-note-type"), names, noteType);
+    $("anki-tags").value = ((template && template.tags) || info.tags).join(" ");
+    $("anki-scope").value = (template && template.duplicate_scope) || "deck";
+    $("anki-fields").dataset.locked = locked.includes("layout") ? "1" : "";
+    renderFieldRows(noteType, template && template.note_type === noteType ? info.mining.layout : null);
+  }
+
+  function fillSelect(select, values, chosen) {
+    select.replaceChildren(...values.map((v) => {
+      const o = document.createElement("option");
+      o.value = v;
+      o.textContent = v;
+      o.selected = v === chosen;
+      return o;
+    }));
+  }
+
+  // One select per field: empty, the portal's own sources, Yomitan's markers, or a custom template.
+  // A field holding a role's marker is that role of JuraCore's template; the rest are rendered by
+  // the portal through the Yomitan API at each mine.
+  function renderFieldRows(noteType, existing) {
+    const info = state.cardSetup;
+    const type = info.note_types.find((n) => n.name === noteType);
+    const box = $("anki-fields");
+    const locked = box.dataset.locked === "1";
+    box.replaceChildren();
+    if (!type) return;
+    for (const name of type.fields) {
+      const value = existing && name in existing ? existing[name] : type.guess[name] || "";
+      const label = document.createElement("label");
+      label.className = "row-item";
+      const fieldName = document.createElement("span");
+      fieldName.className = "field-name";
+      fieldName.textContent = name;
+      const select = document.createElement("select");
+      select.className = "select";
+      select.dataset.field = name;
+      select.disabled = locked;
+      const option = (template, text) => {
+        const o = document.createElement("option");
+        o.value = template;
+        o.textContent = text;
+        return o;
+      };
+      select.append(option("", S.fieldEmpty));
+      const portalGroup = document.createElement("optgroup");
+      portalGroup.label = S.groupPortal;
+      for (const src of Object.values(info.sources || {})) portalGroup.append(option(src.template, src.label));
+      const dictGroup = document.createElement("optgroup");
+      dictGroup.label = S.groupYomitan;
+      for (const marker of info.markers || []) dictGroup.append(option(`{${marker}}`, marker));
+      select.append(portalGroup, dictGroup);
+      if (value && ![...select.options].some((o) => o.value === value)) select.append(option(value, value));
+      select.append(option("\u0000custom", S.fieldCustom));
+      select.value = value;
+      select.addEventListener("change", () => {
+        if (select.value !== "\u0000custom") return;
+        const typed = window.prompt(name, value) || "";
+        if (typed && ![...select.options].some((o) => o.value === typed)) select.insertBefore(option(typed, typed), select.lastChild);
+        select.value = typed;
+      });
+      label.append(fieldName, select);
+      box.append(label);
+    }
   }
 
   async function saveAnkiSetup() {
@@ -3045,10 +3096,10 @@
     const template = $("anki-template").value;
     const body = { template };
     if (template === info.own) {
-      const fields = {};
-      for (const input of $("anki-fields").querySelectorAll("input")) fields[input.dataset.role] = input.value.trim();
-      Object.assign(body, { deck: $("anki-deck").value.trim(), note_type: $("anki-note-type").value.trim(), fields,
-        tags: $("anki-tags").value.split(/\s+/).filter(Boolean) });
+      const layout = {};
+      for (const select of $("anki-fields").querySelectorAll("select")) layout[select.dataset.field] = select.value === "\u0000custom" ? "" : select.value;
+      Object.assign(body, { deck: $("anki-deck").value, note_type: $("anki-note-type").value, layout,
+        tags: $("anki-tags").value.split(/\s+/).filter(Boolean), duplicate_scope: $("anki-scope").value });
     }
     $("anki-save").disabled = true;
     const res = await api("/api/card", body).catch(() => null);

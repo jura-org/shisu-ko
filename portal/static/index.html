@@ -210,15 +210,17 @@
       <div id="anki-own" hidden>
         <h3 class="group-label">Cards go to</h3>
         <div class="group">
-          <label class="row-item">Deck<input id="anki-deck" class="select" list="anki-decks" autocomplete="off" spellcheck="false"></label>
-          <label class="row-item">Note type<input id="anki-note-type" class="select" autocomplete="off" spellcheck="false"></label>
+          <label class="row-item">Deck<select id="anki-deck" class="select"></select></label>
+          <label class="row-item">Note type<select id="anki-note-type" class="select"></select></label>
           <label class="row-item">Tags<input id="anki-tags" class="select" autocomplete="off" spellcheck="false"></label>
+          <label class="row-item">Duplicates in<select id="anki-scope" class="select">
+            <option value="deck">This deck</option><option value="collection">All decks</option></select></label>
         </div>
-        <datalist id="anki-decks"></datalist>
         <h3 class="group-label">Fields</h3>
         <div id="anki-fields" class="group"></div>
-        <p class="group-note">Type the name of the note type's field for each part. The sentence needs one; the rest
-          may stay empty. JuraCore checks every name with Anki when you save.</p>
+        <p class="group-note">Each field gets a part of the word's dictionary entry, the sentence, its audio or a
+          picture of the video. Fields left empty stay empty. Yomitan's word audio stays empty: JuraCore stores only
+          the media it makes.</p>
       </div>
       <div class="sheet-foot">
         <button id="anki-save" class="mine" type="button">Save</button>

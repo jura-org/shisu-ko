@@ -48,10 +48,12 @@ def online(tmp_path, port):
     return services
 
 
+LAYOUT = {"Word": "{expression}", "Reading": "{reading}", "Sentence": portal.SENTENCE_CLOZE,
+          "SentenceAudio": "{portal-sentence-audio}", "Picture": "{portal-picture}", "Meaning": "{popup-selection-text}"}
+
+
 def own_template(services, **change):
-    body = {"template": "shisu-ko-portal", "deck": "Mining", "note_type": "Lapis",
-            "fields": {"word": "Word", "reading": "Reading", "sentence": "Sentence", "sentence_audio": "SentenceAudio",
-                       "picture": "Picture", "meaning": "Meaning"}, **change}
+    body = {"template": "shisu-ko-portal", "deck": "Mining", "note_type": "Lapis", "layout": dict(LAYOUT), **change}
     return services.save_card(body)
 
 
@@ -318,33 +320,44 @@ def test_in_deck_reads_the_deck_rows(tmp_path, core):
 def test_the_portals_own_template_is_saved_to_juracore(tmp_path, core):
     fake, port = core
     services = online(tmp_path, port)
-    info = own_template(services, tags=["shisu-ko-portal", "phone"])
+    info = own_template(services, tags=["shisu-ko-portal", "phone"], duplicate_scope="collection")
     assert fake.templates["shisu-ko-portal"] == {
         "id": "shisu-ko-portal", "name": "Shisu-ko portal", "deck": "Mining", "note_type": "Lapis",
         "fields": {"word": "Word", "reading": "Reading", "sentence": "Sentence", "sentence_audio": "SentenceAudio",
                    "picture": "Picture", "meaning": "Meaning"},
-        "tags": ["shisu-ko-portal", "phone"], "audio": {"format": "mp3", "pad_ms": 0}}
-    assert info["mining"] == {"template": "shisu-ko-portal"} and info["decks"] == ["Mining", "日本語"]
+        "tags": ["shisu-ko-portal", "phone"], "audio": {"format": "mp3", "pad_ms": 0}, "duplicate_scope": "collection"}
+    assert info["mining"] == {"template": "shisu-ko-portal", "layout": LAYOUT} and info["decks"] == ["Mining", "日本語"]
+    lapis = next(n for n in info["note_types"] if n["name"] == "Lapis")
+    assert lapis["guess"]["Sentence"] == portal.SENTENCE_CLOZE and lapis["guess"]["Glossary"] == "{glossary}"
     assert services.info()["card"] == {"template": "shisu-ko-portal", "deck": "Mining", "note_type": "Lapis"}
     # A JuraCore without the deck list leaves the deck to be typed, and is not asked.
     fake.capabilities.remove("anki.decks")
     services.core.refresh_info(force=True)
     asked = len(fake.sent("GET", "/v1/anki/decks"))
     assert services.card_info()["decks"] is None and len(fake.sent("GET", "/v1/anki/decks")) == asked
+    fake.capabilities.remove("anki.note_types")
+    services.core.refresh_info(force=True)
+    assert services.card_info()["note_types"] is None
 
 
 def test_a_template_anki_cannot_hold_is_refused_by_name(tmp_path, core):
     fake, port = core
     services = online(tmp_path, port)
     with pytest.raises(portal.CoreError) as caught:
-        own_template(services, fields={"sentence": "Satz"})
+        own_template(services, layout={"Satz": portal.SENTENCE_CLOZE})
     status, body = portal.core_failure(caught.value, services.core)
     assert status == 422 and "Satz" in body["error"]
     assert services.mining() == {}
     with pytest.raises(portal.UpstreamError, match="sentence"):
-        own_template(services, fields={"word": "Word"})  # no sentence field: refused before JuraCore
-    with pytest.raises(portal.UpstreamError, match="unknown role"):
-        own_template(services, fields={"sentence": "Sentence", "glossary": "Meaning"})
+        own_template(services, layout={"Word": "{expression}"})  # no sentence field: refused before JuraCore
+    with pytest.raises(portal.UpstreamError, match="duplicate_scope"):
+        own_template(services, duplicate_scope="everywhere")
+    fake.anki_down = True
+    with pytest.raises(portal.CoreError) as caught:
+        own_template(services)
+    assert portal.core_failure(caught.value, services.core)[1]["anki_down"]
+    info = services.card_info()  # the pickers say why they are empty
+    assert info["decks"] is None and info["note_types"] is None and "AnkiConnect" in info["error"]
 
 
 def test_one_of_juracores_templates_is_chosen_as_it_is(tmp_path, core):
@@ -382,7 +395,7 @@ def test_portal_json_fixes_the_template_and_retires_the_old_card_keys(tmp_path, 
 def mine_body(sync, **change):
     cue = sync["cues"]["add"][1]
     return {"video_id": VIDEO, "viewer": VIEWER, "session": sync["session"], "cue_id": cue["id"],
-            "cue": {"start": cue["start"], "end": cue["end"], "text": cue["text"]}, "term": "領域",
+            "cue": {"start": cue["start"], "end": cue["end"], "text": cue["text"]}, "span": [0, 2], "term": "領域",
             "reading": "りょういき", "definition": "territory", "job_id": "a1b2c3d4e5f6a1b2c3d4e5f6", **change}
 
 
@@ -398,7 +411,7 @@ def test_a_mine_is_one_create_operation_with_the_cue_and_its_revision(tmp_path, 
                     "selection": {"source": f"youtube:{VIDEO}", "range": [3.5, 6.0], "text": "領域まで行きましょう",
                                   "cue": {"result": fake_core.RESULT, "id": 2, "revision": 1}},
                     "create": {"template": "shisu-ko-portal", "word": "領域", "reading": "りょういき",
-                               "meaning": "territory"}}
+                               "meaning": "territory", "highlight": [0, 2]}}
     # The page asks again with the same job (its answer was lost): the same body, no second card.
     status, again = services.mine(mine_body(sync))
     assert status == 200 and again["note"] == answer["note"] and len(fake.notes) == 1
@@ -573,3 +586,64 @@ def test_a_slow_answer_is_not_offline(tmp_path):
     with pytest.raises(portal.CoreError) as caught:
         core.call("POST", "/v1/mine", {})
     assert caught.value.code == "timeout" and core.state == "online"
+
+
+def test_fields_no_role_fills_are_rendered_through_yomitan_and_sent(tmp_path, core, monkeypatch):
+    fake, port = core
+    services = online(tmp_path, port)
+    rendered = []
+
+    def yomitan(action, payload, timeout=20.0):
+        if action == "termEntries":
+            return {"dictionaryEntries": [{"headwords": [{"term": "領域", "reading": "りょういき"}]}]}
+        rendered.append(payload["markers"])
+        return {"fields": [{"expression": "領域", "reading": "りょういき", "glossary": "<ol><li>territory</li></ol>",
+                            "pitch-accents": "<span>1</span>"}],
+                "dictionaryMedia": []}
+
+    monkeypatch.setattr(portal, "yomitan", yomitan)
+    own_template(services, layout={**LAYOUT, "Glossary": "{glossary}", "PitchAccent": "{pitch-accents}",
+                                   "Audio": "{audio}"})
+    sync = page_sync(services)
+    status, _ = services.mine(mine_body(sync, extra_tags=["phone", "Bad Tag", "x" * 40]))
+    sent = fake.sent("POST", "/v1/mine")[-1]["body"]["create"]
+    assert status == 200
+    # Yomitan's word audio would name a file nobody stores: that field stays empty and is not sent.
+    assert sent["fields"] == {"Glossary": "<ol><li>territory</li></ol>", "PitchAccent": "<span>1</span>"}
+    assert rendered == [["expression", "glossary", "pitch-accents", "reading"]]
+    assert sent["highlight"] == [0, 2] and sent["tags"] == ["phone"]
+
+
+def test_a_plain_sentence_field_is_not_bolded_and_a_bad_span_sends_none(tmp_path, core):
+    fake, port = core
+    services = online(tmp_path, port)
+    own_template(services, layout={**LAYOUT, "Sentence": "{portal-sentence}"})
+    sync = page_sync(services)
+    services.mine(mine_body(sync))
+    assert "highlight" not in fake.sent("POST", "/v1/mine")[-1]["body"]["create"]
+    own_template(services)
+    services.mine(mine_body(sync, span=[5, 99], job_id="f" * 24))
+    assert "highlight" not in fake.sent("POST", "/v1/mine")[-1]["body"]["create"]
+
+
+def test_split_layout_and_utf16_spans():
+    roles, extras, bold = portal.split_layout({"Front": "{expression}", "Back": "{glossary}", "Ex": portal.SENTENCE_CLOZE,
+                                               "Word2": "{expression}", "Note": "", "Mix": "{expression}【{reading}】"})
+    assert roles == {"word": "Front", "sentence": "Ex"} and bold
+    assert extras == {"Back": "{glossary}", "Word2": "{expression}", "Mix": "{expression}【{reading}】"}
+    text = "先生に𠮟られた"
+    assert portal.utf16_span(text, [3, 6]) == [3, 6]
+    assert portal.build_cloze(text, [3, 6]) == ("先生に", "𠮟ら", "れた")
+    for bad in ([3, 4], [4, 6], [0, 9], [2, 2], ["a", 1], []):
+        assert portal.utf16_span(text, bad) is None
+
+
+def test_guess_fields_for_a_rich_note_type():
+    names = ["Expression", "Reading", "Furigana", "Meaning", "Sentence", "Sentence Audio", "Word Audio", "Image",
+             "Pitch Accent", "Frequency", "Notes"]
+    assert portal.guess_fields(names) == {
+        "Expression": "{expression}", "Reading": "{reading}", "Furigana": "{furigana}", "Meaning": "{glossary}",
+        "Sentence": portal.SENTENCE_CLOZE, "Sentence Audio": "{portal-sentence-audio}", "Word Audio": "{audio}",
+        "Image": "{portal-picture}", "Pitch Accent": "{pitch-accents}", "Frequency": "{frequency-harmonic-rank}",
+        "Notes": ""}
+    assert portal.guess_fields(["Feld 1", "Feld 2"]) == {"Feld 1": "{expression}", "Feld 2": ""}

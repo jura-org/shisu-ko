@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SCOPES = {"transcribe", "media", "anki.read", "anki.write", "models", "settings"}
 ALL_CAPABILITIES = ["clients", "sessions", "sources.youtube", "transcription", "deck", "anki.status", "anki.decks",
-                    "anki.templates", "mining.create", "mining.attach", "media.clip", "media.frame"]
+                    "anki.note_types", "anki.templates", "mining.create", "mining.attach", "media.clip", "media.frame"]
 RESULT = "youtube_dQw4w9WgXcQ.0123456789abcdef"
 
 # The keys each request body may hold (the contract's additionalProperties: false).
@@ -35,8 +35,8 @@ BODY_KEYS = {
     "mine": {"operation_id", "kind", "selection", "create", "attach"},
     "selection": {"source", "range", "text", "cue"},
     "cue": {"result", "id", "revision"},
-    "create": {"template", "word", "reading", "meaning", "force"},
-    "template": {"id", "name", "deck", "note_type", "fields", "tags", "audio"},
+    "create": {"template", "word", "reading", "meaning", "force", "fields", "highlight", "tags"},
+    "template": {"id", "name", "deck", "note_type", "fields", "tags", "audio", "duplicate_scope"},
     "template.fields": {"word", "reading", "sentence", "sentence_audio", "picture", "meaning", "source"},
     "template.audio": {"format", "pad_ms"},
 }
@@ -81,7 +81,9 @@ class FakeCore:
         self.notices = []
         self.templates: dict[str, dict] = {}
         self.decks = ["Mining", "日本語"]
-        self.note_fields = {"Lapis": ["Word", "Reading", "Sentence", "SentenceAudio", "Picture", "Meaning"]}
+        self.note_fields = {"Lapis": ["Word", "Reading", "Sentence", "SentenceAudio", "Picture", "Meaning",
+                                      "PitchAccent", "Glossary", "Audio"],
+                            "Basic": ["Front", "Back"]}
         self.deck_rows = [[1730000000000, "猫", "", "learning", "heiban"]]
         self.deck_token = "d.1"
         self.anki = {"reachable": True, "version": 6, "error": None, "sync": {"state": "idle", "last": None, "error": None}}
@@ -120,6 +122,9 @@ class FakeCore:
                          "origins": [r["headers"].get("Origin") for r in self.log if r["path"].startswith("/v1/")]}
         if route == ("POST", "/_fake/revoke"):
             self.tokens.clear()
+            return 200, {}
+        if route == ("POST", "/_fake/anki"):
+            self.anki_down = query.get("down") == "1"
             return 200, {}
         if route == ("POST", "/_fake/rebuild"):
             self.rebuild()
@@ -190,7 +195,14 @@ class FakeCore:
             return 200, self.anki
         if route == ("GET", "/v1/anki/decks"):
             need(scopes, "anki.read")
+            if self.anki_down:
+                return error(503, "anki_unavailable", "AnkiConnect did not answer")
             return 200, {"decks": self.decks, "automatic": None}
+        if route == ("GET", "/v1/anki/note-types"):
+            need(scopes, "anki.read")
+            if self.anki_down:
+                return error(503, "anki_unavailable", "AnkiConnect did not answer")
+            return 200, {"note_types": [{"name": n, "fields": f} for n, f in sorted(self.note_fields.items())]}
         if route == ("GET", "/v1/anki/templates"):
             need(scopes, "anki.read")
             return 200, {"templates": list(self.templates.values())}
@@ -202,6 +214,10 @@ class FakeCore:
             check_keys("template.audio", body["audio"])
             if body["id"] != m.group(1):
                 raise BadRequest("id")
+            if body.get("duplicate_scope", "deck") not in ("deck", "collection"):
+                raise BadRequest("duplicate_scope")
+            if self.anki_down:
+                return error(503, "anki_unavailable", "AnkiConnect did not answer")
             if body["deck"] not in self.decks:
                 return error(400, "bad_request", f"Anki has no deck {body['deck']!r}", {"field": "deck"})
             fields = self.note_fields.get(body["note_type"])
@@ -272,6 +288,15 @@ class FakeCore:
         if self.anki_down:
             return error(503, "anki_unavailable", "AnkiConnect did not answer", retry_after=5)
         template = self.templates.get(body["create"]["template"])
+        if template:
+            # The client's fields: the note type's, and no role's (mining.md).
+            for name in body["create"].get("fields") or {}:
+                if name not in self.note_fields[template["note_type"]] or name in template["fields"].values():
+                    return error(400, "bad_request", f"{name!r} is not a free field of {template['note_type']}",
+                                 {"field": f"create.fields.{name}"})
+            span = body["create"].get("highlight")
+            if span and not 0 <= span[0] < span[1] <= len(body["selection"]["text"].encode("utf-16-le")) // 2:
+                return error(400, "bad_request", "highlight outside the sentence", {"field": "create.highlight"})
         op = {"fingerprint": fingerprint, "body": body, "asks": 0, "state": "pending"}
         self.operations[op_id] = op
         if template is None:
@@ -427,8 +452,14 @@ def yomitan_handler():
                     {"headwords": [{"term": w, "reading": ENTRIES[w][0], "sources": [{"originalText": w}]}],
                      "definitions": [{"dictionary": "Fixture dictionary", "entries": [ENTRIES[w][1]]}],
                      "pronunciations": [], "frequencies": []} for w in hits]}
+            elif action == "ankiFields":
+                term = body["text"]
+                reading = ENTRIES.get(term, ("", ""))[0]
+                fields = {m: f"<span>{m} of {term}</span>" for m in body["markers"]}
+                fields.update({"expression": term, "reading": reading})
+                out = {"fields": [fields], "audioMedia": [], "dictionaryMedia": []}
             else:
-                out = {"fields": [], "audioMedia": []}
+                out = {}
             data = json.dumps(out, ensure_ascii=False).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
