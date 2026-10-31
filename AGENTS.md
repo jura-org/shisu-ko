@@ -290,8 +290,10 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   JuraCore's API v1 on loopback and to no other Anki path: never AnkiConnect
   (`test_the_portal_talks_to_no_ankiconnect`), never the old server. It is a native client (`Core`):
   it asks for `transcribe`, `anki.read` and `anki.write` as `Shisu-ko portal`, keeps the token in
-  `portal-juracore.json` (0600, `write_private_json()`), sends no `Origin`, drops the token on a 401
-  and asks again, and says "waiting for JuraCore access" in its log and on the page until allowed.
+  `portal-juracore.json` (0600, `write_private_json()`), sends no `Origin`, sends the token only over
+  JuraCore's own Unix socket (`--core-socket`, `socket_ready()`) or over TCP after `GET /v1/proof`
+  matched `proof_mac()` for a fresh nonce (else `unverified`, nothing sent; `prove()`), drops the
+  token on a 401 and asks again, and says "waiting for JuraCore access" in its log and on the page until allowed.
   `--core` is loopback only (`core_address()`). The phone never sees the token, the request's
   secret, a JuraCore session id or JuraCore's address, and the core is never exposed through the
   portal. A feature runs only on an advertised capability and a granted scope (`Core.require()`);

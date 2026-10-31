@@ -581,7 +581,9 @@ At its first start the portal asks JuraCore for access, as *Shisu-ko portal*: to
 your deck and card templates, and to add cards. Allow it in JuraCore, or run the command the portal
 prints (`juracore clients approve <request id> --always`). Until then the portal's log and its page
 say it is waiting. It keeps the token JuraCore gives it in `~/.shisu-ko/portal-juracore.json`,
-readable by you alone, and asks again by itself when JuraCore stops accepting it. The phone never
+readable by you alone, and asks again by itself when JuraCore stops accepting it. It sends that
+token only over JuraCore's own socket, or after JuraCore has proved over the network port that it
+is JuraCore, so another program listening on that port while JuraCore is down never gets it. The phone never
 sees the token, and JuraCore stays on this computer: the phone reaches the portal only.
 
 On the phone, paste a YouTube link. The video plays in the page's own player, streamed through the

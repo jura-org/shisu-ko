@@ -91,6 +91,21 @@ refused. `Core` in `portal.py` holds the access and every request.
    run juracore clients approve <id> --always`, once per request, and the home screen's Before you
    start says the same (`/api/health`, `core_hint()`), looking again every 3 s.
 
+**Where the token goes** (trust.md, "Proving the server"). JuraCore's Unix socket,
+`<data>/juracore.sock`, when it exists, is a socket and belongs to this user (`socket_ready()`):
+only this user can open it, so reaching it is the proof. The data folder is found as the daemon
+finds it (`juracore_data_dir()`: `JURACORE_HOME`, else `$XDG_DATA_HOME/juracore` or
+`~/.local/share/juracore` on Linux, `~/Library/Application Support/JuraCore` on macOS; no socket
+on Windows); `--core-socket` overrides it, `none` turns it off. Otherwise TCP, where the token goes
+only after the daemon proved itself: before the first token-bearing request, and again after any
+failed connect, the portal asks `GET /v1/proof?grant=&nonce=` (the grant from the approval, a fresh
+`secrets.token_hex(32)`, no token) and compares, with `hmac.compare_digest`, the answer's `mac`
+with `proof_mac()`: HMAC-SHA256 keyed with the token's SHA-256 over `juracore-proof-v1`, the grant,
+the nonce and the port it connected to. Anything else is the state `unverified`: "JuraCore could
+not be verified" in the log, the page and the home screen, nothing sent, and only the proof asked
+again (never a new access request). A 404 for the grant (revoked while JuraCore was down) drops the
+token and asks again. The access request and its poll carry no token and go either way.
+
 `expired` (nobody answered in 10 minutes) asks again. `denied` stops: the home screen offers Ask
 again (`POST /api/juracore/ask`). A 401 on any request (a revocation, an Allow once that ran out, a
 restarted JuraCore) drops the token from memory and the file and asks again at once. A 429 waits
@@ -682,6 +697,12 @@ the file. Beyond it, the proof of a change is the page in a 390x844 touch browse
 - **The launchers** still run the old server's Python environment (`~/.shisu-ko/venv`) for yt-dlp,
   and the YouTube cookies (for `--watch-history` and a signed-in stream) still come from the old
   server's `config.json`.
+- **The token's way in, against a real JuraCore** (`dev`, its trust branch merged): access
+  requested, approved and used over the Unix socket with no proof asked; then over TCP, the proof
+  first and the token after it; then, with JuraCore stopped and a Python program on its port that
+  answered `/v1/info` and a made-up proof, the portal sent it no `Authorization` at all and stayed
+  `unverified`. Requests' `origin.verified` / `origin.program` are not shown: the portal displays no
+  access requests.
 - **Checked against a real JuraCore** (builds of the integration branch and of `dev`, 2026-10-31,
   each on a port and data folder of its own, with no inference engine): the access request ("a
   program on this computer"), Always allow, Allow once, a revocation (the next request is 401 and
