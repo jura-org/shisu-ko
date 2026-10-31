@@ -591,10 +591,11 @@ on. Tap a word for its dictionary entry (the video pauses, and closing the entry
 second before the tap, or from the line's start: Settings), tap a definition to pick it, and Mine has
 JuraCore add the card with the word, its reading, that definition, the sentence, its audio and a
 picture of the video. The card comes from a JuraCore card template: the first Mine asks for one,
-either a template set up in JuraCore or the portal's own, where you name the deck, the note type and
-the field for each part; Settings > Anki changes it. Fields the portal once filled from Yomitan
-(glossary, word audio, pitch accent, frequency, furigana) and the word in bold in the sentence are
-not part of a JuraCore template yet, so those stay empty. A mine is one JuraCore operation: asked
+either a template set up in JuraCore or the portal's own, where you pick the deck and the note type
+and what each field gets (guessed from its name: the sentence with the word in bold, its audio, a
+picture, or anything Yomitan offers, such as the glossary, pitch accent, frequency or furigana);
+Settings > Anki changes it. Yomitan's word audio stays empty: JuraCore stores only the audio and
+pictures it makes itself. A mine is one JuraCore operation: asked
 again after a lost answer, it never adds a second card. JuraCore syncs Anki with AnkiWeb after new
 cards, and Settings > Anki shows when it last did, or why it could not. The list of videos remembers how far you got, on every device; swipe a video left to mark it
 watched or delete it. A video watched to its end returns you to the list and moves from Up next to

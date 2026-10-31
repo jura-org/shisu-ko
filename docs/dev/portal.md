@@ -11,7 +11,7 @@ repository) and never talks to AnkiConnect.
 ```
 phone browser ──HTTP──► portal/portal.py (127.0.0.1 / LAN / Tailscale, port 8791)
                           ├─► JuraCore         127.0.0.1:8780  API v1: access, sessions and cues, the deck's rows, card templates, mining, Anki status
-                          ├─► Yomitan API      127.0.0.1:19633 /tokenize, /termEntries, /ankiFields (word audio)
+                          ├─► Yomitan API      127.0.0.1:19633 /tokenize, /termEntries, /ankiFields (card fields, word audio)
                           ├─► yt-dlp (in-process)              YouTube's HLS stream, proxied
                           └─► YouTube (--watch-history on)     playback and watch-time pings, the viewer's cookies
 ```
@@ -130,36 +130,55 @@ where spans touch: `merged_spans()`), `model_error` (a notice no model served), 
 ## The card
 
 A mined word becomes a card in JuraCore, from a card template (mining.md in the JuraCore
-repository): a deck, a note type, and the field for each role: word, reading, sentence, sentence
-audio, picture, meaning, source. The sentence is required. JuraCore stores the templates and
-checks each against Anki when it is saved and again before each card. There is no built-in layout:
-until a template is chosen, the home screen says so and the first Mine opens the setup.
+repository): a deck, a note type, the field for each role (word, reading, sentence, sentence
+audio, picture, meaning, source; the sentence is required), tags, and where Anki looks for a
+duplicate (`duplicate_scope`: this deck or all decks). JuraCore stores the templates and checks
+each against Anki when it is saved and again before each card. There is no built-in layout: until
+a template is chosen, the home screen says so and the first Mine opens the setup.
 
 Settings > Anki picks one of JuraCore's templates (`GET /v1/anki/templates`), shown as it is, or
-edits the portal's own, `shisu-ko-portal`: deck (suggested from `GET /v1/anki/decks` when JuraCore
-has it), note type, tags, and a field name per role, typed. Save sends it whole as
+sets up the portal's own, `shisu-ko-portal`, as the portal always set its cards up: a deck and a
+note type picked from JuraCore's lists (`GET /v1/anki/decks`, `GET /v1/anki/note-types`, behind
+`anki.decks` and `anki.note_types`), tags, the duplicate scope, and for every field of the note
+type a template string, seeded by `guess_fields()` from the field's name. A field gets empty, one
+of the portal's sources, one of Yomitan's markers, or a custom template:
+
+| Marker | Value | Who fills it |
+|---|---|---|
+| `{expression}`, `{reading}` alone | the word, its reading | JuraCore, as the role `word` / `reading` |
+| `{cloze-prefix}<b>{cloze-body}</b>{cloze-suffix}` | the line, the word in bold | JuraCore, as `sentence`, bolded by `highlight` |
+| `{portal-sentence}` | the line | JuraCore, as `sentence` |
+| `{portal-picture}` | the frame at the line | JuraCore, as `picture` |
+| `{portal-sentence-audio}` | the clip of exactly the line | JuraCore, as `sentence_audio` |
+| `{popup-selection-text}` alone | the definition picked in the sheet, else the first gloss of `default_gloss_dictionary` (or of the first dictionary) | JuraCore, as `meaning` |
+| any other template | Yomitan's markers (`{glossary}`, `{pitch-accents}`, `{furigana}`, ...) and the portal's own | the portal, through the Yomitan API, sent as `create.fields` |
+
+`split_layout()` makes the template: the first field holding exactly a role's marker takes that
+role, and every other field is the portal's to render. Save sends the template as
 `PUT /v1/anki/templates/shisu-ko-portal` (`template_body()`: the contract's keys only, audio `mp3`
-with no padding, as the portal always cut it), and JuraCore's refusal names the deck or field Anki
-lacks. The choice, `{template, default_gloss_dictionary}`, is `mining` in `portal-state.json`; a
-`card` left there from before JuraCore is never read. `~/.shisu-ko/portal.json` fixes either key
-(the page then shows it as fixed; `validate_mining()`); its old card keys (`deck`, `note_model`,
-`fields`, `first_field`, `sentence_field`, `tags`, `duplicate_scope`, and `auto_sync`) are
-warned about once at start and ignored, and any other unknown key stops the portal.
+with no padding, as the portal always cut it), and JuraCore's refusal (a deck or field Anki lacks,
+Anki away) shows above the form. The choice, `{template, layout, default_gloss_dictionary}`, is
+`mining` in `portal-state.json`; a `card` left there from before JuraCore is never read.
+`~/.shisu-ko/portal.json` fixes any of those keys (the page then shows them as fixed;
+`validate_mining()`); its old card keys (`deck`, `note_model`, `fields`, `first_field`,
+`sentence_field`, `tags`, `duplicate_scope`, and `auto_sync`) are warned about once at start and
+ignored, and any other unknown key stops the portal.
 
 A mine is `POST /v1/mine` with `kind: create` (`Services.mine_request()`): the selection is the
-line's text and times plus its cue as JuraCore holds it (`{result, id, revision}`, from the
-session), and `create` names the template, the word, its reading and the definition picked in the
-sheet (else the first gloss of `default_gloss_dictionary`, else of the first dictionary) as
-`meaning`, with `force` for Mine anyway. JuraCore fills the template's fields, cuts the clip of
-exactly the line and the picture, checks Anki's duplicate rule, escapes every text, and adds the
-note. The in-deck state on the Mine button reads the template's deck rows (`GET /v1/deck`): a word
-there, or the kana reading of a word usually written in kana, is in the deck; with no deck to read,
-the button says Mine and JuraCore's duplicate check decides.
-
-**What a template cannot hold.** A field filled from Yomitan (the glossary as HTML, word audio,
-pitch accent graphs and positions, frequencies, furigana) and the cloze (the word in bold inside
-the sentence) were the portal's own markers when it wrote notes itself. A v1 template has none of
-them, so those fields stay empty. "Open" below names what JuraCore would need.
+line's text and times plus its cue as JuraCore holds it (`{result, id, revision}`), and `create`
+names the template, the word, its reading, the definition as `meaning`, `force` for Mine anyway,
+`highlight` (the word's span in the line, UTF-16 units, checked by `utf16_span()`; sent unless the
+sentence field asks for the plain line), the page's per-mine tags (`portal.extraTags`, at most 3)
+as `tags`, and `fields`: the portal's own fields rendered at that mine (`render_extras()`:
+`anki_fields()` asks Yomitan's `/ankiFields` with Yomitan's current profile, `render_template()`
+fills each template). JuraCore writes those as given, fills the roles, cuts the clip and the
+picture, checks Anki's duplicate rule in the template's scope, and adds the note. Media a field
+would reference that nobody stores renders empty: Yomitan's word audio (`{audio}`), and a picture
+or clip outside its role. JuraCore stores only the media it makes, and the portal never writes to
+Anki; a dictionary image named in a glossary is logged. The in-deck state on the Mine button reads
+the template's deck rows (`GET /v1/deck`): a word there, or the kana reading of a word usually
+written in kana, is in the deck; with no deck to read, the button says Mine and JuraCore's
+duplicate check decides.
 
 ## The video: an HLS proxy
 
@@ -634,8 +653,9 @@ tests (`test_juracore.py`) run against `portal/tests/fake_core.py`, a fake JuraC
 where the daemon is: a loopback `Host`, JSON bodies, no unknown field in any body, no `Origin`
 from a native client. It plays access pending then approved, denied, expired and revoked; cursors,
 a lost answer, a rebuilt result and a closed session; the deck's `unchanged`; templates refused by
-field; a 202 mine asked again with the same body, a duplicate, `stale_cue`, Anki away, a missing
-capability and a narrowed grant. `conftest.py` points `SHISUKO_HOME` at a temporary folder before
+field and Anki away; note types and guesses; a 202 mine asked again with the same body, the
+client's `fields` (a field that is not a free field of the note type refused), `highlight` and
+`tags`, a duplicate, `stale_cue`, a missing capability and a narrowed grant. `conftest.py` points `SHISUKO_HOME` at a temporary folder before
 `portal.py` is imported and fails the run if the real `portal-state.json`, `portal.json` or
 `portal-juracore.json` changed.
 
@@ -647,36 +667,24 @@ the file. Beyond it, the proof of a change is the page in a 390x844 touch browse
 
 ## Open
 
-What the portal needs from JuraCore that API v1 1.0 does not give, and what this port leaves:
-
-- **Yomitan's fields and the cloze.** A v1 card template maps roles to fields, and `create` carries
-  only `word`, `reading` and `meaning` (plain text JuraCore escapes). The portal's old cards also
-  filled fields from Yomitan's markers (glossary HTML, word audio, pitch accent, frequency,
-  furigana) and bolded the word inside the sentence. Two ways to give them back: JuraCore renders
-  Yomitan's markers itself (a template's `yomitan: {field: "{marker}"}`, through the Yomitan API on
-  the computer, so every client gets them), or `create` takes the word's span in the selection's
-  text (`highlight: [start, end]`, UTF-16 units) for the bold, plus client-rendered field values
-  and media, which is a trust question (HTML from a client into Anki) and runs into the 64 KiB body
-  limit for audio. The first is the one this port recommends. Until one lands, those fields stay
-  empty.
-- **Note types and their fields.** No endpoint lists Anki's note types or a note type's fields
-  (`modelNames`, `modelFieldNames`), so the setup takes them typed, and the portal's old field
-  guesses (`guess_fields()`) went with the portal's AnkiConnect calls. A
-  `GET /v1/anki/note-types` → `{note_types: [{name, fields}]}` would give the setup pickers and
-  seed onboarding's suggestion (mining.md). `GET /v1/anki/decks` (`{decks, automatic}`) is read
-  when JuraCore advertises `anki.decks`; neither is in the 1.0 contract file yet.
-- **The duplicate scope and per-mine tags.** JuraCore checks duplicates in the deck; the portal's
-  `duplicate_scope` and its per-mine extra tags have no field in a template or `create`.
+- **Word audio.** Yomitan's `{audio}` names a file Yomitan hands over as bytes; the portal used to
+  store it through AnkiConnect. JuraCore stores only the media it makes, so that field stays empty.
+  It needs either JuraCore fetching the word's audio itself, or a create carrying media (which the
+  64 KiB body limit makes hard). A dictionary image named in a glossary has the same gap.
+- **The highlight's offsets** are the page's line, which the page trims. JuraCore bolds the
+  sentence it writes, the cue's own text; a cue with leading or trailing white space would shift
+  the bold. Cues have none today.
 - **words.js** is still served from this checkout (`WORDS_JS`); the plan wants it as an explicit,
   versioned dependency before the portal moves to a repository of its own.
 - **The launchers** still run the old server's Python environment (`~/.shisu-ko/venv`) for yt-dlp,
   and the YouTube cookies (for `--watch-history` and a signed-in stream) still come from the old
   server's `config.json`.
-- **Checked against a real JuraCore** (a build of the integration branch, 2026-10-31, on a port and
-  data folder of its own, with no inference engine and Anki pointed at a closed port): the access
-  request ("a program on this computer"), Always allow, Allow once, a revocation (the next request
-  is 401 and the portal asks again at once), a deny and its one-minute backoff before Ask again
-  goes through, a session opened (`model: default`, `words: true`, no unknown field refused),
-  synced by cursor and closed, the deck's `no_deck`, "no transcription engine" said, the template
-  save refused as `anki_unavailable`, and no template, no mine. **Unverified:** transcription and
-  cues from a real JuraCore, a card created through it into a real Anki, and a real phone.
+- **Checked against a real JuraCore** (builds of the integration branch and of `dev`, 2026-10-31,
+  each on a port and data folder of its own, with no inference engine and Anki pointed at a closed
+  port): the access request ("a program on this computer"), Always allow, Allow once, a revocation
+  (the next request is 401 and the portal asks again at once), a deny and its one-minute backoff, a
+  restart reusing the token, a session opened (`model: default`, `words: true`), synced by cursor
+  and closed, the deck's `no_deck`, "no transcription engine" said, note types and decks answering
+  `anki_unavailable`, the template save refused the same way, and no template, no mine.
+  **Unverified:** cues from a real JuraCore, a card created through it into a real Anki (with
+  `fields`, `highlight` and `tags`), and a real phone.

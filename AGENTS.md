@@ -303,7 +303,11 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   longer holds is `stale_cue` before anything is written. The page's word colours run the
   extension's own `addon/words.js`, which `portal.py` serves from the checkout (`WORDS_JS`), never
   a copy. It has no built-in card layout: a JuraCore card template, chosen or set up in the page (or
-  named in `portal.json`), or nothing is mined. Detail: `docs/dev/portal.md`.
+  named in `portal.json`), or nothing is mined. The portal's own template is a layout, a template
+  string per field: a field holding exactly a role's marker is that role (`split_layout()`); every
+  other field is rendered at the mine through the Yomitan API and sent as `create.fields`, the bold
+  word as `create.highlight`. A field that would reference media nobody stores (Yomitan's `{audio}`)
+  renders empty: JuraCore stores only its own media, and the portal never writes to Anki. Detail: `docs/dev/portal.md`.
 - No absolute personal paths, no secrets and no `.env` in tracked files. `.env.example` documents it.
 - Line endings: LF everywhere, CRLF only for `*.cmd` (`.gitattributes` enforces this).
 
@@ -390,9 +394,10 @@ and `scripts/cws.mjs`.
 **Phone portal** (`docs/dev/portal.md`). `portal/portal.py`: `Core` (JuraCore's access flow,
 `call()`, `require()`, `public()`), `ViewerSession` and `page_sync()` (a JuraCore session as the
 page sees it), `Services` (`authorize()`, `pair()`, `sync()`, `deck_for()`, `in_deck()`,
-`templates()`, `mine()` / `mine_request()`, `save_card()`, `media()`, `health()`), `core_failure()`,
-`PortalState` (positions, the mining choice, devices), `HlsProxy` (`rewrite_master()`,
-`rewrite_media()`, segments), `validate_mining()`, `template_body()`. `portal/static/app.js` drives
+`templates()`, `mine()` / `mine_request()`, `render_extras()` / `anki_fields()`, `save_card()`,
+`media()`, `health()`), `core_failure()`, `PortalState` (positions, the mining choice, devices),
+`HlsProxy` (`rewrite_master()`, `rewrite_media()`, segments), `validate_mining()`,
+`template_body()`, `split_layout()`, `guess_fields()`, `utf16_span()`. `portal/static/app.js` drives
 the page; `lib.js` holds the pure parts (link parsing, the timing estimate and `unitTimes()`,
 `segmentWords()`, `cueDiff()`, retries, the resume rule, `STRINGS`).
 
