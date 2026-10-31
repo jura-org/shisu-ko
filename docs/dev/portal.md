@@ -171,11 +171,16 @@ names the template, the word, its reading, the definition as `meaning`, `force` 
 sentence field asks for the plain line), the page's per-mine tags (`portal.extraTags`, at most 3)
 as `tags`, and `fields`: the portal's own fields rendered at that mine (`render_extras()`:
 `anki_fields()` asks Yomitan's `/ankiFields` with Yomitan's current profile, `render_template()`
-fills each template). JuraCore writes those as given, fills the roles, cuts the clip and the
-picture, checks Anki's duplicate rule in the template's scope, and adds the note. Media a field
-would reference that nobody stores renders empty: Yomitan's word audio (`{audio}`), and a picture
-or clip outside its role. JuraCore stores only the media it makes, and the portal never writes to
-Anki; a dictionary image named in a glossary is logged. The in-deck state on the Mine button reads
+fills each template), with `media`: the files those fields reference, Yomitan's word audio of the
+chosen entry and the dictionary's images, as bytes from the same Yomitan answer, never a URL
+(`media_for()`). Only referenced files go, at most 8, 2 MiB each and 8 MiB in all, renamed where
+JuraCore would refuse the name (`media_name()`, the fields follow); a sound that does not fit is
+taken out of its field, and a file that is neither audio nor jpeg, png, webp or gif (a dictionary's
+SVG) stays home with its reference as written, since Yomitan names such files by their hash and a
+collection Yomitan mined into usually holds them. JuraCore stores each as
+`juracore_<op>_<name>`, rewrites the references, fills the roles, cuts the clip and the picture,
+checks Anki's duplicate rule in the template's scope, and adds the note. A picture or clip outside
+its role renders empty: JuraCore's own media go into their roles' fields. The in-deck state on the Mine button reads
 the template's deck rows (`GET /v1/deck`): a word there, or the kana reading of a word usually
 written in kana, is in the deck; with no deck to read, the button says Mine and JuraCore's
 duplicate check decides.
@@ -667,10 +672,8 @@ the file. Beyond it, the proof of a change is the page in a 390x844 touch browse
 
 ## Open
 
-- **Word audio.** Yomitan's `{audio}` names a file Yomitan hands over as bytes; the portal used to
-  store it through AnkiConnect. JuraCore stores only the media it makes, so that field stays empty.
-  It needs either JuraCore fetching the word's audio itself, or a create carrying media (which the
-  64 KiB body limit makes hard). A dictionary image named in a glossary has the same gap.
+- **SVG.** JuraCore takes no SVG file, so a dictionary's SVG image is never sent; it shows only
+  when the collection holds it already.
 - **The highlight's offsets** are the page's line, which the page trims. JuraCore bolds the
   sentence it writes, the cue's own text; a cue with leading or trailing white space would shift
   the bold. Cues have none today.
@@ -680,11 +683,18 @@ the file. Beyond it, the proof of a change is the page in a 390x844 touch browse
   and the YouTube cookies (for `--watch-history` and a signed-in stream) still come from the old
   server's `config.json`.
 - **Checked against a real JuraCore** (builds of the integration branch and of `dev`, 2026-10-31,
-  each on a port and data folder of its own, with no inference engine and Anki pointed at a closed
-  port): the access request ("a program on this computer"), Always allow, Allow once, a revocation
-  (the next request is 401 and the portal asks again at once), a deny and its one-minute backoff, a
-  restart reusing the token, a session opened (`model: default`, `words: true`), synced by cursor
-  and closed, the deck's `no_deck`, "no transcription engine" said, note types and decks answering
-  `anki_unavailable`, the template save refused the same way, and no template, no mine.
-  **Unverified:** cues from a real JuraCore, a card created through it into a real Anki (with
-  `fields`, `highlight` and `tags`), and a real phone.
+  each on a port and data folder of its own, with no inference engine): the access request ("a
+  program on this computer"), Always allow, Allow once, a revocation (the next request is 401 and
+  the portal asks again at once), a deny and its one-minute backoff, a restart reusing the token, a
+  session opened (`model: default`, `words: true`), synced by cursor and closed, the deck's
+  `no_deck`, "no transcription engine" said, and, with Anki at a closed port, note types, decks
+  and the template save answering `anki_unavailable`.
+- **A card into a real Anki** (`dev` at fac697a, the real Yomitan API and Anki, a Jura Note in
+  Default, tag `juracore-verify`): the portal's own template saved from guessed fields, then a
+  create built by `mine_request()` with the selection's range and text but no cue, since without a
+  transcription engine no cue exists. The note held the word, reading, the sentence with the word
+  bold, seven Yomitan fields (glossary, pitch, its graph, frequency, furigana), and the word audio
+  stored as `juracore_<op>_yomitan_audio_….mp3` with the field naming it; the clip and picture roles
+  were left out (no YouTube fetch). The note and the file were deleted afterwards, and none remain.
+  **Unverified:** a mine naming a real cue, the clip and picture, the repeat of an operation against
+  the real daemon (the fake covers it), and a real phone.

@@ -594,8 +594,8 @@ picture of the video. The card comes from a JuraCore card template: the first Mi
 either a template set up in JuraCore or the portal's own, where you pick the deck and the note type
 and what each field gets (guessed from its name: the sentence with the word in bold, its audio, a
 picture, or anything Yomitan offers, such as the glossary, pitch accent, frequency or furigana);
-Settings > Anki changes it. Yomitan's word audio stays empty: JuraCore stores only the audio and
-pictures it makes itself. A mine is one JuraCore operation: asked
+Settings > Anki changes it. The portal renders those through the Yomitan API on the computer and
+hands JuraCore the word audio and dictionary images as files. A mine is one JuraCore operation: asked
 again after a lost answer, it never adds a second card. JuraCore syncs Anki with AnkiWeb after new
 cards, and Settings > Anki shows when it last did, or why it could not. The list of videos remembers how far you got, on every device; swipe a video left to mark it
 watched or delete it. A video watched to its end returns you to the list and moves from Up next to
