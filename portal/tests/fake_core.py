@@ -14,6 +14,8 @@ Run alone for the browser check: `python fake_core.py --port 8781 [--yomitan-por
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import re
 import secrets
@@ -35,7 +37,8 @@ BODY_KEYS = {
     "mine": {"operation_id", "kind", "selection", "create", "attach"},
     "selection": {"source", "range", "text", "cue"},
     "cue": {"result", "id", "revision"},
-    "create": {"template", "word", "reading", "meaning", "force", "fields", "highlight", "tags"},
+    "create": {"template", "word", "reading", "meaning", "force", "fields", "highlight", "tags", "media"},
+    "media": {"filename", "data"},
     "template": {"id", "name", "deck", "note_type", "fields", "tags", "audio", "duplicate_scope"},
     "template.fields": {"word", "reading", "sentence", "sentence_audio", "picture", "meaning", "source"},
     "template.audio": {"format", "pad_ms"},
@@ -44,6 +47,44 @@ BODY_KEYS = {
 
 class BadRequest(Exception):
     pass
+
+
+# The first bytes JuraCore takes a client's file by (mining.md: audio or an image, never the name).
+MAGIC = (b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"OggS", b"\xff\xd8\xff", b"\x89PNG", b"GIF8")
+
+
+def sniffed(data: bytes) -> bool:
+    return (data.startswith(MAGIC) or (data[:4] == b"RIFF" and data[8:12] in (b"WAVE", b"WEBP"))
+            or data[4:8] == b"ftyp")
+
+
+def media_name_ok(name) -> bool:
+    return (isinstance(name, str) and 1 <= len(name) <= 100 and not name.startswith(".") and ".." not in name
+            and all(c.isalnum() or c in "._-" for c in name) and not name.startswith(("audio.", "picture.")))
+
+
+def check_media(files) -> list:
+    """create.media as mining.md checks it, whole, before any write: [(filename, bytes)]."""
+    if not isinstance(files, list) or len(files) > 8:
+        raise BadRequest("media: at most 8 files")
+    out, total, names = [], 0, set()
+    for item in files:
+        check_keys("media", item)
+        name = item["filename"]
+        if not media_name_ok(name) or name in names:
+            raise BadRequest(f"media file name {name!r}")
+        try:
+            data = base64.b64decode(item["data"], validate=True)
+        except ValueError:
+            raise BadRequest(f"media {name}: not base64") from None
+        total += len(data)
+        if len(data) > 2 * 1024 * 1024 or total > 8 * 1024 * 1024:
+            raise BadRequest(f"media {name}: too large")
+        if not sniffed(data):
+            raise BadRequest(f"media {name}: neither audio nor an image")
+        names.add(name)
+        out.append((name, data))
+    return out
 
 
 def check_keys(kind: str, body) -> None:
@@ -275,6 +316,7 @@ class FakeCore:
         if "mining.create" not in self.capabilities:
             return error(501, "not_implemented", "mining")
         op_id = body["operation_id"]
+        files = check_media(body["create"].get("media") or [])
         fingerprint = json.dumps(body, sort_keys=True, ensure_ascii=False)
         held = self.operations.get(op_id)
         if held and held["fingerprint"] != fingerprint:
@@ -314,14 +356,27 @@ class FakeCore:
                 op["state"] = "done"
                 if op["outcome"] == "created":
                     op["note_id"] = 1730000000000 + len(self.notes) + 1
-                    self.notes.append({"note_id": op["note_id"], **op["body"]})
+                    # Stored as juracore_<op>_<name>; the fields' references follow.
+                    create = op["body"]["create"]
+                    stored = {}
+                    for item in create.get("media") or []:
+                        stored[item["filename"]] = f"juracore_{op['body']['operation_id'][:8]}_{item['filename']}"
+                    fields = {}
+                    for key, value in (create.get("fields") or {}).items():
+                        for name, new in stored.items():
+                            value = value.replace(f"[sound:{name}]", f"[sound:{new}]").replace(f'src="{name}"', f'src="{new}"')
+                        fields[key] = value
+                    op["media_stored"] = list(stored.values())
+                    self.notes.append({"note_id": op["note_id"], **op["body"], "stored_fields": fields,
+                                       "stored_media": {stored[n]: hashlib.sha256(base64.b64decode(i["data"])).hexdigest()
+                                                        for i in create.get("media") or [] for n in [i["filename"]]}})
                 else:
                     op["note_id"] = self.deck_rows[0][0]
         body = op["body"]
         answer = {"operation_id": body["operation_id"], "kind": "create", "state": op["state"],
                   "outcome": op.get("outcome") if op["state"] == "done" else None, "note_id": op.get("note_id"),
                   "fields": ["Sentence"] if op.get("outcome") == "created" else [],
-                  "media": [], "error": op.get("error"), "repeat": repeat}
+                  "media": op.get("media_stored", []), "error": op.get("error"), "repeat": repeat}
         return (200 if op["state"] in ("done", "failed") else 202), answer
 
 
@@ -457,7 +512,11 @@ def yomitan_handler():
                 reading = ENTRIES.get(term, ("", ""))[0]
                 fields = {m: f"<span>{m} of {term}</span>" for m in body["markers"]}
                 fields.update({"expression": term, "reading": reading})
-                out = {"fields": [fields], "audioMedia": [], "dictionaryMedia": []}
+                audio_name = f"yomitan_audio_{term}_{reading}.mp3"
+                fields["audio"] = f"[sound:{audio_name}]"
+                out = {"fields": [fields], "dictionaryMedia": [],
+                       "audioMedia": [{"term": term, "reading": reading, "ankiFilename": audio_name,
+                                       "content": base64.b64encode(b"ID3\x04\x00fake audio").decode()}]}
             else:
                 out = {}
             data = json.dumps(out, ensure_ascii=False).encode()

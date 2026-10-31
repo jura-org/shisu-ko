@@ -2,6 +2,7 @@
 """The portal as a JuraCore API v1 client, against fake_core.FakeCore: the access flow, sessions
 and cue diffs, the deck, card templates and mining."""
 
+import base64
 import http.client
 import json
 import os
@@ -589,30 +590,68 @@ def test_a_slow_answer_is_not_offline(tmp_path):
     assert caught.value.code == "timeout" and core.state == "online"
 
 
-def test_fields_no_role_fills_are_rendered_through_yomitan_and_sent(tmp_path, core, monkeypatch):
+def test_fields_no_role_fills_are_rendered_through_yomitan_and_sent_with_their_files(tmp_path, core, monkeypatch):
     fake, port = core
     services = online(tmp_path, port)
     rendered = []
+    mp3 = base64.b64encode(b"ID3\x04\x00 an mp3").decode()
+    png = base64.b64encode(b"\x89PNG\r\n\x1a\n a png").decode()
 
     def yomitan(action, payload, timeout=20.0):
         if action == "termEntries":
             return {"dictionaryEntries": [{"headwords": [{"term": "領域", "reading": "りょういき"}]}]}
         rendered.append(payload["markers"])
-        return {"fields": [{"expression": "領域", "reading": "りょういき", "glossary": "<ol><li>territory</li></ol>",
-                            "pitch-accents": "<span>1</span>"}],
-                "dictionaryMedia": []}
+        return {"fields": [{"expression": "領域", "reading": "りょういき",
+                            "glossary": '<ol><li>territory</li></ol><img src="dict/pic 1.png">',
+                            "pitch-accents": "<span>1</span>", "audio": "[sound:yomitan_audio_領域.mp3]"}],
+                "audioMedia": [{"term": "領域", "reading": "りょういき", "ankiFilename": "yomitan_audio_領域.mp3", "content": mp3},
+                               {"term": "他", "reading": "た", "ankiFilename": "other.mp3", "content": mp3}],
+                "dictionaryMedia": [{"ankiFilename": "dict/pic 1.png", "content": png},
+                                    {"ankiFilename": "unused.png", "content": png}]}
 
     monkeypatch.setattr(portal, "yomitan", yomitan)
     own_template(services, layout={**LAYOUT, "Glossary": "{glossary}", "PitchAccent": "{pitch-accents}",
                                    "Audio": "{audio}"})
     sync = page_sync(services)
-    status, _ = services.mine(mine_body(sync, extra_tags=["phone", "Bad Tag", "x" * 40]))
+    status, answer = services.mine(mine_body(sync, extra_tags=["phone", "Bad Tag", "x" * 40]))
     sent = fake.sent("POST", "/v1/mine")[-1]["body"]["create"]
-    assert status == 200
-    # Yomitan's word audio would name a file nobody stores: that field stays empty and is not sent.
-    assert sent["fields"] == {"Glossary": "<ol><li>territory</li></ol>", "PitchAccent": "<span>1</span>"}
-    assert rendered == [["expression", "glossary", "pitch-accents", "reading"]]
+    assert status == 200 and answer["ok"]
+    # The word audio and the image the glossary shows go as bytes, under names JuraCore takes; the
+    # fields name them so. A file no field names stays home.
+    assert sent["fields"] == {"Glossary": '<ol><li>territory</li></ol><img src="dict_pic_1.png">',
+                              "PitchAccent": "<span>1</span>", "Audio": "[sound:yomitan_audio_領域.mp3]"}
+    assert sent["media"] == [{"filename": "yomitan_audio_領域.mp3", "data": mp3}, {"filename": "dict_pic_1.png", "data": png}]
+    assert rendered == [["audio", "expression", "glossary", "pitch-accents", "reading"]]
     assert sent["highlight"] == [0, 2] and sent["tags"] == ["phone"]
+    stored = fake.notes[-1]["stored_fields"]
+    assert stored["Audio"] == f"[sound:juracore_{'a1b2c3d4'}_yomitan_audio_領域.mp3]"
+
+
+def test_media_names_and_limits():
+    for name in ("yomitan_audio_領域.mp3", "a-b_c.png"):
+        assert portal.media_name(name) == name
+    assert portal.media_name("dict/pic 1.png") == "dict_pic_1.png"
+    assert portal.media_name(".hidden.mp3") == "y_.hidden.mp3" and portal.media_name("audio.mp3") == "y_audio.mp3"
+    assert portal.media_name("a..b.mp3") == "a.b.mp3"
+    long = portal.media_name("x" * 150 + ".mp3")
+    assert len(long) == 100 and long.endswith(".mp3")
+    big = base64.b64encode(b"ID3" + b"\0" * (2 * 1024 * 1024)).decode()
+    small = base64.b64encode(b"ID3 small").decode()
+    fields = {"A": "[sound:big.mp3]", "B": "[sound:s.mp3]"}
+    out, media = portal.media_for(fields, [{"ankiFilename": "big.mp3", "content": big}, {"ankiFilename": "s.mp3", "content": small}])
+    assert out == {"A": "", "B": "[sound:s.mp3]"} and [m["filename"] for m in media] == ["s.mp3"]
+    nine = [{"ankiFilename": f"f{i}.mp3", "content": small} for i in range(9)]
+    out, media = portal.media_for({"A": "".join(f"[sound:f{i}.mp3]" for i in range(9))}, nine)
+    assert len(media) == 8 and out["A"] == "".join(f"[sound:f{i}.mp3]" for i in range(8))
+
+
+def test_the_fake_core_refuses_what_juracore_refuses_in_media(tmp_path, core):
+    for bad in ([{"filename": "audio.mp3", "data": base64.b64encode(b"ID3x").decode()}],
+                [{"filename": "a.txt", "data": base64.b64encode(b"hello").decode()}],
+                [{"filename": "a/b.mp3", "data": base64.b64encode(b"ID3x").decode()}]):
+        with pytest.raises(fake_core.BadRequest):
+            fake_core.check_media(bad)
+    assert fake_core.check_media([{"filename": "領域.ogg", "data": base64.b64encode(b"OggS..").decode()}])[0][0] == "領域.ogg"
 
 
 def test_a_plain_sentence_field_is_not_bolded_and_a_bad_span_sends_none(tmp_path, core):

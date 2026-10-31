@@ -179,8 +179,13 @@ try {
     && mine.create.template === "shisu-ko-portal" && mine.create.word === "領域" && mine.selection.cue
     && mine.selection.cue.revision === 1 && mine.selection.text === "領域まで行きましょう", JSON.stringify(mine && mine.selection));
   const extra = mine && mine.create.fields;
-  check("fields no role fills go along, rendered by Yomitan, word audio left out", extra && extra.Glossary === "<span>glossary of 領域</span>"
-    && extra.PitchAccent === "<span>pitch-accents of 領域</span>" && !("Audio" in extra), JSON.stringify(extra));
+  check("fields no role fills go along, rendered by Yomitan", extra && extra.Glossary === "<span>glossary of 領域</span>"
+    && extra.PitchAccent === "<span>pitch-accents of 領域</span>" && extra.Audio === "[sound:yomitan_audio_領域_りょういき.mp3]", JSON.stringify(extra));
+  const files = (mine && mine.create.media) || [];
+  check("the word audio goes along as bytes from Yomitan", files.length === 1 && files[0].filename === "yomitan_audio_領域_りょういき.mp3"
+    && Buffer.from(files[0].data, "base64").subarray(0, 3).toString() === "ID3", JSON.stringify(files.map((f) => f.filename)));
+  const note = after.notes[after.notes.length - 1];
+  check("the card's audio field names the file JuraCore stored", note && /^\[sound:juracore_[0-9a-f]{8}_yomitan_audio_領域_りょういき\.mp3\]$/.test(note.stored_fields.Audio), note && note.stored_fields.Audio);
   check("the word is bolded by its span", mine && JSON.stringify(mine.create.highlight) === "[0,2]", JSON.stringify(mine && mine.create.highlight));
   check("one card, however the answer travelled", after.notes.length === 1, String(after.notes.length));
   await page.waitForTimeout(400);

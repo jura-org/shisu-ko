@@ -86,9 +86,15 @@ PORTAL_SOURCES = {
 ROLE_OF = {"{expression}": "word", "{reading}": "reading", SENTENCE_CLOZE: "sentence",
            "{portal-sentence}": "sentence", "{portal-sentence-audio}": "sentence_audio",
            "{portal-picture}": "picture", "{popup-selection-text}": "meaning"}
-# Markers the portal cannot fill outside a role: media a field would reference but nobody stores
-# (JuraCore stores only the media it makes; the portal never writes to Anki).
-UNSTORABLE_MARKERS = {"audio", "portal-picture", "portal-sentence-audio"}
+# Markers the portal cannot fill outside a role: JuraCore's own clip and picture go only into
+# their roles' fields.
+UNSTORABLE_MARKERS = {"portal-picture", "portal-sentence-audio"}
+# create.media (api/openapi.yaml, MineMedia): the files the portal's fields reference, Yomitan's
+# word audio and dictionary images, sent as bytes. JuraCore stores them and rewrites the references.
+MEDIA_FILES_MAX = 8
+MEDIA_FILE_BYTES = 2 * 1024 * 1024
+MEDIA_TOTAL_BYTES = 8 * 1024 * 1024
+MEDIA_NAME_CHARS = 100
 # Yomitan's own markers (the ones its Anki settings offer for terms) shown in the setup screen.
 YOMITAN_MARKERS = [
     "expression", "reading", "furigana", "furigana-plain", "glossary", "glossary-brief",
@@ -236,6 +242,57 @@ def utf16_span(text: str, span) -> list[int] | None:
     except UnicodeDecodeError:
         return None
     return [start, end]
+
+
+def media_name(name: str) -> str:
+    """A name JuraCore takes for a client's file (miner.rs valid_media_name()): letters, digits and
+    . _ - of any script, at most 100 characters, no leading dot, no "..", not audio.* or picture.*.
+    Anything else is mapped onto one, keeping the extension."""
+    clean = "".join(c if c.isalnum() or c in "._-" else "_" for c in name)
+    while ".." in clean:
+        clean = clean.replace("..", ".")
+    stem, dot, ext = clean.rpartition(".")
+    if dot and len(ext) <= 8:
+        clean = stem[:MEDIA_NAME_CHARS - len(ext) - 1] + "." + ext
+    clean = clean[:MEDIA_NAME_CHARS]
+    if not clean or clean.startswith(".") or clean.startswith(("audio.", "picture.")):
+        clean = ("y_" + clean)[:MEDIA_NAME_CHARS]
+    return clean
+
+
+def referenced(value: str, name: str) -> bool:
+    return f"[sound:{name}]" in value or f'src="{name}"' in value or f"src='{name}'" in value
+
+
+def media_for(fields: dict, files: list[dict]) -> tuple[dict, list[dict]]:
+    """create.media for the files the rendered fields reference: Yomitan's `{ankiFilename,
+    content (base64)}` items, renamed where JuraCore would refuse the name (the fields follow),
+    within the contract's limits. A sound that cannot go is taken out of its field rather than left
+    pointing at nothing; an image that cannot go is logged."""
+    out, total, seen = [], 0, set()
+    for item in files:
+        name, data = item.get("ankiFilename"), item.get("content")
+        if not (isinstance(name, str) and isinstance(data, str)) or name in seen:
+            continue
+        if not any(referenced(v, name) for v in fields.values()):
+            continue
+        seen.add(name)
+        try:
+            size = len(base64.b64decode(data, validate=True))
+        except ValueError:
+            size = -1
+        fits = 0 < size <= MEDIA_FILE_BYTES and total + size <= MEDIA_TOTAL_BYTES and len(out) < MEDIA_FILES_MAX
+        if not fits:
+            log.warning("media %s left out (%s bytes; at most %d files, 2 MiB each, 8 MiB in all)", name, size, MEDIA_FILES_MAX)
+            fields = {k: v.replace(f"[sound:{name}]", "") for k, v in fields.items()}
+            continue
+        safe = media_name(name)
+        if safe != name:
+            fields = {k: v.replace(f"[sound:{name}]", f"[sound:{safe}]").replace(f'src="{name}"', f'src="{safe}"')
+                      .replace(f"src='{name}'", f"src='{safe}'") for k, v in fields.items()}
+        total += size
+        out.append({"filename": safe, "data": data})
+    return fields, out
 
 
 def build_cloze(text: str, span: list[int]) -> tuple[str, str, str]:
@@ -1525,29 +1582,31 @@ class Services:
         if tags:
             create["tags"] = tags
         if extras:
-            fields = self.render_extras(extras, term, reading, text, span, definition)
+            fields, media = self.render_extras(extras, term, reading, text, span, definition)
             if fields:
                 create["fields"] = fields
+            if media:
+                create["media"] = media
         return {"operation_id": job, "kind": "create",
                 "selection": {"source": f"youtube:{video_id}", "range": [start, end], "text": text[:2000], "cue": ref},
                 "create": create}
 
-    def render_extras(self, extras: dict, term: str, reading: str, text: str, span, definition: str) -> dict:
-        """The fields of the portal's own template that no role fills, as HTML: Yomitan's markers
-        through the Yomitan API (with Yomitan's current profile, as the portal always rendered
-        them), the portal's own from the line. Media nobody stores (Yomitan's word audio, a
-        picture or clip outside its role) renders empty: JuraCore stores only the media it makes,
-        and the portal never writes to Anki."""
+    def render_extras(self, extras: dict, term: str, reading: str, text: str, span, definition: str) -> tuple[dict, list]:
+        """The fields of the portal's own template that no role fills, as HTML, and the files they
+        reference: Yomitan's markers through the Yomitan API (with Yomitan's current profile, as
+        the portal always rendered them), its word audio and dictionary images as bytes from the
+        same answer (never a URL anyone names), the portal's own markers from the line. A picture
+        or clip outside its role renders empty: JuraCore's own media go into their roles' fields."""
         values = {"popup-selection-text": html.escape(definition, quote=False),
                   "portal-sentence": html.escape(text, quote=False)}
         prefix, body_, suffix = build_cloze(text, span) if span else (html.escape(text, quote=False), "", "")
         values.update({"cloze-prefix": prefix, "cloze-body": body_, "cloze-suffix": suffix})
         wanted = template_markers(extras) - PORTAL_MARKERS - UNSTORABLE_MARKERS
-        dictionary_media = []
+        files = []
         if wanted:
             found = self.anki_fields(term, reading, wanted)
             values.update({k: v for k, v in found["fields"].items() if isinstance(v, str)})
-            dictionary_media = [m.get("ankiFilename") for m in found["dictionaryMedia"] if m.get("ankiFilename")]
+            files = found["audio"] + found["dictionaryMedia"]
         for marker in UNSTORABLE_MARKERS:
             values[marker] = ""
         out = {}
@@ -1555,9 +1614,7 @@ class Services:
             value = render_template(template, values)[:CREATE_FIELD_CHARS]
             if value:
                 out[name] = value
-                if any(f in value for f in dictionary_media):
-                    log.info("field %s names a dictionary image the portal cannot store in Anki", name)
-        return out
+        return media_for(out, files)
 
     def anki_fields(self, term: str, reading: str, markers) -> dict:
         """Yomitan's rendered card fields for the entry with this headword and reading."""
@@ -1579,7 +1636,10 @@ class Services:
             if f.get("expression") == term and (not reading or f.get("reading") == reading):
                 chosen = f
                 break
-        return {"fields": chosen, "dictionaryMedia": result.get("dictionaryMedia") or []}
+        # The word audio of the entry chosen, as Yomitan's own Anki export takes it.
+        audio = [m for m in result.get("audioMedia") or []
+                 if m.get("term") == chosen.get("expression") and m.get("reading") == chosen.get("reading")]
+        return {"fields": chosen, "audio": audio[:1], "dictionaryMedia": result.get("dictionaryMedia") or []}
 
     def card_info(self) -> dict:
         """Settings > Anki: the choice in force, JuraCore's templates, its decks, and what is fixed."""
