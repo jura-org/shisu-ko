@@ -7,6 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { createHash, createHmac } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
 import { chromium } from "playwright";
@@ -65,7 +66,8 @@ function deckAnswer(query) {
 // media is still being made: the extension must ask again with the same id.
 const mining = { bodies: [], asked: new Map(), noAnki: false, clips: [], registrations: [] };
 // The access the fixture JuraCore hands out: one request, approved at its first poll.
-const access = { requests: [], polls: 0, tokens: new Set(), origins: new Set(), unauthorized: 0 };
+// Every token-bearing request and every proof, in order: the proof must come first.
+const access = { requests: [], polls: 0, tokens: new Set(), grants: new Map(), origins: new Set(), unauthorized: 0, order: [] };
 const sessions = new Map(); // id -> {source, cursor}
 async function requestBody(req) {
   let body = "";
@@ -125,8 +127,10 @@ const api = await listen(async (req, res) => {
     if (request.status !== "pending") return json(res, { id: request.id, status: request.status });
     request.status = "approved";
     const token = `jct_${hex(64)}`;
+    const grantId = `g_${hex(32)}`;
     access.tokens.add(token);
-    return json(res, { id: request.id, status: "approved", token, grant: { id: `g_${hex(32)}`, name: "Shisu-ko", kind: "always",
+    access.grants.set(grantId, token);
+    return json(res, { id: request.id, status: "approved", token, grant: { id: grantId, name: "Shisu-ko", kind: "always",
       origin: { kind: "chrome_extension", origin: request.origin, label: "Chrome extension" }, scopes: request.body.scopes, created_at: Date.now(), last_used_at: null } });
   }
   if (path === "/anki") {
@@ -134,7 +138,18 @@ const api = await listen(async (req, res) => {
     anki.actions.push(request.action || req.method);
     return json(res, { result: null, error: "the extension must not call AnkiConnect" }, 400);
   }
+  // trust.md, "Proving the server": the daemon proves it holds the grant's token hash.
+  if (path === "/v1/proof") {
+    access.order.push("proof");
+    const grant = url.searchParams.get("grant");
+    const nonce = url.searchParams.get("nonce") || "";
+    const held = access.grants.get(grant);
+    if (!held || !/^[A-Za-z0-9_-]{32,128}$/.test(nonce)) return json(res, { error: { code: "not_found", message: "no such grant" } }, 404);
+    const key = createHash("sha256").update(held).digest();
+    return json(res, { grant, port: api.port, mac: createHmac("sha256", key).update(`juracore-proof-v1\n${grant}\n${nonce}\n${api.port}`).digest("hex") });
+  }
   const token = (req.headers.authorization || "").replace(/^Bearer /, "");
+  if (token.startsWith("jct_")) access.order.push("token");
   if (!access.tokens.has(token)) {
     access.unauthorized++;
     return json(res, { error: { code: "unauthorized", message: "no token" } }, 401);
@@ -297,6 +312,7 @@ try {
   await poll(() => page.locator(".shisuko-subtext").textContent(), (value) => value.includes("これはテスト字幕です"), 10000);
   assert.ok(syncCount > 0, "content script must reach the fixture JuraCore");
   assert.equal(access.unauthorized, 0, "every call after the approval carries the token");
+  assert.equal(access.order[0], "proof", "the server proved itself before the first token went out");
 
   // The word colours from JuraCore's rows: テスト new with its heiban overbar, 字幕 learned.
   const marks = () => page.locator(".shisuko-subtext .shisuko-word").evaluateAll((spans) => spans.map((s) => [s.textContent, s.dataset.status || null, s.dataset.pitch || null]));
@@ -537,6 +553,9 @@ try {
   assert.deepEqual(anki.actions, [], `the extension called AnkiConnect: ${anki.actions.join(", ")}`);
   assert.equal(access.requests.length, 1, "asked for access once, and the token outlived the worker");
   assert.equal(access.unauthorized, 0);
+  // One proof per connection: the first, and one per service worker the run restarted.
+  const proofs = access.order.filter((step) => step === "proof").length;
+  assert.ok(proofs >= 1 && proofs <= 3, `proofs ${proofs}: once per connection, not once per call`);
   assert.deepEqual([...access.origins], [`chrome-extension://${extensionId}`], "every request carried the extension's origin");
   // The log sees the worker: every /v1/info went out from it.
   assert.ok(requests.some((url) => url.startsWith(`http://127.0.0.1:${api.port}/v1/info`)), "the request log must see the service worker's fetches");
