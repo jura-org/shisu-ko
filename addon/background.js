@@ -221,6 +221,7 @@ async function coreRequest(method, path, opts = {}) {
   } catch (err) {
     const timedOut = !!err && err.name === "AbortError";
     infoCache = null; // nothing answered: the next question asks /v1/info again
+    proven = null; // and whatever answers next proves itself again before it sees a token
     return { ok: false, offline: true, timedOut, error: { code: "offline", message: timedOut ? "JuraCore timed out" : "JuraCore is not running" } };
   } finally {
     clearTimeout(timer);
@@ -455,7 +456,8 @@ async function pollAccess(access) {
       if (typeof data.token !== "string" || !TOKEN_RE.test(data.token)) return saveAccess({ state: "none" });
       const grant = data.grant && typeof data.grant === "object" ? data.grant : {};
       const scopes = Array.isArray(grant.scopes) ? grant.scopes.filter((s) => typeof s === "string") : SCOPES.slice();
-      return saveAccess({ state: "approved", token: data.token, scopes, grant: { id: String(grant.id || ""), kind: String(grant.kind || "") } });
+      // The grant's id names the token in every proof the server gives (proveServer()).
+      return saveAccess({ state: "approved", token: data.token, scopes, grant: { id: GRANT_ID_RE.test(String(grant.id)) ? grant.id : "", kind: String(grant.kind || "") } });
     }
     case "denied":
       return saveAccess({ state: "denied" });
@@ -474,10 +476,83 @@ async function forgetToken() {
   await saveAccess({ state: "none" });
 }
 
-// A request with the token. 401 drops the token (above) and says so with `access`.
+// ------------------------------------------------------------------ proving the server
+
+// While JuraCore is down any program may listen on its port, and the token would go to it. So
+// the token goes only to a server that proved it holds the grant's token hash (trust.md,
+// "Proving the server"): GET /v1/proof with a fresh nonce and no token, answered with
+// mac = HMAC-SHA256(key = SHA-256(token), "juracore-proof-v1\n<grant>\n<nonce>\n<port>"), the port
+// being the server's own, which must be the one connected to (a squatter relaying the challenge to
+// a daemon elsewhere gets that daemon's port). A proof holds until a request fails to connect
+// (coreRequest() drops it) or the background restarts: one request, not one per call.
+const GRANT_ID_RE = /^g_[0-9a-f]{32}$/;
+const PROOF_LABEL = "juracore-proof-v1";
+const UNVERIFIED_TEXT = "JuraCore could not be verified";
+let proven = null; // {base, grant} of the last server that proved itself
+
+function hex(bytes) {
+  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// The MAC a real daemon answers with, as 64 hex characters. Pure but for WebCrypto.
+async function proofMac(token, grant, nonce, port) {
+  const encode = (text) => new TextEncoder().encode(text);
+  const key = await crypto.subtle.digest("SHA-256", encode(token));
+  const hmac = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return hex(await crypto.subtle.sign("HMAC", hmac, encode(`${PROOF_LABEL}\n${grant}\n${nonce}\n${port}`)));
+}
+
+// Two strings of the same length compared without stopping at the first difference.
+function sameInConstantTime(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+// The TCP port of the address the requests go to (coreBase() always yields http://).
+function basePort(base) {
+  const m = /:(\d{1,5})$/.exec(base);
+  return m ? Number(m[1]) : 80;
+}
+
+// Whether the server at the current address has proved itself for this grant, asking it once
+// when it has not. Resolves {ok: true}, or {ok: false} with `offline` when nothing answered;
+// never rejects, and never sends the token.
+async function proveServer(access) {
+  const base = coreBase(await getSettings());
+  const grant = access.grant && access.grant.id;
+  if (!GRANT_ID_RE.test(String(grant))) return { ok: false };
+  if (proven && proven.base === base && proven.grant === grant) return { ok: true };
+  const nonce = hex(crypto.getRandomValues(new Uint8Array(16)));
+  const res = await coreRequest("GET", `/v1/proof?grant=${grant}&nonce=${nonce}`);
+  if (!res.ok) {
+    if (res.offline) return { ok: false, offline: true };
+    // JuraCore knows no such grant: it was revoked or ended, and the token with it.
+    if (res.status === 404 && res.error.code === "not_found") await forgetToken();
+    return { ok: false };
+  }
+  const answer = res.data && typeof res.data === "object" ? res.data : {};
+  const port = basePort(base);
+  if (answer.grant !== grant || answer.port !== port || typeof answer.mac !== "string") return { ok: false };
+  const expected = await proofMac(access.token, grant, nonce, port);
+  if (!sameInConstantTime(answer.mac.toLowerCase(), expected)) return { ok: false };
+  proven = { base, grant };
+  return { ok: true };
+}
+
+// A request with the token, sent only to a server that proved itself. 401 drops the token
+// (above) and says so with `access`.
 async function authedRequest(method, path, opts = {}) {
   const access = await loadAccess();
   if (!access.token) return { ok: false, access: true, error: { code: "unauthorized", message: accessText(access) } };
+  const proof = await proveServer(access);
+  if (!proof.ok) {
+    if (proof.offline) return { ok: false, offline: true, error: { code: "offline", message: "JuraCore is not running" } };
+    const after = await loadAccess();
+    if (!after.token) return { ok: false, access: true, error: { code: "unauthorized", message: accessText(after) } };
+    return { ok: false, unverified: true, error: { code: "unverified", message: UNVERIFIED_TEXT } };
+  }
   const res = await coreRequest(method, path, { ...opts, bearer: access.token });
   if (!res.ok && res.status === 401) {
     await forgetToken();
@@ -502,6 +577,13 @@ async function gate({ caps = [], scope = null, ask = true } = {}) {
   if (access.state !== "approved" || !access.token) return { ok: false, core: "access", access: publicAccess(access), error: accessText(access) };
   if (scope && !hasScope(access, scope)) {
     return { ok: false, core: "scope", scope, error: `JuraCore did not allow Shisu-ko to ${SCOPE_WORDS[scope] || scope}` };
+  }
+  const proof = await proveServer(access);
+  if (!proof.ok) {
+    if (proof.offline) return { ok: false, offline: true, error: "JuraCore is not running" };
+    const after = await loadAccess();
+    if (!after.token) return { ok: false, core: "access", access: publicAccess(after), error: accessText(after) };
+    return { ok: false, core: "unverified", error: UNVERIFIED_TEXT };
   }
   return { ok: true, info, access };
 }
@@ -557,9 +639,19 @@ async function coreStatus(msg) {
     await setBadge(true);
     return { reachable: true, compatible: false, info: shown, error: `JuraCore speaks contract ${info.contract || "unknown"}; this Shisu-ko speaks 1.x` };
   }
-  const access = await ensureAccess({ ask: true });
+  let access = await ensureAccess({ ask: true });
+  // An approved token is only ever sent to a server that proves itself; the popup says when the
+  // one at this address does not.
+  let verified = null;
+  if (access.state === "approved" && access.token) {
+    const proof = await proveServer(access);
+    if (proof.offline) return { reachable: false, error: "JuraCore is not running" };
+    verified = proof.ok;
+    access = await loadAccess(); // a proof refused for an unknown grant dropped the token
+  }
   const missing = [...SUBTITLE_CAPABILITIES, "transcription"].filter((c) => !capable(info, c));
-  return { reachable: true, compatible: true, info: shown, access: publicAccess(access), accessText: accessText(access), missing, missingText: missing.length ? missingText(missing) : null };
+  return { reachable: true, compatible: true, info: shown, access: publicAccess(access), accessText: accessText(access), verified,
+    verifiedText: verified === false ? UNVERIFIED_TEXT : null, missing, missingText: missing.length ? missingText(missing) : null };
 }
 
 // ------------------------------------------------------------------ sessions

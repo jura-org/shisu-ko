@@ -1,5 +1,7 @@
 "use strict";
 
+const nodeCrypto = require("node:crypto");
+
 // A JuraCore daemon in memory, speaking the part of API v1 the extension uses (api/openapi.yaml in
 // the JuraCore repository): /v1/info, the access request and its poll, sessions and their sync
 // with a cursor diff, the enrichment registration, /v1/mine with operation records, the deck,
@@ -43,6 +45,10 @@ function fakeCore(overrides = {}) {
     grantKind: "always",
     requests: new Map(), // id -> {secret, status, scopes, tokenGiven}
     tokens: new Set(),
+    grants: new Map(), // grant id -> token: what the proof is made from
+    // A squatter on the port: it answers the proof with a MAC it cannot make, and records every
+    // Authorization header it is sent (`calls`).
+    squat: false,
     sessions: new Map(), // id -> {source, model, cursor, anki}
     results: { [RESULT]: { model: "large-v3", weights: "w1", revision: 1, language: "ja" } },
     cues: [{ result: RESULT, id: 1, start: 0, end: 3, text: "これはテスト字幕です" }],
@@ -60,7 +66,17 @@ function fakeCore(overrides = {}) {
   };
   core.revokeAll = () => {
     core.tokens.clear();
+    core.grants.clear();
     core.sessions.clear();
+  };
+  core.addGrant = (grant, token) => {
+    core.tokens.add(token);
+    core.grants.set(grant, token);
+  };
+  // trust.md, "Proving the server": HMAC-SHA256(key = SHA-256(token), label, grant, nonce, port).
+  core.proofMac = (token, grant, nonce, port) => {
+    const key = nodeCrypto.createHash("sha256").update(token).digest();
+    return nodeCrypto.createHmac("sha256", key).update(`juracore-proof-v1\n${grant}\n${nonce}\n${port}`).digest("hex");
   };
   core.of = (path) => core.calls.filter((c) => c.path === path || (path instanceof RegExp && path.test(c.path)));
 
@@ -73,6 +89,16 @@ function fakeCore(overrides = {}) {
     core.calls.push({ method, path, query: Object.fromEntries(u.searchParams), body, auth, base: `${u.protocol}//${u.host}` });
     if (!core.online) throw new TypeError("NetworkError when attempting to fetch resource.");
     if (path === "/v1/info") return response(200, core.info);
+    if (path === "/v1/proof") {
+      const grant = u.searchParams.get("grant");
+      const nonce = u.searchParams.get("nonce");
+      const port = Number(u.port || 80);
+      if (core.squat) return response(200, { grant, port, mac: "0".repeat(64) });
+      if (!/^[A-Za-z0-9_-]{32,128}$/.test(nonce || "")) return error(400, "bad_request", "bad nonce", { details: { field: "nonce" } });
+      const token = core.grants.get(grant);
+      if (!token) return error(404, "not_found", "no such grant");
+      return response(200, { grant, port: core.proofPort || port, mac: core.proofMac(token, grant, nonce, core.proofPort || port) });
+    }
     if (path === "/v1/clients/request" && method === "POST") {
       if (core.limited) return error(429, "rate_limited", "denied recently; ask again later", { retry_after: core.limited });
       const id = `r_${hex(32, ++counter)}`;
@@ -91,13 +117,15 @@ function fakeCore(overrides = {}) {
       if (!request.tokenGiven) {
         request.tokenGiven = true;
         const token = `jct_${hex(64, ++counter)}`;
-        core.tokens.add(token);
+        const grantId = `g_${hex(32, counter)}`;
+        core.addGrant(grantId, token);
         answer.token = token;
-        answer.grant = { id: `g_${hex(32, counter)}`, name: "Shisu-ko", kind: core.grantKind, origin: { kind: "firefox_extension", origin: "moz-extension://test", label: "x" },
+        answer.grant = { id: grantId, name: "Shisu-ko", kind: core.grantKind, origin: { kind: "firefox_extension", origin: "moz-extension://test", label: "x" },
           scopes: core.grantScopes || request.scopes, created_at: 0, last_used_at: null };
       }
       return response(200, answer);
     }
+    if (core.squat) return error(500, "internal", "a squatter answers anything");
     if (!auth || !core.tokens.has(auth)) return error(401, "unauthorized", "no token, or one that was revoked");
     if (path === "/v1/sessions" && method === "POST") {
       if (core.refuseModel && body.model === core.refuseModel) return error(400, "bad_request", `unknown model ${body.model}`, { details: { field: "model" } });

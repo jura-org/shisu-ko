@@ -506,6 +506,9 @@ function statusView() {
     const wait = access.state === "limited" && access.retryIn > 0;
     return { word: "No access", cls: "badge bad", evidence: text + (wait ? ` (${access.retryIn} s)` : ""), ask: true, askDisabled: wait };
   }
+  // Something answers at the address but could not prove it is the viewer's own JuraCore: the
+  // token is not sent to it (background.js, proveServer()).
+  if (core.verified === false) return { word: "JuraCore not verified", cls: "badge bad", evidence: String(core.verifiedText || "JuraCore could not be verified") };
   const info = core.info || {};
   const parts = [`JuraCore ${info.version || ""}`.trim(), `contract ${info.contract || "?"}`];
   if (access.kind === "once") parts.push("allowed once");
@@ -559,7 +562,7 @@ async function checkCore(first) {
   takeCore(res);
 }
 
-const approved = (answer) => !!(answer && answer.reachable && answer.compatible && answer.access && answer.access.state === "approved");
+const approved = (answer) => !!(answer && answer.reachable && answer.compatible && answer.access && answer.access.state === "approved" && answer.verified !== false);
 
 function takeCore(res) {
   const wasApproved = approved(core);

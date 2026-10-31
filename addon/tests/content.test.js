@@ -633,7 +633,7 @@ test("what stands between the tab and JuraCore: waiting for access is no error, 
   pending.api.updateStatus();
   assert.equal(el.textContent, "Shisu-ko: JuraCore asks you to allow Shisu-ko");
   assert.ok(!el.classes.has("shisuko-status-error") && !el.classes.has("shisuko-hidden"));
-  for (const [core, access] of [["access", { state: "denied" }], ["incompatible", undefined], ["unsupported", undefined], ["scope", undefined]]) {
+  for (const [core, access] of [["access", { state: "denied" }], ["incompatible", undefined], ["unsupported", undefined], ["scope", undefined], ["unverified", undefined]]) {
     const { api } = await syncWith({ ok: false, core, access, error: `the ${core} line` }, "");
     assert.deepEqual(plain(api.state.coreProblem), { text: `the ${core} line`, error: true }, core);
     assert.deepEqual(plain(api.statusText({ enabled: true, videoId: "abcdef1234", coreProblem: api.state.coreProblem, showStatus: false })), { text: `Shisu-ko: the ${core} line`, isError: true });

@@ -7,13 +7,14 @@ const { fakeCore } = require("./_fakeCore");
 
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const TOKEN = `jct_${"b".repeat(64)}`;
+const GRANT = `g_${"b".repeat(32)}`;
 
 // Records every sync that actually reached JuraCore (a fake one, which let this profile in). A tab
 // told to stand by never gets there, so `calls` is the honest measure of what the election let
 // through.
 function recorder(calls) {
   const core = fakeCore();
-  core.tokens.add(TOKEN);
+  core.addGrant(GRANT, TOKEN);
   const fetch = async (url, init) => {
     if (String(url).endsWith("/sync")) calls.push({ url, body: init && init.body ? JSON.parse(init.body) : null });
     return core.fetch(url, init);
@@ -24,7 +25,7 @@ function recorder(calls) {
 
 // The background, with an approved token in storage.
 function loadBackground(opts = {}) {
-  const storage = makeMemoryStorage({ juracoreAccess: { state: "approved", token: TOKEN, scopes: ["transcribe", "media", "anki.read", "anki.write", "models"] } });
+  const storage = makeMemoryStorage({ juracoreAccess: { state: "approved", token: TOKEN, grant: { id: GRANT, kind: "always" }, scopes: ["transcribe", "media", "anki.read", "anki.write", "models"] } });
   return load({ storage, ...opts });
 }
 

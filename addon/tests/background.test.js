@@ -317,10 +317,12 @@ const TOKEN = `jct_${"a".repeat(64)}`;
 const ALL_SCOPES = ["transcribe", "media", "anki.read", "anki.write", "models"];
 
 // A profile JuraCore already let in: the token in storage.local, the fake daemon knowing it.
+const GRANT = `g_${"c".repeat(32)}`;
+
 function authorized(core, settings, scopes = ALL_SCOPES) {
-  core.tokens.add(TOKEN);
+  core.addGrant(GRANT, TOKEN);
   return makeMemoryStorage({
-    juracoreAccess: { state: "approved", token: TOKEN, scopes, grant: { id: "g_1", kind: "always" } },
+    juracoreAccess: { state: "approved", token: TOKEN, scopes, grant: { id: GRANT, kind: "always" } },
     ...(settings ? { settings } : {}),
   });
 }
@@ -990,4 +992,105 @@ test("the extension names none of the old server's endpoints", () => {
     assert.doesNotMatch(text, /["'`]\/(health|sync|clip|update|sessions)\b/, `${name} names an old endpoint`);
     assert.doesNotMatch(text, /8790/, `${name} names the old server's port`);
   }
+});
+
+// ------------------------------------------------------------------ proving the server
+
+const proofCalls = (core) => core.calls.filter((c) => c.path === "/v1/proof");
+const tokenBearing = (core) => core.calls.filter((c) => c.auth && c.auth.startsWith("jct_"));
+
+test("the proof's MAC is trust.md's vector", async () => {
+  const { sandbox } = loadBackground();
+  const mac = await sandbox.proofMac("jct_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    "g_00112233445566778899aabbccddeeff", "0123456789abcdef0123456789abcdef", 8780);
+  assert.equal(mac, "826387e3ea47d97838750881cd47fd5bc8d00e1467a7e74ca02e9d19e4bf1054");
+  assert.equal(sandbox.sameInConstantTime(mac, mac.slice()), true);
+  assert.equal(sandbox.sameInConstantTime(mac, mac.slice(0, -1) + "0"), false);
+  assert.equal(sandbox.sameInConstantTime(mac, mac.slice(1)), false);
+});
+
+test("the token goes out only after the server proved itself, once per connection, with a fresh nonce and no token", async () => {
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  assert.equal(plain(await bg.dispatch(SYNC(), 1)).ok, true);
+  await bg.dispatch(SYNC({ cursor: 1 }), 1);
+  await bg.dispatch({ type: "models" });
+  const [proof] = proofCalls(core);
+  assert.equal(proofCalls(core).length, 1, "one proof, not one per call");
+  assert.equal(proof.auth, null, "the proof request carries no token");
+  assert.equal(proof.query.grant, GRANT);
+  assert.match(proof.query.nonce, /^[0-9a-f]{32}$/);
+  assert.ok(core.calls.indexOf(proof) < core.calls.indexOf(tokenBearing(core)[0]), "proved before the first token");
+});
+
+test("a squatter on the port never sees the token, and the tab and the popup say JuraCore could not be verified", async () => {
+  const core = fakeCore({ squat: true });
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core, { enabled: true, cardStatus: true }) });
+  const sync = plain(await bg.dispatch(SYNC({ anki: ANKI }), 1));
+  assert.equal(sync.ok, false);
+  assert.equal(sync.core, "unverified");
+  assert.equal(sync.error, "JuraCore could not be verified");
+  assert.equal(plain(await bg.dispatch(MINE(), 1)).ok, false);
+  assert.equal(plain(await bg.dispatch({ type: "cardStatus" }, 1)).error, "JuraCore could not be verified");
+  assert.equal(plain(await bg.dispatch({ type: "models" })).ok, false);
+  await bg.dispatch({ type: "saveMine", videoId: "abcdef1234", cue: CUE, frame: FRAME });
+  const status = plain(await bg.dispatch({ type: "coreStatus" }));
+  assert.equal(status.verified, false);
+  assert.equal(status.verifiedText, "JuraCore could not be verified");
+  assert.deepEqual(tokenBearing(core), [], "no request carried the token");
+  assert.equal(bg.storage._dump().juracoreAccess.token, TOKEN, "a failed proof keeps the token for the real JuraCore");
+  assert.ok(proofCalls(core).length >= 1);
+});
+
+test("a proof for another port is refused: a squatter relaying the challenge to JuraCore elsewhere gets nothing", async () => {
+  const core = fakeCore({ proofPort: 9999 });
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  assert.equal(plain(await bg.dispatch(SYNC(), 1)).core, "unverified");
+  assert.deepEqual(tokenBearing(core), []);
+});
+
+test("after a failed connect the server proves itself again, so a restarted (or replaced) daemon is asked anew", async () => {
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  await bg.dispatch(SYNC(), 1);
+  assert.equal(proofCalls(core).length, 1);
+  core.online = false; // the daemon stops
+  assert.equal(plain(await bg.dispatch(SYNC({ cursor: 1 }), 1)).offline, true);
+  core.online = true; // and comes back
+  assert.equal(plain(await bg.dispatch(SYNC({ cursor: 1 }), 1)).ok, true);
+  assert.equal(proofCalls(core).length, 2);
+  assert.notEqual(proofCalls(core)[0].query.nonce, proofCalls(core)[1].query.nonce, "a fresh nonce each time");
+  // A squatter in the daemon's place after the next stop gets nothing.
+  core.online = false;
+  await bg.dispatch(SYNC({ cursor: 2 }), 1);
+  core.online = true;
+  core.squat = true;
+  const before = tokenBearing(core).length;
+  assert.equal(plain(await bg.dispatch(SYNC({ cursor: 2 }), 1)).core, "unverified");
+  assert.equal(tokenBearing(core).length, before);
+});
+
+test("a proof JuraCore refuses for an unknown grant drops the token and asks for access again", async () => {
+  const core = fakeCore({ decision: "pending" });
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  core.grants.clear(); // revoked while the background did not look
+  const answer = plain(await bg.dispatch(SYNC(), 1));
+  assert.equal(answer.core, "access");
+  assert.equal(bg.storage._dump().juracoreAccess.state, "none");
+  assert.equal(plain(await bg.dispatch(SYNC(), 1)).access.state, "pending", "the next need asks again");
+  assert.equal(core.of("/v1/clients/request").length, 1);
+  assert.deepEqual(tokenBearing(core), []);
+});
+
+test("the grant id from the approval is kept for the proof, and a malformed one is not", async () => {
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch });
+  bg.setNow(1000);
+  await bg.dispatch({ type: "coreStatus" });
+  bg.setNow(5000);
+  const status = plain(await bg.dispatch({ type: "coreStatus" }));
+  assert.equal(status.access.state, "approved");
+  assert.equal(status.verified, true);
+  assert.match(bg.storage._dump().juracoreAccess.grant.id, /^g_[0-9a-f]{32}$/);
+  assert.equal(JSON.stringify(status).includes("jct_"), false);
 });

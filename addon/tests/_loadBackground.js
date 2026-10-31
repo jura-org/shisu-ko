@@ -119,6 +119,9 @@ function loadBackground(overrides = {}) {
     btoa,
     URL: urlApi,
     URLSearchParams,
+    // The server proof's SHA-256 and HMAC, and its nonce (proveServer()).
+    crypto: require("node:crypto").webcrypto,
+    TextEncoder,
     fetch: overrides.fetch || (async () => {
       throw new Error("fetch() was not mocked for this test");
     }),
@@ -176,7 +179,7 @@ function loadBackground(overrides = {}) {
       " globalThis.syncers = syncers; globalThis.activeTabs = activeTabs; globalThis.tabSessions = tabSessions;" +
       " globalThis.ACCESS_POLL_MS = ACCESS_POLL_MS; globalThis.DECK_POLL_MS = DECK_POLL_MS; globalThis.SCOPES = SCOPES;" +
       " globalThis.ACCESS_KEY = ACCESS_KEY; globalThis.MODEL_NAME_HINT = MODEL_NAME_HINT; globalThis.INFO_TTL_MS = INFO_TTL_MS;" +
-      " globalThis.NATIVE_HOST = NATIVE_HOST;",
+      " globalThis.NATIVE_HOST = NATIVE_HOST; globalThis.UNVERIFIED_TEXT = UNVERIFIED_TEXT;",
     { filename: SOURCE_PATH }
   ).runInContext(sandbox);
 

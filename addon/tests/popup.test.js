@@ -421,6 +421,23 @@ test("online says which JuraCore and contract, a once-grant, and what it cannot 
   assert.equal(popup.el("server-detail").textContent, "JuraCore 0.1.0 · contract 1.0 · allowed once · JuraCore cannot transcribe (it has no transcription engine) yet");
 });
 
+// Something answers at the address but cannot prove it is the viewer's own JuraCore: the
+// background sends it no token, and the popup says so instead of "online", asking nothing more.
+test("a server that fails the proof reads JuraCore not verified, and its models are not asked for", async () => {
+  const sent = [];
+  const popup = loadPopup((msg) => {
+    sent.push(msg.type);
+    if (msg.type === "coreStatus") return coreWith({ state: "approved", scopes: ALL_SCOPES, kind: "always" }, { verified: false, verifiedText: "JuraCore could not be verified" });
+    return { ok: false };
+  });
+  await popup.checkCore(true);
+  assert.equal(popup.el("server-status").textContent, "JuraCore not verified");
+  assert.equal(popup.el("server-status").className, "badge bad");
+  assert.equal(popup.el("server-detail").textContent, "JuraCore could not be verified");
+  assert.equal(popup.el("start-server").hidden, true);
+  assert.equal(sent.includes("models"), false);
+});
+
 test("Ask again sends a new access request and paints its answer", async () => {
   const sent = [];
   const popup = loadPopup((msg) => {
