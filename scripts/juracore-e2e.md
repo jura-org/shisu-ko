@@ -57,7 +57,7 @@ Stop the daemon and remove `/tmp/jc-e2e`. Remove the extension's stored token wi
 closed: `browser.storage.local.remove("juracoreAccess")` from the extension's console, or remove
 and reload the temporary add-on.
 
-## Last run (2026-10-31, Chromium 156, JuraCore 0.0.0 built from the design branch)
+## First run (2026-10-31, Chromium 156, JuraCore 0.0.0 built from the design branch)
 
 Capabilities advertised: `clients settings sessions sources.youtube events deck`.
 
@@ -78,3 +78,47 @@ refused while the POSTs pass. The extension cannot set `Origin`. The fix belongs
 a request without `Origin` for a grant bound to a browser extension's origin (a web page's
 request with the token always carries its own `Origin`, which stays refused; a program on this
 computer is outside the threat model in trust.md). Firefox's behaviour is not yet measured.
+
+That daemon has since been fixed: a grant bound to an extension's origin takes requests without
+`Origin` (the run below).
+
+## Second run (2026-10-31, JuraCore dev cfe6cb7 on the GPU, large-v3)
+
+The dev bundle did not build at cfe6cb7 (the settings page's contract test finds
+`ui/src/api/schema.d.ts` stale); the daemon ran from the same derivations with that one check
+skipped. Data in a throwaway folder; the Anki URL pointed at a closed port except for mining.
+
+Firefox 159, headless, through `web-ext run` with
+`--arg=--headless --arg=--remote-debugging-port=<port>` and `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1`
+(so a WebDriver BiDi client can read the popup page), the popup and the video as `--start-url`s,
+and `extensions.webextensions.uuids` set to fix the add-on's UUID (the JSON quotes escaped). No
+window on screen and no keystrokes; BiDi `script.evaluate` reads the page's DOM.
+
+| Check | Result |
+|---|---|
+| Content script before approval | "Shisu-ko: JuraCore asks you to allow Shisu-ko…"; `clients list` shows "Firefox extension, installation <uuid prefix>" and the add-on id as a claim |
+| Popup | *Waiting for access*, then *JuraCore online*, "JuraCore 0.0.0 · contract 1.0" |
+| First subtitle after approval | about 10 s on an uncached 3-minute video (first window, cold); 2 s on a stretch already transcribed |
+| Subtitles | ordinary text in `.shisuko-subtext`, following playback (`きょう開いた会見、…`, then the next lines two seconds apart) |
+| Transcript panel | 69 lines, 0:00 to 5:42, on the popup's switch |
+| Forward seek to 2:00:00 (a page load with `&t=7200`) | subtitle 4.2 s after the load, from a window decoded for it |
+| Master switch off | overlay hidden; no window decoded in the next 30 s (one every few seconds before). The daemon logs no session close, so the DELETE itself is shown by the unit tests |
+| Master switch on again | a new session refilled the transcript (71 to 102 lines) |
+
+YouTube's own player in headless Firefox fails about 45 s after each load or seek ("Something went
+wrong"), so every check above ran within that time of a page load.
+
+Chromium 156 through Playwright, same daemon: *Waiting for access*, approval, *JuraCore online*;
+the model field suggests `large-v3` (`GET /v1/models`, so GETs pass now); on a Japanese news video
+the first subtitle 8.5 s after the page load (5 s of it the script's own wait), following playback,
+51 transcript lines, the active line highlighted. One video's player failed outright in headless
+Chromium; there JuraCore's language pause showed ("hearing en": YouTube names that video English).
+
+Mining, Chromium, auto-attach off so only the explicit mine writes: a note made with AnkiConnect
+`addNote` (Jura Note, Default, tag `juracore-verify`), then the pickaxe on a transcript line. Toast
+"Added SentenceAudio + Sentence to the newest Anki card"; the note's Sentence grew from Yomitan's
+fragment to the whole cue with the `<b>` kept, and SentenceAudio got a 4.04 s clip (the cue plus
+200 ms each side). **No picture was attached**, and the daemon logged nothing about it; its frame
+endpoint answered a 1280x720 JPEG for the same source and time. That is JuraCore's attach, not the
+extension (the registration named `Picture` and the audio came from the same registration). The note
+and its media were deleted after; none remain.
