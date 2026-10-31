@@ -2,6 +2,12 @@
 
 The detail behind `AGENTS.md`. Read the file for a subsystem before changing it.
 
+The extension now speaks JuraCore's API v1 (`docs/juracore-migration.md`; `AGENTS.md` states the
+client's rules). Where the files below describe the extension's half of `/sync`, `/health`,
+`/clip`, the update banner or the `shisuko` native host, they describe the old server's protocol,
+which the extension no longer uses; their server halves stay accurate for `server/` until JuraCore
+replaces it.
+
 - `cue-building.md`: window planning, the initial prompt and its skip retry, lead-word repair, sentence marks, the gates, `build_cues()`, the merges and seams, sung lyrics, the language watch, the preview decode, the creator's own subtitles (fetch, cleaning, alignment), the runtime data and the cue cache.
 - `server-runtime.md`: live streams, model switching and the setup download, the Kitsune-Transcribe models (their engine on PyTorch, names, quantised weights, word timings, installer), the Start server button and its native host, the server update step (`update.py`, `POST /update`, exit code 4, the launchers), the Anki sync after mining (`AnkiWatcher`), the experimental AMD engine (its side folder, the crash guard, the exits on Windows, `--probe-gpu`, `server/amd_setup.py`).
 - `mining.md`: the one-tab election, the server's attach to new Anki notes (`Miner`), the `/sync` mining fields, what a mined card gets, matching a card to its subtitle, the picture (`FrameGrabber`).

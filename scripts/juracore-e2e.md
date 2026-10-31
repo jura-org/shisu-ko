@@ -1,0 +1,80 @@
+# Running the extension against a real JuraCore
+
+The unit tests use a fake daemon (`addon/tests/_fakeCore.js`) and the browser smoke a fixture one
+(`scripts/browser-smoke.mjs`). Both follow `api/openapi.yaml` as this branch reads it. This is how
+to check the extension against the real daemon instead.
+
+## 1. Start a throwaway daemon
+
+From a JuraCore checkout (or with its built `juracore` binary):
+
+```
+juracore serve --port 8780 --data-dir /tmp/jc-e2e
+```
+
+It prints its URL and the credential file. A separate `--data-dir` keeps your real grants and
+settings out of it. Another port works too; set it as the extension's *JuraCore address*.
+
+## 2. Load the extension
+
+- Firefox: `about:debugging#/runtime/this-firefox` → Load Temporary Add-on → `addon/manifest.json`.
+- Chromium: `npm run build:chrome`, then load `dist/chrome` unpacked, or let Playwright do it:
+
+```
+CHROMIUM_PATH=$(env -u LD_LIBRARY_PATH nix build nixpkgs#chromium --no-link --print-out-paths)/bin/chromium \
+  node -e '...launchPersistentContext with --load-extension=dist/chrome --mute-audio...'
+```
+
+Always pass `--mute-audio` to a browser you launch for this.
+
+## 3. Approve the access request
+
+Open the popup. It must read *Waiting for access*. Then:
+
+```
+juracore clients list --data-dir /tmp/jc-e2e
+juracore clients approve <r_… id> --always --data-dir /tmp/jc-e2e
+```
+
+Within two seconds the popup must read *JuraCore online* with the daemon's version and contract.
+
+## 4. What to check, and what each proves
+
+| Check | Proves |
+|---|---|
+| `juracore clients list` shows the request's origin as `moz-extension://…` / `chrome-extension://<id>` | the background's fetch carries the extension's `Origin` (the token is bound to it) |
+| A YouTube video shows subtitles, or the status line names what JuraCore lacks | session open, sync with cursor, capability gating |
+| No 403 `origin_denied` in the daemon log on GET requests | Firefox and Chrome send `Origin` on the background's GETs too; if one does not, every token-bound GET fails and this is the first thing to fix |
+| With Anki and AnkiConnect running, a Yomitan card gets its audio and picture | the enrichment registration and its heartbeat |
+| Alt+Shift+M fills the newest card once, even with the network slowed | `POST /v1/mine`, the 202 repeat with one operation id |
+| `juracore clients revoke <grant>`: the popup goes back to *Waiting for access* | 401 drops the token and asks again |
+| Word colours on: words coloured by the deck | `GET /v1/deck` with `since` |
+| The model field suggests the daemon's models | `GET /v1/models` under the `models` scope |
+
+## 5. Clean up
+
+Stop the daemon and remove `/tmp/jc-e2e`. Remove the extension's stored token with the popup
+closed: `browser.storage.local.remove("juracoreAccess")` from the extension's console, or remove
+and reload the temporary add-on.
+
+## Last run (2026-10-31, Chromium 156, JuraCore 0.0.0 built from the design branch)
+
+Capabilities advertised: `clients settings sessions sources.youtube events deck`.
+
+| Check | Result |
+|---|---|
+| Popup reads *Waiting for access*; `clients list` shows "Shisu-ko", the description, `Chrome extension <id>`, the five scopes | passed |
+| `approve --always`: popup reads *JuraCore online*, detail "JuraCore 0.0.0 · contract 1.0 · JuraCore cannot transcribe (it has no transcription engine) yet" | passed |
+| A watch page: session opened and synced (POST), status line "JuraCore has no transcription engine yet: no subtitles will come" | passed |
+| Model hint without the `models` capability: "JuraCore does not list its models yet…" | passed |
+| `clients revoke`: the popup and the tab go back to *Waiting for access*, a new request is pending | passed |
+| Word colours: `GET /v1/deck` | **failed: 403 `origin_denied`, "this token was granted to another origin"** |
+
+The failure is the daemon's exact `Origin` binding (`trust.rs`, `authenticate()`): the GETs of
+Chrome's service worker reach it without the extension's `Origin` (a GET to a host the extension
+has permission for is not a CORS request to Chrome, which then sends none), so every
+token-bound GET (`/v1/deck`, `/v1/models`, `/v1/sources/{id}/clip|frame`, `/v1/mine/{id}`) is
+refused while the POSTs pass. The extension cannot set `Origin`. The fix belongs in JuraCore: accept
+a request without `Origin` for a grant bound to a browser extension's origin (a web page's
+request with the token always carries its own `Origin`, which stays refused; a program on this
+computer is outside the threat model in trust.md). Firefox's behaviour is not yet measured.
