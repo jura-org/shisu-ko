@@ -122,3 +122,14 @@ fragment to the whole cue with the `<b>` kept, and SentenceAudio got a 4.04 s cl
 endpoint answered a 1280x720 JPEG for the same source and time. That is JuraCore's attach, not the
 extension (the registration named `Picture` and the audio came from the same registration). The note
 and its media were deleted after; none remain.
+
+## Word colours with a real deck (2026-10-31, JuraCore dev 07696ab)
+
+The bundle built as is. Anki was the real one, read only: sync after mining and enrichment off,
+no write of any kind. `GET /v1/anki/decks` listed the decks; the popup's deck field named one of
+721 notes (712 learned, 5 new, 3 learning, 1 suspended), and its hint read "Looking at <deck>".
+Chromium 156 on a Japanese news video: 27 transcript lines, 10 `shisuko-word` spans, every one
+`data-status="learned"`, as the deck's rows say. Eight were the deck's own words (かなり, 範囲,
+程度, 先ほど, 攻撃) and two were forms the matcher derives (評価して from 評価, いただきたいんです
+from いただく). A line read `<span learned>かなり</span>広い<span learned>範囲</span>に…`:
+the rest stayed plain text. The screenshot shows them in the learned colour in the transcript.
