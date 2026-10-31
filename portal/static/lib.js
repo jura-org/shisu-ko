@@ -121,6 +121,7 @@
     coreOffline: "JuraCore is not running on the computer",
     coreDenied: "JuraCore refused the portal access",
     coreContract: "This JuraCore speaks another API version",
+    coreUnverified: "JuraCore could not be verified: another program may hold its port",
     noTranscription: "JuraCore has no transcription engine yet: no subtitles will come",
     askAgain: "Ask again",
     reconnectingError: (e) => `Reconnecting… (${e})`,
@@ -239,7 +240,7 @@
   // JuraCore's access, when the portal has none yet (the page's sync answer says why).
   function accessText(access) {
     const S = STRINGS;
-    return { waiting: S.waitingAccess, offline: S.coreOffline, denied: S.coreDenied, error: S.coreDenied, contract: S.coreContract }[access] || null;
+    return { waiting: S.waitingAccess, offline: S.coreOffline, denied: S.coreDenied, error: S.coreDenied, contract: S.coreContract, unverified: S.coreUnverified }[access] || null;
   }
 
   function statusText(view) {

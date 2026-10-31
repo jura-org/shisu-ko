@@ -84,7 +84,7 @@ function run(args, env = {}) {
 let browser;
 try {
   run([join(HERE, "fake_core.py"), "--port", String(CORE), "--yomitan-port", String(YOMITAN), "--approve-after", "3"]);
-  run([join(HERE, "..", "portal.py"), "--port", String(PORTAL), "--core", `127.0.0.1:${CORE}`, "--yomitan", `127.0.0.1:${YOMITAN}`],
+  run([join(HERE, "..", "portal.py"), "--port", String(PORTAL), "--core", `127.0.0.1:${CORE}`, "--core-socket", "none", "--yomitan", `127.0.0.1:${YOMITAN}`],
     { SHISUKO_HOME: home });
   if (!(await until(() => fetch(`${BASE}/api/info`).then((r) => r.ok)))) throw new Error("the portal did not start");
 

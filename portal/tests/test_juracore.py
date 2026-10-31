@@ -584,7 +584,7 @@ def test_a_slow_answer_is_not_offline(tmp_path):
         raise portal.UpstreamError("timed out", 503) from TimeoutError()
 
     core = portal.Core(("127.0.0.1", 9), tmp_path / "juracore.json", transport=slow)
-    core.state, core.token = "online", "jct_" + "0" * 64
+    core.state, core.token, core.proven = "online", "jct_" + "0" * 64, True
     with pytest.raises(portal.CoreError) as caught:
         core.call("POST", "/v1/mine", {})
     assert caught.value.code == "timeout" and core.state == "online"
@@ -690,3 +690,120 @@ def test_guess_fields_for_a_rich_note_type():
         "Image": "{portal-picture}", "Pitch Accent": "{pitch-accents}", "Frequency": "{frequency-harmonic-rank}",
         "Notes": ""}
     assert portal.guess_fields(["Feld 1", "Feld 2"]) == {"Feld 1": "{expression}", "Feld 2": ""}
+
+
+# ---------------------------------------------------------------- proving the server, and the socket
+
+
+def test_the_proof_matches_juracores_vector():
+    # trust.md, "Proving the server": juracore_api::proof's own vector.
+    token = "jct_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    import hashlib
+    assert hashlib.sha256(token.encode()).hexdigest() == "958b79656cc310f4ba081ffad5a39535a6f947987b33a3e2bba78a34622548c8"
+    assert portal.proof_mac(token, "g_00112233445566778899aabbccddeeff", "0123456789abcdef0123456789abcdef", 8780) == \
+        "826387e3ea47d97838750881cd47fd5bc8d00e1467a7e74ca02e9d19e4bf1054"
+
+
+def test_the_token_goes_over_tcp_only_after_a_proof_and_again_after_a_failed_connect(tmp_path, core):
+    fake, port = core
+    services = online(tmp_path, port)
+    page_sync(services)
+    proofs = fake.sent("GET", "/v1/proof")
+    assert len(proofs) == 1 and "Authorization" not in proofs[0]["headers"]
+    first_token_use = next(i for i, r in enumerate(fake.log) if "Authorization" in r["headers"]
+                           and r["headers"]["Authorization"].startswith("Bearer jct_"))
+    assert fake.log.index(proofs[0]) < first_token_use
+    nonce = proofs[0]["query"]["nonce"]
+    assert len(nonce) == 64 and proofs[0]["query"]["grant"] == services.core.grant
+    page_sync(services)
+    assert len(fake.sent("GET", "/v1/proof")) == 1  # once per connection to the same daemon
+    services.core.went_offline()  # a failed connect: the next token-bearing request proves anew
+    services.core.refresh_info(force=True)
+    page_sync(services)
+    again = fake.sent("GET", "/v1/proof")
+    assert len(again) == 2 and again[1]["query"]["nonce"] != nonce
+
+
+def test_a_squatter_on_the_port_never_gets_the_token(tmp_path, core, caplog):
+    fake, port = core
+    services = online(tmp_path, port)
+    token = services.core.token
+    squatter = fake_core.Squatter()
+    try:
+        # JuraCore is down and something else took its port: the same token file, that address.
+        services.core.addr = ("127.0.0.1", squatter.port)
+        services.core.went_offline()
+        with caplog.at_level("ERROR", logger="portal"):
+            services.core.step()  # info answers, the proof does not hold
+        assert services.core.state == "unverified"
+        with pytest.raises(portal.CoreError) as caught:
+            page_sync(services)
+        assert caught.value.code in ("unverified", "unauthorized")
+        assert not any(token in h or "jct_" in h for h in squatter.seen), squatter.seen
+        assert any("could not be verified" in r.getMessage() for r in caplog.records)
+        assert "could not be verified" in portal.core_hint(services.core.public())
+        assert portal.core_failure(caught.value, services.core)[0] == 503
+    finally:
+        squatter.server.shutdown()
+        squatter.server.server_close()
+
+
+def test_a_proof_for_another_port_is_refused(tmp_path, core):
+    fake, port = core
+    services = online(tmp_path, port)
+    fake.port = port + 1  # a squatter relaying to a real daemon elsewhere gets that daemon's port
+    with pytest.raises(portal.CoreError) as caught:
+        page_sync(services)
+    assert caught.value.code == "unverified" and not fake.sent("POST", "/v1/sessions")
+
+
+def test_a_grant_juracore_no_longer_knows_is_dropped_at_the_proof(tmp_path, core):
+    fake, port = core
+    services = online(tmp_path, port)
+    fake.revoke()
+    with pytest.raises(portal.CoreError) as caught:
+        page_sync(services)
+    assert caught.value.status == 401 and services.core.token is None and services.core.state == "waiting"
+
+
+@pytest.mark.skipif(not hasattr(__import__("socket"), "AF_UNIX"), reason="no Unix sockets here")
+def test_the_unix_socket_is_preferred_and_needs_no_proof(tmp_path, core):
+    import tempfile
+    fake, port = core
+    folder = tempfile.mkdtemp(dir="/tmp", prefix="jcsock-")  # a socket path has a length limit
+    sock = portal.Path(folder) / "juracore.sock"
+    server = fake_core.start_unix(fake, sock)
+    try:
+        services = services_for(tmp_path, port)
+        services.core = portal.Core(("127.0.0.1", port), tmp_path / "juracore.json", socket_path=sock)
+        services.core.step()
+        services.core.step()
+        assert services.core.state == "online"
+        page_sync(services)
+        assert all(r["unix"] for r in fake.log), [(r["path"], r["unix"]) for r in fake.log]
+        assert not fake.sent("GET", "/v1/proof")
+        # Gone (JuraCore stopped): TCP again, with the proof.
+        server.shutdown()
+        server.server_close()
+        sock.unlink()
+        page_sync(services)
+        assert fake.sent("GET", "/v1/proof") and not fake.log[-1]["unix"]
+    finally:
+        import shutil
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_a_socket_another_user_owns_or_a_plain_file_is_not_used(tmp_path):
+    plain = tmp_path / "juracore.sock"
+    plain.write_text("")
+    assert not portal.Core(("127.0.0.1", 9), tmp_path / "j.json", socket_path=plain).socket_ready()
+    assert not portal.Core(("127.0.0.1", 9), tmp_path / "j.json", socket_path=tmp_path / "missing").socket_ready()
+
+
+def test_juracores_data_folder_is_found_as_the_daemon_finds_it(monkeypatch, tmp_path):
+    monkeypatch.setenv("JURACORE_HOME", str(tmp_path / "jc"))
+    assert portal.juracore_data_dir() == tmp_path / "jc"
+    monkeypatch.delenv("JURACORE_HOME")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    if portal.sys.platform.startswith("linux"):
+        assert portal.default_core_socket() == tmp_path / "xdg" / "juracore" / "juracore.sock"

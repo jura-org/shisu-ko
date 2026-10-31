@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import hmac
 import html
 import http.client
 import http.cookies
@@ -29,6 +30,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -725,6 +727,9 @@ REQUEST_ID_RE = re.compile(r"^r_[0-9a-f]{32}$")
 SECRET_RE = re.compile(r"^jcr_[0-9a-f]{64}$")
 CONTRACT_RE = re.compile(r"^1\.[0-9]+$")
 SESSION_ID_RE = re.compile(r"^s_[0-9a-f]{32}$")
+GRANT_RE = re.compile(r"^g_[0-9a-f]{32}$")
+PROOF_CONTEXT = "juracore-proof-v1"
+SOCKET_NAME = "juracore.sock"
 # What the page is told about an access the portal does not have yet.
 CORE_WAITING = {
     "offline": "JuraCore is not running on this computer",
@@ -732,6 +737,7 @@ CORE_WAITING = {
     "waiting": "Waiting for JuraCore access: allow “Shisu-ko portal” in JuraCore",
     "denied": "JuraCore refused the portal access",
     "error": "JuraCore refused the access request",
+    "unverified": "JuraCore could not be verified: another program may hold its port",
 }
 
 
@@ -772,18 +778,84 @@ def core_address(value: str) -> tuple[str, int]:
         raise argparse.ArgumentTypeError(f"{value!r}: host:port please") from None
 
 
+def juracore_data_dir() -> Path:
+    """JuraCore's data folder, chosen as the daemon chooses it (util.rs default_data_dir()):
+    JURACORE_HOME, else the platform's per-user application data."""
+    if os.environ.get("JURACORE_HOME"):
+        return Path(os.environ["JURACORE_HOME"])
+    if sys.platform == "win32":
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "JuraCore"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "JuraCore"
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "juracore"
+
+
+def default_core_socket() -> Path | None:
+    """<data>/juracore.sock, where JuraCore serves native programs on Unix; none on Windows."""
+    return None if sys.platform == "win32" else juracore_data_dir() / SOCKET_NAME
+
+
+def proof_mac(token: str, grant: str, nonce: str, port: int) -> str:
+    """trust.md, "Proving the server": HMAC-SHA256 keyed with the token's SHA-256 (the hash the
+    daemon keeps), over "juracore-proof-v1\n<grant>\n<nonce>\n<port>", hex."""
+    key = hashlib.sha256(token.encode()).digest()
+    return hmac.new(key, f"{PROOF_CONTEXT}\n{grant}\n{nonce}\n{port}".encode(), hashlib.sha256).hexdigest()
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP over JuraCore's Unix socket: only this user can open it, so reaching it is the proof."""
+
+    def __init__(self, path, timeout: float):
+        super().__init__("localhost", timeout=timeout)
+        self.unix_path = str(path)
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(self.unix_path)
+        except OSError:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+def unix_request(path, method: str, url: str, body: bytes | None = None, headers=None, timeout: float = 15.0):
+    """request() over a Unix socket: (status, bytes), or UpstreamError when nothing answers."""
+    conn = UnixHTTPConnection(path, timeout)
+    try:
+        conn.request(method, url, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    except (OSError, http.client.HTTPException) as exc:
+        raise UpstreamError(f"JuraCore is not answering on {path} ({exc.__class__.__name__})", 503) from exc
+    finally:
+        conn.close()
+
+
 class Core:
     """The portal's side of JuraCore's access flow, and every request to it.
 
     `state` is offline (nothing answers), contract (not API 1.x), waiting (a request is pending,
     or about to be made), denied (the viewer said no: asked again only from the page, ask_again()),
-    error (the request itself was refused) or online (a token). A 401 drops the token and asks
-    again at once: an Allow once that ran out, a revocation, a restarted JuraCore."""
+    error (the request itself was refused), unverified (something answered on the port and could
+    not prove it is JuraCore: no token goes there) or online (a token). A 401 drops the token and
+    asks again at once: an Allow once that ran out, a revocation, a restarted JuraCore.
 
-    def __init__(self, addr=CORE_URL, path: Path = CORE_STATE_PATH, transport=None, clock=time.monotonic):
+    The way in (trust.md, "Proving the server"): JuraCore's Unix socket when it exists and belongs
+    to this user, which needs no proof; else TCP, where the token goes only after the daemon proved,
+    for a fresh nonce, that it holds the token's hash (prove()). The proof is asked before the first
+    token-bearing request and again after any failed connect: a daemon that went away may come back
+    as something else."""
+
+    def __init__(self, addr=CORE_URL, path: Path = CORE_STATE_PATH, transport=None, clock=time.monotonic,
+                 socket_path=None, unix_transport=None):
         self.addr = tuple(addr)
         self.path = path
         self.transport = transport or request
+        self.socket_path = Path(socket_path) if socket_path else None
+        self.unix_transport = unix_transport or unix_request
+        self.proven = False  # the TCP peer proved itself for the token held
         self.clock = clock
         self.lock = threading.Lock()
         self.wake = threading.Event()
@@ -840,10 +912,16 @@ class Core:
         token = bearer or (self.token if auth else None)
         if auth and not token:
             raise CoreError("unauthorized", CORE_WAITING.get(self.state, CORE_WAITING["waiting"]), 401)
+        via_socket = self.socket_ready()
+        if token and bearer is None and not via_socket and not self.proven:
+            self.prove(token)  # raises: no token goes to a peer that did not prove itself
         if token:
             headers["Authorization"] = f"Bearer {token}"
         try:
-            status, raw = self.transport(self.addr, method, path, data, headers, timeout)
+            if via_socket:
+                status, raw = self.unix_transport(self.socket_path, method, path, data, headers, timeout)
+            else:
+                status, raw = self.transport(self.addr, method, path, data, headers, timeout)
         except UpstreamError as exc:
             if isinstance(exc.__cause__, TimeoutError):
                 # JuraCore is there but slow (a mine waiting on Anki): not a reason to call it gone.
@@ -863,9 +941,59 @@ class Core:
             self.drop(token)
         raise CoreError(code, message, status, err.get("retry_after"), err.get("details"))
 
+    def socket_ready(self) -> bool:
+        """JuraCore's socket exists, is a socket, and belongs to this user."""
+        if not self.socket_path:
+            return False
+        try:
+            st = self.socket_path.stat()
+        except OSError:
+            return False
+        return stat.S_ISSOCK(st.st_mode) and (not hasattr(os, "getuid") or st.st_uid == os.getuid())
+
+    def prove(self, token: str) -> None:
+        """GET /v1/proof without a token, for a fresh nonce; only a MAC keyed with the token's hash,
+        for this grant and this port, lets the token go. Anything else is `unverified`."""
+        grant = self.grant
+        if not (isinstance(grant, str) and GRANT_RE.match(grant)):
+            # A token without its grant cannot be proved for: ask for access anew.
+            log.warning("JuraCore: the token's grant is unknown, so it cannot be proved for; asking for access again")
+            self.drop(token)
+            raise CoreError("unauthorized", CORE_WAITING["waiting"], 401)
+        nonce = secrets.token_hex(32)
+        query = urllib.parse.urlencode({"grant": grant, "nonce": nonce})
+        try:
+            status, raw = self.transport(self.addr, "GET", f"/v1/proof?{query}", None, {}, 5.0)
+        except UpstreamError as exc:
+            self.went_offline()
+            raise CoreError("offline", str(exc), 503) from exc
+        try:
+            answer = json.loads(raw) if raw else {}
+        except ValueError:
+            answer = {}
+        if status == 404 and isinstance(answer, dict) and (answer.get("error") or {}).get("code") == "not_found":
+            # JuraCore knows no such grant (revoked, or an Allow once ended while it was down).
+            self.drop(token)
+            raise CoreError("unauthorized", CORE_WAITING["waiting"], 401)
+        mac = answer.get("mac") if isinstance(answer, dict) else None
+        ok = (status == 200 and answer.get("grant") == grant and answer.get("port") == self.addr[1]
+              and isinstance(mac, str) and hmac.compare_digest(mac, proof_mac(token, grant, nonce, self.addr[1])))
+        if not ok:
+            with self.lock:
+                self.proven = False
+                self.state = "unverified"
+            self.note()
+            raise CoreError("unverified", CORE_WAITING["unverified"], 503)
+        with self.lock:
+            self.proven = True
+            if self.state == "unverified":
+                self.state = "online"
+        self.note()
+
     def went_offline(self) -> None:
         with self.lock:
             self.info = None
+            self.proven = False
             self.state = "offline"
         self.note()
         self.wake.set()  # the access loop looks again now, not after its online rest
@@ -877,6 +1005,7 @@ class Core:
                 return  # another thread already dropped it
             self.token = self.grant = None
             self.scopes = []
+            self.proven = False
             self.state = "waiting"
         log.warning("JuraCore no longer accepts the portal's token (revoked, an Allow once that ended, "
                     "or a restart); asking for access again")
@@ -898,7 +1027,7 @@ class Core:
             self.info_at = self.clock()
             if not ok:
                 self.state = "contract"
-            elif self.state in ("offline", "contract"):
+            elif self.state in ("offline", "contract", "unverified"):
                 self.state = "online" if self.token else "waiting"
         self.note()
         return self.info
@@ -950,6 +1079,9 @@ class Core:
             log.warning("JuraCore refused the portal access; ask again from the page's home screen, or restart the portal")
         elif state == "error":
             log.error("JuraCore refused the access request: %s", self.error)
+        elif state == "unverified":
+            log.error("JuraCore could not be verified at %s: no token was sent (another program may hold "
+                      "the port; start JuraCore, or stop that program)", where)
 
     # ---- the access flow
 
@@ -960,7 +1092,13 @@ class Core:
         except CoreError:
             return  # offline: tried again on the next turn
         with self.lock:
-            state, pending = self.state, self.pending
+            state, pending, token = self.state, self.pending, self.token
+        if state == "online" and token and not self.proven and not self.socket_ready():
+            try:
+                self.prove(token)  # before any request needs the token, and to leave `unverified`
+            except CoreError:
+                pass
+            return
         if state in ("online", "contract", "denied", "error"):
             return
         try:
@@ -1016,7 +1154,7 @@ class Core:
             scopes = [s for s in grant.get("scopes") or CORE_SCOPES if s in CORE_SCOPES]
             with self.lock:
                 self.token, self.grant, self.scopes = token, grant.get("id"), scopes
-                self.pending, self.state, self.error = None, "online", None
+                self.pending, self.state, self.error, self.proven = None, "online", None, False
             self.save()
         elif status == "denied":
             with self.lock:
@@ -1207,6 +1345,8 @@ def core_hint(core: dict) -> str | None:
         return "JuraCore refused the portal. Ask again, then allow it in JuraCore."
     if state == "error":
         return f"JuraCore refused the access request: {core.get('error')}"
+    if state == "unverified":
+        return "JuraCore could not be verified: something else answers on its port, so the portal sends it nothing. Start JuraCore, or stop that program."
     capabilities = set(core.get("capabilities") or [])
     if "transcription" not in capabilities:
         return "JuraCore has no transcription engine yet: no subtitles will come."
@@ -1245,7 +1385,7 @@ class Services:
         self.hls = HlsProxy(capture_tracking=self.watch.mode == "on", on_tracking=self.watch.set_tracking)
         self.state = PortalState()
         self.positions = self.state
-        self.core = Core(getattr(args, "core", None) or CORE_URL)
+        self.core = Core(getattr(args, "core", None) or CORE_URL, socket_path=getattr(args, "core_socket", None))
         self.sessions: dict[tuple, ViewerSession] = {}  # (viewer, video id) -> its JuraCore session
         self.operations: dict[str, tuple[float, dict]] = {}  # job id -> (when, the POST /v1/mine body)
         self.operation_locks: dict[str, threading.Lock] = {}
@@ -3382,6 +3522,9 @@ def main(argv=None) -> int:
                         help=f"mining settings that override the page's (default {CONFIG_PATH}, optional)")
     parser.add_argument("--core", type=core_address, default=CORE_URL,
                         help="JuraCore on this computer (host:port, default 127.0.0.1:8780)")
+    parser.add_argument("--core-socket", default=default_core_socket(), type=lambda v: None if v in ("", "none") else Path(v),
+                        help="JuraCore's Unix socket, preferred when it exists (default <JuraCore's data folder>/"
+                             f"{SOCKET_NAME}; none: TCP only, with JuraCore's proof before any token)")
     parser.add_argument("--yomitan", default="127.0.0.1:19633", help="the Yomitan API (host:port)")
     parser.add_argument("--watch-history", choices=("on", "off"), default="off",
                         help="report what you watch in the portal's own player to your YouTube history, "
@@ -3431,6 +3574,9 @@ def main(argv=None) -> int:
     log.info("card: %s", f"JuraCore's card template {template!r}" if template else "no card template yet (the page asks)")
     if services.mining_file:
         log.info("%s overrides: %s", args.config, ", ".join(sorted(services.mining_file)))
+    log.info("JuraCore: %s, else http://%s with its proof before any token",
+             f"its socket {args.core_socket} when it is there" if args.core_socket else "no socket",
+             services.core.where())
     threading.Thread(target=services.core.run, daemon=True, name="juracore-access").start()
     watch_note = watch_history_state(args.watch_history)[1]
     if watch_note:

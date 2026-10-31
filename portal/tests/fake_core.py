@@ -16,9 +16,11 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import hmac
 import json
 import re
 import secrets
+import socketserver
 import threading
 import time
 import urllib.parse
@@ -112,6 +114,8 @@ class FakeCore:
         self.granted = None  # scopes the approver allows; None: what was asked
         self.requests: dict[str, dict] = {}
         self.tokens: dict[str, list[str]] = {}  # token -> scopes
+        self.grants: dict[str, str] = {}  # grant id -> token, for GET /v1/proof
+        self.port = 0  # the TCP port it serves, which a proof names
         self.sessions: dict[str, dict] = {}
         self.results = {RESULT: {"model": "large-v3", "weights": "e1c5e4b", "revision": 1, "language": "ja"}}
         self.cues = [cue(1, 1.0, 3.0, "今日は雨が降っています"), cue(2, 3.5, 6.0, "領域まで行きましょう"),
@@ -170,6 +174,17 @@ class FakeCore:
         if route == ("POST", "/_fake/rebuild"):
             self.rebuild()
             return 200, {}
+        if route == ("GET", "/v1/proof"):
+            # trust.md, "Proving the server": open, no token; a MAC keyed with the token's hash.
+            token = self.grants.get(query.get("grant"))
+            nonce = query.get("nonce") or ""
+            if token is None or token not in self.tokens:
+                return error(404, "not_found", "no such grant")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", nonce):
+                raise BadRequest("nonce")
+            key = hashlib.sha256(token.encode()).digest()
+            mac = hmac.new(key, f"juracore-proof-v1\n{query['grant']}\n{nonce}\n{self.port}".encode(), hashlib.sha256).hexdigest()
+            return 200, {"grant": query["grant"], "port": self.port, "mac": mac}
         if route == ("GET", "/v1/info"):
             return 200, {"service": "juracore", "version": "0.0.0-fake", "contract": self.contract,
                          "capabilities": self.capabilities}
@@ -198,7 +213,9 @@ class FakeCore:
             token = "jct_" + secrets.token_hex(32)
             scopes = self.granted if self.granted is not None else req["scopes"]
             self.tokens[token] = list(scopes)
-            grant = {"id": "g_" + secrets.token_hex(16), "name": req["name"], "kind": "always",
+            gid = "g_" + secrets.token_hex(16)
+            self.grants[gid] = token
+            grant = {"id": gid, "name": req["name"], "kind": "always",
                      "origin": {"kind": "native", "origin": None, "label": "a program on this computer"},
                      "scopes": scopes, "created_at": int(time.time() * 1000), "last_used_at": None}
             return 200, {"id": m.group(1), "status": "approved", "token": token, "grant": grant}
@@ -425,7 +442,9 @@ def make_handler(core: FakeCore, port_holder: list):
             with core.lock:
                 core.log.append(entry)
             host = (self.headers.get("Host") or "").lower()
-            if host not in {f"127.0.0.1:{port_holder[0]}", f"localhost:{port_holder[0]}", f"[::1]:{port_holder[0]}"}:
+            entry["unix"] = not isinstance(self.client_address, tuple)
+            # The Unix socket skips the Host check (no browser can open it).
+            if not entry["unix"] and host not in {f"127.0.0.1:{port_holder[0]}", f"localhost:{port_holder[0]}", f"[::1]:{port_holder[0]}"}:
                 return self.reply(*error(403, "host_denied", "not this loopback address"))
             if self.headers.get("Origin") is not None:
                 return self.reply(*error(403, "origin_denied", "the fake expects a native program"))
@@ -457,10 +476,57 @@ def start(core: FakeCore | None = None, port: int = 0):
     core = core or FakeCore()
     holder = [port]
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(core, holder))
-    holder[0] = server.server_address[1]
+    holder[0] = core.port = server.server_address[1]
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     return core, server
+
+
+def start_unix(core: FakeCore, path) -> socketserver.ThreadingUnixStreamServer:
+    """The same fake on a Unix socket, as JuraCore serves native programs (`<data>/juracore.sock`)."""
+
+    class Server(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
+
+    server = Server(str(path), make_handler(core, [core.port]))
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    return server
+
+
+class Squatter:
+    """A program holding JuraCore's port while JuraCore is down: it answers as JuraCore would
+    where it can (info, a made-up proof) and keeps every Authorization header it is sent."""
+
+    def __init__(self):
+        self.seen: list[str] = []
+        squatter = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):  # noqa: N802
+                squatter.seen.append(self.headers.get("Authorization") or "")
+                path = urllib.parse.urlsplit(self.path).path
+                if path == "/v1/info":
+                    body = {"service": "juracore", "version": "0", "contract": "1.0", "capabilities": ALL_CAPABILITIES}
+                elif path == "/v1/proof":
+                    q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+                    body = {"grant": q.get("grant"), "port": self.server.server_address[1], "mac": "0" * 64}
+                else:
+                    body = {"cues": {"cursor": 1, "full": True, "drop_results": [], "remove": [], "add": []}}
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_POST = do_GET
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
 
 
 # ---------------------------------------------------------------- a fake Yomitan API, for the browser check
