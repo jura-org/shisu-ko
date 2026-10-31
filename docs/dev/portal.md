@@ -1,26 +1,28 @@
 # The phone portal
 
-`portal/` serves a phone-sized web page from the computer that runs the server: a YouTube video
-in the page's own player, Shisu-ko's cues as a scrolling list with a word-by-word highlight,
+`portal/` serves a phone-sized web page from the computer that runs JuraCore: a YouTube video in
+the page's own player, Shisu-ko's cues as a scrolling list with a word-by-word highlight,
 dictionary lookups through the Yomitan API, and one-tap mining into Anki. It is a separate process
-with no state of its own beyond `~/.shisu-ko/portal-state.json`; everything else it composes from
-services that already run on the computer.
+with no state of its own beyond `~/.shisu-ko/portal-state.json` and its JuraCore token
+(`portal-juracore.json`); everything else it composes from services that already run on the
+computer. It is a client of JuraCore's API v1 (the contract is `api/openapi.yaml` in the JuraCore
+repository) and never talks to AnkiConnect.
 
 ```
 phone browser ──HTTP──► portal/portal.py (127.0.0.1 / LAN / Tailscale, port 8791)
-                          ├─► Shisu-ko server  127.0.0.1:8790  /sync (cues, words, the deck's rows), /clip (sentence audio), /health
-                          ├─► Yomitan API      127.0.0.1:19633 /tokenize, /termEntries, /ankiFields (fields, word audio)
-                          ├─► AnkiConnect      127.0.0.1:8765  deckNames, modelNames, modelFieldNames, canAddNotes, storeMediaFile, addNote, sync
+                          ├─► JuraCore         127.0.0.1:8780  API v1: access, sessions and cues, the deck's rows, card templates, mining, Anki status
+                          ├─► Yomitan API      127.0.0.1:19633 /tokenize, /termEntries, /ankiFields (word audio)
                           ├─► yt-dlp (in-process)              YouTube's HLS stream, proxied
-                          ├─► YouTube (--watch-history on)     playback and watch-time pings, the viewer's cookies
-                          └─► PyAV (in-process)                the card's picture, cut from an HLS segment
+                          └─► YouTube (--watch-history on)     playback and watch-time pings, the viewer's cookies
 ```
 
-Files: `portal/portal.py` (the server; stdlib plus yt-dlp and PyAV, imported lazily), `portal/qr.py`
+Files: `portal/portal.py` (the server; stdlib plus yt-dlp, imported lazily), `portal/qr.py`
 (a small QR encoder for the pairing code), `portal/static/` (the page: `index.html`, `app.js`,
 `app.css`; `lib.js` holds its pure helpers and every UI string; `pair.html`, `pair.js` the pairing
 page; `/words.js` is the extension's `addon/words.js`, served from the checkout), `portal/tests/`. Launchers: `server/portal.cmd`, `server/portal.sh`, `nix run .#portal`. They
-run the server's own Python environment (`~/.shisu-ko/venv`), which has yt-dlp and PyAV.
+run the old server's Python environment (`~/.shisu-ko/venv`), which has yt-dlp. `--core host:port`
+names JuraCore (default `127.0.0.1:8780`; this computer only, `core_address()` refuses any other
+host).
 
 ## Who may use it
 
@@ -69,39 +71,95 @@ the client only ever sees opaque tokens (below); the watch-history pings go only
 URLs in YouTube's own player response. Video IDs are checked against
 `^[A-Za-z0-9_-]{6,20}$`; request bodies are capped at 64 KB; every upstream call has a timeout.
 
+## JuraCore: access
+
+The portal is a native program to JuraCore (trust.md in the JuraCore repository): it sends no
+`Origin`, so its token is bound to "a program on this computer", and a browser presenting it is
+refused. `Core` in `portal.py` holds the access and every request.
+
+1. `POST /v1/clients/request` as `Shisu-ko portal`, with a description and the scopes
+   `transcribe`, `anki.read` and `anki.write` (`CORE_SCOPES`). Not `media`: JuraCore cuts a card's
+   clip and picture itself, and the portal fetches neither.
+2. The request's id and secret go into `~/.shisu-ko/portal-juracore.json`, so a restart polls the
+   same request rather than asking again. `GET /v1/clients/request/{id}` every 2 s, with the
+   secret as the bearer.
+3. `approved` carries the token once: it goes into the same file, with the grant and the scopes
+   the viewer allowed. The file is written 0600, through a temporary file made 0600 before its
+   first byte, then renamed (`write_private_json()`). It names the JuraCore it belongs to (`core`),
+   so a token is never sent to another address.
+4. Until then the log says `waiting for JuraCore access: allow "Shisu-ko portal" in JuraCore, or
+   run juracore clients approve <id> --always`, once per request, and the home screen's Before you
+   start says the same (`/api/health`, `core_hint()`), looking again every 3 s.
+
+`expired` (nobody answered in 10 minutes) asks again. `denied` stops: the home screen offers Ask
+again (`POST /api/juracore/ask`). A 401 on any request (a revocation, an Allow once that ran out, a
+restarted JuraCore) drops the token from memory and the file and asks again at once. A 429 waits
+its `retry_after`. JuraCore not answering is `offline`, tried every 2 s; a slow answer is a
+`timeout`, not offline. `/v1/info` is read every minute: its `contract` must be `1.x` (else
+`contract`, and nothing is asked), and its `capabilities` gate each feature (`Core.require()`): a
+missing one is said (`JuraCore has no transcription engine yet`, `JuraCore cannot create cards
+yet`), never waited for. The page never sees the token, the secret, a JuraCore session id or
+JuraCore's address; `Core.public()` is all it gets.
+
+## JuraCore: sessions and cues
+
+One JuraCore session per page and video. The page names itself with a random `viewer` per watch
+view; `Services.viewer_session()` opens `POST /v1/sessions` (`youtube:<id>`, `model: default`,
+`words: true`) at its first `/api/sync` and keeps it under `(viewer, video)`. The page's leaving
+closes it (`/api/session/close`, a keepalive fetch in `teardownWatch()`); so do 3 idle minutes
+(`SESSION_IDLE_SECONDS`) and a 17th session, the oldest first (`SESSIONS_MAX`; JuraCore allows 32 per
+grant). A sync JuraCore answers `not_found` (it closed the session: idle, revoked, restarted)
+opens another.
+
+JuraCore names a cue by its result and an id within it, and one session can mix results whose ids
+collide. `ViewerSession` gives each `(result, id)` a page id it never reuses within the session,
+and translates each answer (`page_sync()`): `full` passes as it is, `drop_results` and `remove`
+become page ids, `add` keeps `start`, `end`, `text` and `words`. The page sends back the cursor of
+the last answer it applied, with the session's `key`; the portal passes the cursor on unchanged
+and sends `null` for any other key. A lost answer therefore costs one full resend, never a wrong
+set. A new key (another session, a restarted portal) makes the page drop every cue
+(`resetCues()`) and take the full set. The page applies a diff with `cueDiff()` in `lib.js`: a held
+id is never replaced, a removed row leaves the DOM, and the rest are slotted in by time.
+
+The rest of the answer keeps the names the page already read: `status`, `error` (its message),
+`retrying` and `retry_in` on an errored session only, `title`, `duration`, `live`, `busy`,
+`language_paused` and `heard` from the language watch, `covered` (every result's coverage, merged
+where spans touch: `merged_spans()`), `model_error` (a notice no model served), and
+`transcription` (whether JuraCore advertises it).
+
 ## The card
 
-Which deck and note type a word goes to, and what each field holds, is set up in the page
-(Settings > Anki), stored as `card` in `portal-state.json`. `~/.shisu-ko/portal.json`, when
-present, overrides any of its keys (`deck`, `note_model`, `tags`, `duplicate_scope`, `fields`,
-`first_field`, `sentence_field`, `default_gloss_dictionary`); the page then
-shows those choices as fixed. `validate_card()` checks both; an unknown key or a bad value in the file stops the portal at
-start with the reason. There are no built-in defaults: until a deck, a note type and its fields are
-set, the home screen says so and the first Mine opens the setup.
+A mined word becomes a card in JuraCore, from a card template (mining.md in the JuraCore
+repository): a deck, a note type, and the field for each role: word, reading, sentence, sentence
+audio, picture, meaning, source. The sentence is required. JuraCore stores the templates and
+checks each against Anki when it is saved and again before each card. There is no built-in layout:
+until a template is chosen, the home screen says so and the first Mine opens the setup.
 
-A field's value is a template: Yomitan markers (`{expression}`, `{reading}`, `{glossary}`,
-`{audio}`, ... rendered through the Yomitan API's `/ankiFields` with Yomitan's current profile),
-and the portal's own:
+Settings > Anki picks one of JuraCore's templates (`GET /v1/anki/templates`), shown as it is, or
+edits the portal's own, `shisu-ko-portal`: deck (suggested from `GET /v1/anki/decks` when JuraCore
+has it), note type, tags, and a field name per role, typed. Save sends it whole as
+`PUT /v1/anki/templates/shisu-ko-portal` (`template_body()`: the contract's keys only, audio `mp3`
+with no padding, as the portal always cut it), and JuraCore's refusal names the deck or field Anki
+lacks. The choice, `{template, default_gloss_dictionary}`, is `mining` in `portal-state.json`; a
+`card` left there from before JuraCore is never read. `~/.shisu-ko/portal.json` fixes either key
+(the page then shows it as fixed; `validate_mining()`); its old card keys (`deck`, `note_model`,
+`fields`, `first_field`, `sentence_field`, `tags`, `duplicate_scope`, and `auto_sync`) are
+warned about once at start and ignored, and any other unknown key stops the portal.
 
-| Marker | Value |
-|---|---|
-| `{cloze-prefix}<b>{cloze-body}</b>{cloze-suffix}` | the cue's text, the tapped word in bold (all HTML-escaped) |
-| `{portal-sentence}` | the cue's text |
-| `{portal-picture}` | `<img>` of the frame at the cue (start + min(0.75 s, half the cue)) |
-| `{portal-sentence-audio}` | `[sound:]` of the server's `/clip` for the cue's start..end |
-| `{popup-selection-text}` | the definition picked in the sheet, else the first gloss of `default_gloss_dictionary` (or of the first dictionary) |
+A mine is `POST /v1/mine` with `kind: create` (`Services.mine_request()`): the selection is the
+line's text and times plus its cue as JuraCore holds it (`{result, id, revision}`, from the
+session), and `create` names the template, the word, its reading and the definition picked in the
+sheet (else the first gloss of `default_gloss_dictionary`, else of the first dictionary) as
+`meaning`, with `force` for Mine anyway. JuraCore fills the template's fields, cuts the clip of
+exactly the line and the picture, checks Anki's duplicate rule, escapes every text, and adds the
+note. The in-deck state on the Mine button reads the template's deck rows (`GET /v1/deck`): a word
+there, or the kana reading of a word usually written in kana, is in the deck; with no deck to read,
+the button says Mine and JuraCore's duplicate check decides.
 
-`guess_fields()` proposes a mapping from the field names, case-insensitively and in a few
-languages: Picture/Image/Screenshot get the picture, SentenceAudio the sentence audio (the
-extension's own defaults, `ankiImageField: "Picture"` and `ankiAudioField: "SentenceAudio"` in
-`addon/settings.js`, so both tools fill the same fields), Sentence the bold sentence, Audio the word
-audio, Reading, Furigana, Pitch, Frequency, Definition/Meaning/Glossary, and the word for
-Word/Expression/Front or, failing all, the first field (Anki's duplicate check compares it). The
-picture and the sentence audio are fetched only when a field uses them.
-
-Media files are named like the server's mined ones: `shisuko_<video>_<start ms>.jpg` / `.mp3`.
-The server's own miner (`mining.md`) leaves the portal's notes alone: they arrive with their picture
-and audio, and the portal's `/sync` carries no `anki` settings, so its sessions are never mined for.
+**What a template cannot hold.** A field filled from Yomitan (the glossary as HTML, word audio,
+pitch accent graphs and positions, frequencies, furigana) and the cloze (the word in bold inside
+the sentence) were the portal's own markers when it wrote notes itself. A v1 template has none of
+them, so those fields stay empty. "Open" below names what JuraCore would need.
 
 ## The video: an HLS proxy
 
@@ -119,7 +177,7 @@ resolved them, so the portal proxies every byte:
   YouTube's player. The cookies are the second try, for a video that needs a sign-in (members-only,
   age, a bot check) or that gave no HLS anonymously. When the anonymous try found no HLS and the
   signed-in one fails, the answer is still that 422, which sends the page to YouTube's player.
-  googlevideo binds its URLs to the address, not the account. The picture's DASH fallback (`stream_url()`) keeps the cookies: it needs no HLS.
+  googlevideo binds its URLs to the address, not the account.
 - The token is random and names a video the portal resolved itself; it expires after 8 hours, or 2
   idle. A 403 from googlevideo re-resolves the stream under the same token, so the player never
   notices; network errors and 5xx retry with backoff.
@@ -128,9 +186,8 @@ resolved them, so the portal proxies every byte:
   hundreds of segment requests.
 - `/api/media?video_id=&t=` resolves the stream (about 2 s) and pre-fetches the playlists and the
   segments at the start time, so a tap plays in about 0.2 s.
-- The card's picture is cut with PyAV (`frame_jpeg()`, `encode_jpeg()`: decode the segment the
-  phone played, encode with PyAV's own MJPEG encoder; no ffmpeg binary, no Pillow), falling back to a
-  DASH stream URL when the video was not streamed through the portal.
+- The card's picture is JuraCore's, from its own fetch of the video; the portal cuts none (until
+  0.27 it decoded the segment the phone played with PyAV).
 - Live streams, a stream that cannot be resolved, yt-dlp missing, a browser without native HLS
   (desktop Firefox) or a playback error fall back to YouTube's iframe player; Settings then says
   "Using YouTube's player". That player still draws a title row and a play/pause glyph whatever
@@ -248,12 +305,12 @@ changes them too.
 
 ## Cues, timing and language
 
-The page heartbeats the server's `/sync` (every second while playing, every 5 s paused), always
-naming the model the server already holds, so it never asks for a model switch. The proxy sends
-`"words": true`, the server's opt-in for Whisper's word timings per cue (`words: [{start, end,
-text}]`, and `src`, which the page ignores); a server without it sends none. A line from the
-creator's subtitles carries the line's own tokens there, timed from Whisper, or no words at all when
-it kept the track's times.
+The page heartbeats `/api/sync` (every second while playing, every 5 s paused), which the portal
+turns into a sync of the page's JuraCore session ("JuraCore: sessions and cues" above). The session
+asks for JuraCore's `default` model, so the portal never switches one, and opts into word timings
+(`words: true`: `words: [{start, end, text}]` per cue, and `src`, which the page ignores). A line
+from the creator's subtitles carries the line's own tokens there, timed from Whisper, or no words
+at all when it kept the track's times.
 
 The subtitle list highlights each word as it is spoken (`lib.js`): with `words`, a token takes the
 time of the word holding its first character, interpolated inside a word that a token starts in the
@@ -262,7 +319,8 @@ middle of; otherwise an estimate, which for Japanese spreads the cue over its to
 The clock is the presented frame's time (`requestVideoFrameCallback`) of our own player, or
 YouTube's reported time run on at the playback rate for the iframe.
 
-The server's language (`/health`, through `/api/info`) decides the Japanese-only parts: furigana,
+The session's language (JuraCore's answer to `POST /v1/sessions`, through `/api/info` and every
+sync; Japanese until a session says otherwise) decides the Japanese-only parts: furigana,
 the mora estimate and Japanese fonts. Lines are tokenised by Yomitan (`/tokenize`); a language it
 has no dictionaries for comes back without headwords, and the page splits the line itself with
 `Intl.Segmenter` (or runs of letters). When Yomitan is down, Japanese lines become tappable per
@@ -271,19 +329,18 @@ character.
 A tap on a Japanese word looks up the text from the character under the finger on (12 characters),
 as Yomitan's own scan does, so a token the parser started early (a particle or an expression glued
 on: 雨が降っています is one token) costs nothing: a tap on 降 looks up 降る. The longest match
-becomes the span, which the list lights and the card's cloze bolds.
+becomes the span, which the list lights.
 
 Every match is a choice. `compact_entries()` answers the entries that matched the most of the text
 first, in Yomitan's order, then the shorter ones (降っています: the readings of 降る, then 降って,
 then 降), one per headword and reading, up to `LOOKUP_ENTRIES` (12), each with its own `matched`
-length. Every offset between page and server counts UTF-16 code units, JavaScript's own: `matched`
-(`utf16_length()`), the mine's span (`build_cloze()`, which refuses half a character), and the
-scan, which never ends inside one (`scanText()`), so a kanji beyond the BMP (𠮟) moves nothing. The sheet opens on the first; with two or more, a row of tabs above the definition offers
+length. Every offset between page and portal counts UTF-16 code units, JavaScript's own: `matched`
+(`utf16_length()`) and the scan, which never ends inside one (`scanText()`), so a kanji beyond the
+BMP (𠮟) moves nothing. The sheet opens on the first; with two or more, a row of tabs above the definition offers
 the rest (`renderCandidates()`, `candidateTabs()`): a divider where the shorter matches start, the
 reading only where a term repeats, the picked tab scrolled into view. Picking one shows its
 definition, its in-deck state on the Mine button, and narrows or widens the lit span to its match
-(`entrySpan()`: the span starts where the tap did), and a mine takes that entry and that span, so
-the cloze follows the pick. A token looked up whole (other languages) keeps the token as the span
+(`entrySpan()`: the span starts where the tap did), and a mine takes that entry. A token looked up whole (other languages) keeps the token as the span
 for its longest matches.
 
 No sheet draws a grabber: a bar that reads as a handle promised a drag the sheets do not need. The
@@ -447,37 +504,43 @@ takes the mode as well; the iframe only grows, keeping its 3x-and-crop trick.
 
 ## Retries
 
-- The heartbeat never stops. A failed `/sync` backs off 1, 2, 4, 8 ... 15 s with jitter and reads
-  "Reconnecting…". An errored session reads "Retrying…", with the server's opt-in `retry_in`
-  countdown, and is "Subtitles unavailable" only when the server says `retrying: false`.
+- The heartbeat never stops. A failed `/api/sync` backs off 1, 2, 4, 8 ... 15 s with jitter and
+  reads "Reconnecting…", or what the portal waits for (`access`: "Waiting for JuraCore access",
+  "JuraCore is not running", "JuraCore refused the portal access"). An errored session reads
+  "Retrying…", with JuraCore's `retry_in` countdown, and is "Subtitles unavailable" only when
+  JuraCore says `retrying: false`.
 - Lookups, tokenising and the in-deck check retry 3 times (300 ms, 900 ms, 2.7 s).
-- A mine retries by itself 4 times over about 30 s. Each mine carries a job ID, and the portal
-  answers a repeat of a finished job with its first result, so a lost answer never makes a second
-  note; an `addNote` retried after an ambiguous failure first looks for a note with the same first
-  field and sentence (`add_note_once()`). Duplicates and other 4xx answers are never retried.
+- A mine retries by itself 4 times over about 30 s. Its job id is JuraCore's operation id. The
+  portal builds the `POST /v1/mine` body once and keeps it an hour, so every retry (the page's after
+  a lost answer, the portal's own while JuraCore answers 202, for up to 45 s) sends the same body,
+  and JuraCore answers a repeat with the operation's record, never a second card. A failed
+  operation is final under its id: Retry and Mine anyway are new operations, except after an
+  `uncertain` write, whose id makes JuraCore look for the note first (`final`, `retry_same`). A
+  line the session no longer holds (`stale_cue`) writes nothing: the page refetches the whole set
+  and says to tap the word again. Duplicates and other 4xx answers are never retried.
 - Helpers: `SCHEDULES`, `backoffDelay()`, `isTransient()`, `withRetry()` in `lib.js`; `retry()`,
   `backoff_delay()` in `portal.py`.
 
 ## The Anki sync after mining
 
-The portal runs none: the server syncs Anki a minute after a note appears, the portal's included
-(`server-runtime.md`, "How the Anki sync after mining works"). Settings > Anki shows the server's
-`anki_sync` from its `/health`, read-only: `health()` passes it on under `services.shisuko`, and
-`ankiSyncText()` in `lib.js` writes the line ("Anki sync: last 12:04", "Anki sync failed: not
-signed in to AnkiWeb", "Anki sync: off on the server", nothing for a server from before 0.21.1).
-0.20.0 and 0.21.0 had a scheduler here, a switch and an `auto_sync` key in `portal.json`. A
-leftover `auto_sync` is accepted, warned about once at start and ignored (`RETIRED_KEYS`), where
-any other unknown key stops the portal; one left in `portal-state.json` is never read.
+The portal runs none: JuraCore syncs Anki after new notes, the portal's included. Settings > Anki
+shows JuraCore's sync from `GET /v1/anki/status` (its `sync: {state, last, error}`), read-only:
+`health()` passes it on under `services.anki`, and `ankiSyncText()` in `lib.js` writes the line
+("Anki sync: last 12:04", "Anki sync failed: not signed in to AnkiWeb", "Anki sync: off in
+JuraCore", nothing when JuraCore cannot say). 0.20.0 and 0.21.0 had a scheduler here, a switch and
+an `auto_sync` key in `portal.json`; a leftover `auto_sync` is one of the retired keys
+(`RETIRED_KEYS`) warned about and ignored.
 
 ## Word colours
 
 Settings > Word colours (off by default, like the extension's) underlines each word by the state
-of its Anki card, with the extension's own matcher. The server reads the deck: the page's
-`/api/sync` carries `deck: {since}`, `portal.py` names the card setup's deck (none: the server's
-automatic deck) and the token, and the answer's `deck` brings every row the first time and the
-changed rows after that. The page builds words.js's index from them and marks each line, cut into
-Yomitan's tokens. The page sends a token only; the deck is the portal's choice. Detail:
-`word-colours.md`, "The portal".
+of its Anki card, with the extension's own matcher. JuraCore reads the deck: the page's
+`/api/sync` carries `deck: {since}`, and the portal asks `GET /v1/deck` for the card template's
+deck and word field (no template: JuraCore's automatic deck and the note's usual fields), with the
+token, at most every 5 s per page (`deck_for()`). The answer's `deck` brings every row the first
+time and the changed rows after that; JuraCore's `unchanged` sends nothing. The page builds
+words.js's index from them and marks each line, cut into Yomitan's tokens. The page sends a token
+only; the deck is the portal's choice. Detail: `word-colours.md`, "The portal".
 
 ## Positions and the home screen
 
@@ -516,8 +579,8 @@ lazily) under two tabs, an iOS tab bar fixed at the bottom of home only: **Up ne
 the latest played first) and **Watched** (the latest finished first), split by `splitVideos()`. The
 tab outlives a video and the way back (`sessionStorage`); the arrow keys move between the tabs. The
 offline copy in `localStorage` keeps 30 rows of each tab with their `watched`. Above the list it
-shows what is still missing (`/api/health`: the server, Yomitan API, AnkiConnect, yt-dlp, PyAV, and
-the card setup), each with what to do.
+shows what is still missing (`/api/health`: JuraCore's access and what it cannot do yet, the
+Yomitan API, Anki as JuraCore sees it, yt-dlp, and the card template), each with what to do.
 
 - **The watch bar** is YouTube's: a translucent grey track flush with the thumbnail's bottom edge,
   3 px here, and the watched part in YouTube's brand red, `#ff0033`, at least 3 px wide. Its length
@@ -562,9 +625,52 @@ the card setup), each with what to do.
 ## Tests
 
 ```
-python -m pytest portal/tests          # pytest; PyAV and numpy for the picture tests (skipped without)
+python -m pytest portal/tests          # pytest
 node --test portal/tests/lib.test.js
 ```
 
-CI runs both on Linux and Windows (`.github/workflows/tests.yml`, job `portal`). The page itself
-has no automated browser test; the proof of a change is the page in a 390x844 touch browser.
+CI runs both on Linux and Windows (`.github/workflows/tests.yml`, job `portal`). The JuraCore
+tests (`test_juracore.py`) run against `portal/tests/fake_core.py`, a fake JuraCore that is strict
+where the daemon is: a loopback `Host`, JSON bodies, no unknown field in any body, no `Origin`
+from a native client. It plays access pending then approved, denied, expired and revoked; cursors,
+a lost answer, a rebuilt result and a closed session; the deck's `unchanged`; templates refused by
+field; a 202 mine asked again with the same body, a duplicate, `stale_cue`, Anki away, a missing
+capability and a narrowed grant. `conftest.py` points `SHISUKO_HOME` at a temporary folder before
+`portal.py` is imported and fails the run if the real `portal-state.json`, `portal.json` or
+`portal-juracore.json` changed.
+
+The page has a browser check, run by hand, not in CI: `portal/tests/ui_check.mjs` drives it in
+headless Chromium at 390x844 with touch and `--mute-audio`, against `fake_core.py` and its fake
+Yomitan API, on ports of its own (18781, 18792, 19634) with a temporary `SHISUKO_HOME`. YouTube's
+iframe API is a stub; the browser reaches nothing outside 127.0.0.1. How to run it is at the top of
+the file. Beyond it, the proof of a change is the page in a 390x844 touch browser.
+
+## Open
+
+What the portal needs from JuraCore that API v1 1.0 does not give, and what this port leaves:
+
+- **Yomitan's fields and the cloze.** A v1 card template maps roles to fields, and `create` carries
+  only `word`, `reading` and `meaning` (plain text JuraCore escapes). The portal's old cards also
+  filled fields from Yomitan's markers (glossary HTML, word audio, pitch accent, frequency,
+  furigana) and bolded the word inside the sentence. Two ways to give them back: JuraCore renders
+  Yomitan's markers itself (a template's `yomitan: {field: "{marker}"}`, through the Yomitan API on
+  the computer, so every client gets them), or `create` takes the word's span in the selection's
+  text (`highlight: [start, end]`, UTF-16 units) for the bold, plus client-rendered field values
+  and media, which is a trust question (HTML from a client into Anki) and runs into the 64 KiB body
+  limit for audio. The first is the one this port recommends. Until one lands, those fields stay
+  empty.
+- **Note types and their fields.** No endpoint lists Anki's note types or a note type's fields
+  (`modelNames`, `modelFieldNames`), so the setup takes them typed, and the portal's old field
+  guesses (`guess_fields()`) went with the portal's AnkiConnect calls. A
+  `GET /v1/anki/note-types` → `{note_types: [{name, fields}]}` would give the setup pickers and
+  seed onboarding's suggestion (mining.md). `GET /v1/anki/decks` is read when JuraCore has it; it
+  is not in the 1.0 contract and has no capability of its own.
+- **The duplicate scope and per-mine tags.** JuraCore checks duplicates in the deck; the portal's
+  `duplicate_scope` and its per-mine extra tags have no field in a template or `create`.
+- **words.js** is still served from this checkout (`WORDS_JS`); the plan wants it as an explicit,
+  versioned dependency before the portal moves to a repository of its own.
+- **The launchers** still run the old server's Python environment (`~/.shisu-ko/venv`) for yt-dlp,
+  and the YouTube cookies (for `--watch-history` and a signed-in stream) still come from the old
+  server's `config.json`.
+- **Unverified:** a real JuraCore daemon (the tests and the browser check use the fake), and a real
+  phone.
