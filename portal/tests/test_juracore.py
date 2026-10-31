@@ -461,7 +461,8 @@ def test_a_mine_outcome_reaches_the_page(tmp_path, core):
     with pytest.raises(portal.CoreError) as caught:
         services.mine(mine_body(sync, job_id="e" * 24))
     assert portal.core_failure(caught.value, services.core) == (
-        503, {"ok": False, "error": "AnkiConnect did not answer", "code": "anki_unavailable", "anki_down": True})
+        503, {"ok": False, "error": "Anki is not answering JuraCore: start Anki with AnkiConnect (AnkiConnect did not answer)",
+              "code": "anki_unavailable", "anki_down": True})
 
 
 def test_no_template_no_mine(tmp_path, core):

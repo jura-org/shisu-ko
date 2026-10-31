@@ -1599,7 +1599,7 @@ class Services:
                 _, answer = self.core.call("GET", "/v1/anki/decks", timeout=10)
                 out["decks"] = [d for d in (answer or {}).get("decks") or [] if isinstance(d, str)]
             except CoreError as exc:
-                out["error"] = str(exc)
+                out["error"] = anki_down_text(exc) if exc.code == "anki_unavailable" else str(exc)
         if self.core.has("anki.note_types"):
             try:
                 _, answer = self.core.call("GET", "/v1/anki/note-types", timeout=10)
@@ -1608,7 +1608,7 @@ class Services:
                     for n in (answer or {}).get("note_types") or []
                     if isinstance(n, dict) and isinstance(n.get("name"), str) and isinstance(n.get("fields"), list)]
             except CoreError as exc:
-                out["error"] = str(exc)
+                out["error"] = anki_down_text(exc) if exc.code == "anki_unavailable" else str(exc)
         return out
 
     def save_card(self, body: dict) -> dict:
@@ -3180,6 +3180,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(400, {"ok": False, "error": f"bad request: {exc}"})
 
 
+def anki_down_text(exc: CoreError) -> str:
+    return f"Anki is not answering JuraCore: start Anki with AnkiConnect ({exc})"
+
+
 def core_failure(exc: CoreError, core: Core) -> tuple[int, dict]:
     """What the page gets when JuraCore refused or could not be asked: the reason, and flags the
     page acts on (`access`: the portal waits for access; `stale`: fetch the lines again; `missing`:
@@ -3192,7 +3196,7 @@ def core_failure(exc: CoreError, core: Core) -> tuple[int, dict]:
     if exc.code == "stale_cue":
         return 409, {**body, "stale": True}
     if exc.code == "anki_unavailable":
-        return 503, {**body, "anki_down": True}
+        return 503, {**body, "anki_down": True, "error": anki_down_text(exc)}
     if exc.status >= 500 or exc.code == "rate_limited":
         return 502, body
     return 422, body  # JuraCore's verdict on the request (a bad field, a template Anki lacks)
