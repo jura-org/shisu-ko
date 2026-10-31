@@ -427,14 +427,10 @@ def test_manifest_names_the_host_the_wrapper_and_the_extension(tmp_path):
             "type": "stdio",
             "allowed_origins": ["chrome-extension://ecenifonpkaiccmmknpbllbebbfigjnm/"],
         }
-    # The only extension the host answers is the add-on itself: a gecko id changed on one side
-    # gets "No such native application" from Firefox, which no re-run of setup can fix.
-    addon = json.loads((ROOT / "addon" / "manifest.json").read_text(encoding="utf-8"))
-    assert nh.EXTENSION_ID == addon["browser_specific_settings"]["gecko"]["id"]
-    # The same for Chrome: the popup offers the button to the store id it keeps a copy of, and
-    # Chrome refuses every origin the host manifest does not name. A Chrome id is 32 of a-p.
-    popup = (ROOT / "addon" / "popup.js").read_text(encoding="utf-8")
-    assert re.search(r'^const CHROME_STORE_ID = "([a-p]{32})";$', popup, re.MULTILINE).group(1) == nh.CHROME_EXTENSION_ID
+    # The extension no longer talks to this host: its Start button names JuraCore's ("juracore"),
+    # so the equality with addon/manifest.json's gecko id and popup.js's store id is retired along
+    # with the coupling (docs/juracore-migration.md). A Chrome id is 32 of a-p.
+    assert re.fullmatch(r"[a-p]{32}", nh.CHROME_EXTENSION_ID)
     assert nh.CHROME_ORIGIN == f"chrome-extension://{nh.CHROME_EXTENSION_ID}/"
 
 
