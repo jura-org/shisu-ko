@@ -640,6 +640,9 @@ def test_media_names_and_limits():
     fields = {"A": "[sound:big.mp3]", "B": "[sound:s.mp3]"}
     out, media = portal.media_for(fields, [{"ankiFilename": "big.mp3", "content": big}, {"ankiFilename": "s.mp3", "content": small}])
     assert out == {"A": "", "B": "[sound:s.mp3]"} and [m["filename"] for m in media] == ["s.mp3"]
+    svg = base64.b64encode(b"<svg xmlns='http://www.w3.org/2000/svg'></svg>").decode()
+    out, media = portal.media_for({"A": '<img src="d.svg">'}, [{"ankiFilename": "d.svg", "content": svg}])
+    assert media == [] and out == {"A": '<img src="d.svg">'}  # JuraCore takes no SVG; the reference stays
     nine = [{"ankiFilename": f"f{i}.mp3", "content": small} for i in range(9)]
     out, media = portal.media_for({"A": "".join(f"[sound:f{i}.mp3]" for i in range(9))}, nine)
     assert len(media) == 8 and out["A"] == "".join(f"[sound:f{i}.mp3]" for i in range(8))

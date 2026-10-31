@@ -260,6 +260,17 @@ def media_name(name: str) -> str:
     return clean
 
 
+# What JuraCore takes, judged by the first bytes as it judges them: mp3, ogg/opus, m4a, wav; jpeg,
+# png, webp, gif. A dictionary's SVG images are not among them.
+MEDIA_MAGIC = (b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"\xff\xe3", b"OggS", b"\xff\xd8\xff",
+               b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a")
+
+
+def media_kind_ok(data: bytes) -> bool:
+    return (data.startswith(MEDIA_MAGIC) or (data[:4] == b"RIFF" and data[8:12] in (b"WAVE", b"WEBP"))
+            or data[4:8] == b"ftyp")
+
+
 def referenced(value: str, name: str) -> bool:
     return f"[sound:{name}]" in value or f'src="{name}"' in value or f"src='{name}'" in value
 
@@ -278,9 +289,15 @@ def media_for(fields: dict, files: list[dict]) -> tuple[dict, list[dict]]:
             continue
         seen.add(name)
         try:
-            size = len(base64.b64decode(data, validate=True))
+            raw = base64.b64decode(data, validate=True)
         except ValueError:
-            size = -1
+            raw = b""
+        if not media_kind_ok(raw):
+            # JuraCore would refuse the whole card for it. The reference stays as written: Yomitan
+            # names a dictionary's file by its hash, so a collection Yomitan mined into may hold it.
+            log.info("media %s left out: JuraCore takes audio and jpeg, png, webp or gif only", name)
+            continue
+        size = len(raw)
         fits = 0 < size <= MEDIA_FILE_BYTES and total + size <= MEDIA_TOTAL_BYTES and len(out) < MEDIA_FILES_MAX
         if not fits:
             log.warning("media %s left out (%s bytes; at most %d files, 2 MiB each, 8 MiB in all)", name, size, MEDIA_FILES_MAX)
