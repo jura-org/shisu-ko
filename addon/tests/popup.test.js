@@ -30,7 +30,7 @@ function cssDeclarations(selector) {
 // off the markup, the members the form, the status line and the hints touch, and the listeners
 // init() registers, which a test fires with dispatch(). An id popup.js asks for that the markup
 // lacks gets a bare element, so no test trips over a missing member. A select's options are its
-// children: renderDeckOptions builds them with createElement and replaceChildren.
+// children: the model suggestions are built with createElement and replaceChildren.
 function fakeElement(tag = "div", attrs = {}) {
   const listeners = new Map();
   const styles = new Map();
@@ -167,10 +167,9 @@ function loadPopup(answer, runtimeURL = "moz-extension://test/", opts = {}) {
   new vm.Script(fs.readFileSync(path.join(ADDON, "settings.js"), "utf8")).runInContext(sandbox);
   new vm.Script(fs.readFileSync(path.join(ADDON, "popup.js"), "utf8"), { filename: "popup.js" }).runInContext(sandbox);
   const api = new vm.Script(
-    "({ startFlow, resumeStart, checkServer, startServerFromPopup, startNotUpHint, START_NOT_UP_HINT, START_ELSEWHERE_HINT, OFFLINE_HINT," +
-      " START_AVAILABLE, ON_FIREFOX, CHROME_STORE_ID, START_PERMISSION_HINT," +
-      " updateFlow, refreshUpdate, updateServerFromPopup, snoozeUpdateFromPopup, openReleasePage, relativeTime, renderStatus," +
-      " UPDATE_LOST_HINT, stillOldHint, init, resetStyle, onChange, renderDeckOptions, refreshDecks, DECK_NONE_HINT, HEALTH_REFRESH_MS, DECKS_RETRY_MS })"
+    "({ startFlow, resumeStart, checkCore, startServerFromPopup, askAccessFromPopup, startNotUpHint, START_NOT_UP_HINT, START_ELSEWHERE_HINT," +
+      " OFFLINE_HINT, START_AVAILABLE, ON_FIREFOX, CHROME_STORE_ID, START_PERMISSION_HINT, renderStatus, init, resetStyle, onChange," +
+      " refreshDecks, retryDecks, DECK_NONE_HINT, STATUS_REFRESH_MS, DECKS_RETRY_MS, renderModelHint, renderTemplateHint, MODEL_HINT, MODEL_NAME_HINT })"
   ).runInContext(sandbox);
   // What the background's storage.local write of the settings looks like from the popup.
   const fireStorage = (settings) => {
@@ -186,12 +185,17 @@ const DEFAULTS = (() => {
   return JSON.parse(JSON.stringify(new vm.Script("SHISUKO_DEFAULT_SETTINGS").runInContext(sandbox)));
 })();
 
-// The Chrome Web Store install: the one Chrome id native_host.py registers the launcher for.
+
+// The Chrome Web Store install: the one Chrome id JuraCore's launcher registration approves.
 const CHROME_STORE_URL = "chrome-extension://ecenifonpkaiccmmknpbllbebbfigjnm/";
-const offline = { ok: false, offline: true, error: "Server unreachable" };
-const online = { ok: true, data: { model: "large-v3", device: "cuda", compute_type: "float16" } };
-// checkServer() paints the status line at once and asks the background about updates behind it;
-// a turn of the event loop lets that answer land before a test reads the banner.
+// coreStatus answers, as background.js gives them.
+const offline = { reachable: false, error: "JuraCore is not running" };
+const ALL_SCOPES = ["transcribe", "media", "anki.read", "anki.write", "models"];
+const INFO = { version: "0.1.0", contract: "1.0", capabilities: ["sessions", "sources.youtube", "transcription", "models"] };
+const coreWith = (access, extra = {}) => ({ reachable: true, compatible: true, info: INFO, access: { state: "none", scopes: [], kind: null, expiresIn: null, retryIn: null, error: null, ...access },
+  accessText: extra.accessText || "", missing: [], missingText: null, ...extra });
+const online = coreWith({ state: "approved", scopes: ALL_SCOPES, kind: "always" });
+// A turn of the event loop, for the work the popup does behind an answer (the model list).
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 test("a reopened popup resumes the launch the background reports, with the button disabled", async () => {
@@ -200,8 +204,8 @@ test("a reopened popup resumes the launch the background reports, with the butto
   await popup.resumeStart();
   assert.equal(popup.startFlow.state, "waiting");
   assert.equal(popup.startFlow.deadline, deadline);
-  await popup.checkServer(false);
-  assert.equal(popup.el("server-status").textContent, "Starting server");
+  await popup.checkCore(false);
+  assert.equal(popup.el("server-status").textContent, "Starting JuraCore");
   assert.equal(popup.el("server-detail").textContent, "launched, waiting for it to answer");
   const button = popup.el("start-server");
   assert.equal(button.hidden, false);
@@ -213,63 +217,60 @@ test("with no launch under way the popup offers the button", async () => {
   const popup = loadPopup((msg) => (msg.type === "startServerStatus" ? { starting: false } : offline));
   await popup.resumeStart();
   assert.equal(popup.startFlow.state, "idle");
-  await popup.checkServer(true);
-  assert.equal(popup.el("server-status").textContent, "Server offline");
+  await popup.checkCore(true);
+  assert.equal(popup.el("server-status").textContent, "JuraCore offline");
   assert.equal(popup.el("server-detail").textContent, popup.OFFLINE_HINT);
   assert.equal(popup.el("start-server").hidden, false);
   assert.equal(popup.el("start-server").disabled, false);
-  assert.equal(popup.el("start-server").textContent, "Start server");
+  assert.equal(popup.el("start-server").textContent, "Start JuraCore");
+  assert.equal(popup.el("ask-access").hidden, true);
 });
 
 test("past the deadline the detail points at the log and the button is back", async () => {
   const popup = loadPopup((msg) => (msg.type === "startServerStatus" ? { starting: true, deadline: Date.now() - 1 } : offline));
   await popup.resumeStart();
-  await popup.checkServer(false);
+  await popup.checkCore(false);
   assert.equal(popup.startFlow.state, "failed");
-  assert.equal(popup.el("server-status").textContent, "Server offline");
+  assert.equal(popup.el("server-status").textContent, "JuraCore offline");
   assert.equal(popup.el("server-detail").textContent, popup.START_NOT_UP_HINT);
-  assert.match(popup.START_NOT_UP_HINT, /server\.log/);
+  assert.match(popup.START_NOT_UP_HINT, /JuraCore's log/);
   assert.equal(popup.el("start-server").disabled, false);
 });
 
-// The launcher names the log it opened (server.log under SHISUKO_HOME, elsewhere than the hint's
-// ~/.shisu-ko when the variable is set); a launch that failed at once has its reason only there.
+// The launcher may name the log it opened; a launch that failed at once has its reason only there.
 test("past the deadline the detail names the log the launcher opened", async () => {
-  const log = "/srv/shisuko/server.log";
+  const log = "/srv/juracore/juracore.log";
   const popup = loadPopup((msg) => (msg.type === "startServerStatus" ? { starting: true, log, deadline: Date.now() - 1 } : offline));
   await popup.resumeStart();
   assert.equal(popup.startFlow.log, log);
-  await popup.checkServer(false);
+  await popup.checkCore(false);
   assert.equal(popup.el("server-detail").textContent, popup.startNotUpHint(log));
-  assert.match(popup.el("server-detail").textContent, /look at \/srv\/shisuko\/server\.log before/);
-  assert.doesNotMatch(popup.el("server-detail").textContent, /\.shisu-ko\/server\.log/);
+  assert.match(popup.el("server-detail").textContent, /look at \/srv\/juracore\/juracore\.log before/);
 });
 
-// The launcher's `starting` (the background's `loading`): a server launched, by an earlier click
-// or by hand, that holds its instance lock while the model loads or downloads. It is not up at
-// 127.0.0.1:8790 any more than one this popup launched, so the deadline must not blame the URL.
-test("a server the launcher finds still loading is waited for like a launched one", async () => {
-  let deadline = Date.now() + 50000;
+// The launcher's `starting` (the background's `loading`): a JuraCore launched, by an earlier click
+// or by hand, that does not answer yet. The deadline must not blame the address.
+test("a JuraCore the launcher finds still starting is waited for like a launched one", async () => {
+  const deadline = Date.now() + 50000;
   const popup = loadPopup((msg) => (msg.type === "startServer" ? { ok: true, started: false, already: true, loading: true, log: null, deadline } : offline));
   await popup.startServerFromPopup();
   assert.equal(popup.startFlow.state, "waiting");
   assert.equal(popup.startFlow.loading, true);
-  assert.equal(popup.el("server-status").textContent, "Starting server");
-  assert.equal(popup.el("server-detail").textContent, "still loading by the launcher's account, waiting for it to answer");
+  assert.equal(popup.el("server-status").textContent, "Starting JuraCore");
+  assert.equal(popup.el("server-detail").textContent, "still starting by the launcher's account, waiting for it to answer");
   assert.equal(popup.el("start-server").disabled, true);
-  deadline = Date.now() - 1;
-  popup.startFlow.deadline = deadline;
-  await popup.checkServer(false);
+  popup.startFlow.deadline = Date.now() - 1;
+  await popup.checkCore(false);
   assert.equal(popup.startFlow.state, "failed");
   assert.equal(popup.el("server-detail").textContent, popup.START_NOT_UP_HINT);
   assert.equal(popup.el("start-server").disabled, false);
 });
 
-test("a server the launcher finds answering, and this popup does not, points at the server URL", async () => {
+test("a JuraCore the launcher finds running, and this popup does not, points at the address", async () => {
   const popup = loadPopup((msg) => (msg.type === "startServerStatus" ? { starting: true, already: true, loading: false, log: null, deadline: Date.now() - 1 } : offline));
   await popup.resumeStart();
   assert.equal(popup.el("server-detail").textContent, "already running by the launcher's account, waiting for it to answer");
-  await popup.checkServer(false);
+  await popup.checkCore(false);
   assert.equal(popup.startFlow.state, "failed");
   assert.equal(popup.el("server-detail").textContent, popup.START_ELSEWHERE_HINT);
   assert.notEqual(popup.START_ELSEWHERE_HINT, popup.START_NOT_UP_HINT);
@@ -279,7 +280,7 @@ test("a server the launcher finds answering, and this popup does not, points at 
 // way it was installed: the store install gets the Start button, not the key.
 test("the Alt+Shift+H hint shows in Firefox and not on Chrome, whose build has no key for it", async () => {
   for (const [url, hidden] of [["moz-extension://test/", false], ["chrome-extension://test/", true], [CHROME_STORE_URL, true]]) {
-    const bg = updateBackground({});
+    const bg = formBackground({});
     const popup = loadPopup(bg.answer, url);
     await popup.init();
     await settle();
@@ -288,17 +289,16 @@ test("the Alt+Shift+H hint shows in Firefox and not on Chrome, whose build has n
   }
 });
 
-// native_host.py registers the launcher for the Chrome Web Store install's origin alone. An
-// unpacked build (dist/chrome, the release zip) has an id derived from its folder's path, and
-// the button there would answer "launcher not registered" with a hint (run setup.cmd) that
-// registers nothing Chrome would let that id reach.
-test("on an unpacked Chrome build the button stays hidden while the server is offline", async () => {
+// The launcher is registered for the Chrome Web Store install's origin alone. An unpacked build
+// has an id derived from its folder's path, and the button there would answer "launcher not
+// registered" with a hint that registers nothing Chrome would let that id reach.
+test("on an unpacked Chrome build the button stays hidden while JuraCore is offline", async () => {
   for (const url of ["chrome-extension://test/", "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"]) {
     const popup = loadPopup((msg) => (msg.type === "startServerStatus" ? { starting: false } : offline), url);
     assert.equal(popup.START_AVAILABLE, false, url);
     await popup.resumeStart();
-    await popup.checkServer(true);
-    assert.equal(popup.el("server-status").textContent, "Server offline");
+    await popup.checkCore(true);
+    assert.equal(popup.el("server-status").textContent, "JuraCore offline");
     assert.equal(popup.el("server-detail").textContent, popup.OFFLINE_HINT);
     assert.equal(popup.el("start-server").hidden, true, url);
   }
@@ -316,8 +316,8 @@ test("the Chrome Web Store install offers the button, and the click asks for nat
   assert.equal(popup.ON_FIREFOX, false);
   assert.equal(`chrome-extension://${popup.CHROME_STORE_ID}/`, CHROME_STORE_URL);
   await popup.resumeStart();
-  await popup.checkServer(true);
-  assert.equal(popup.el("server-status").textContent, "Server offline");
+  await popup.checkCore(true);
+  assert.equal(popup.el("server-status").textContent, "JuraCore offline");
   assert.equal(popup.el("start-server").hidden, false);
   assert.equal(popup.el("start-server").disabled, false);
   const click = popup.startServerFromPopup();
@@ -349,16 +349,16 @@ test("the click asks for nativeMessaging before its first await, and a refusal s
   }
 });
 
-test("the server answering ends the wait and hides the button", async () => {
-  let health = offline;
-  const popup = loadPopup((msg) => (msg.type === "startServerStatus" ? { starting: true, deadline: Date.now() + 50000 } : health));
+test("JuraCore answering ends the wait and hides the button", async () => {
+  let core = offline;
+  const popup = loadPopup((msg) => (msg.type === "startServerStatus" ? { starting: true, deadline: Date.now() + 50000 } : msg.type === "coreStatus" ? core : { ok: false }));
   await popup.resumeStart();
-  await popup.checkServer(false);
-  assert.equal(popup.el("server-status").textContent, "Starting server");
-  health = online;
-  await popup.checkServer(false);
+  await popup.checkCore(false);
+  assert.equal(popup.el("server-status").textContent, "Starting JuraCore");
+  core = online;
+  await popup.checkCore(false);
   assert.equal(popup.startFlow.state, "idle");
-  assert.equal(popup.el("server-status").textContent, "Server online");
+  assert.equal(popup.el("server-status").textContent, "JuraCore online");
   assert.equal(popup.el("start-server").hidden, true);
 });
 
@@ -378,31 +378,167 @@ test("the click sends one startServer and follows the deadline the background an
 });
 
 test("a refusal from the background puts its reason and hint on the detail line", async () => {
-  const popup = loadPopup((msg) => (msg.type === "startServer" ? { ok: false, error: "launcher not registered", hint: "Run setup" } : offline));
+  const popup = loadPopup((msg) => (msg.type === "startServer" ? { ok: false, error: "launcher not registered", hint: "Install JuraCore" } : offline));
   await popup.startServerFromPopup();
   assert.equal(popup.startFlow.state, "failed");
-  assert.equal(popup.el("server-detail").textContent, "launcher not registered. Run setup");
+  assert.equal(popup.el("server-detail").textContent, "launcher not registered. Install JuraCore");
   assert.equal(popup.el("start-server").disabled, false);
 });
 
-// ------------------------------------------------------------------ updates
+// ------------------------------------------------------------------ access and the contract
 
-const LATEST = { version: "0.9.0", tag: "v0.9.0", url: "https://github.com/Multysquid/shisu-ko/releases/tag/v0.9.0", xpi: null };
-const healthOf = (version, launcher) => ({ ok: true, data: { version, launcher, model: "large-v3", device: "cuda", compute_type: "float16" } });
+// What the status line says for each answer about access: waiting for the viewer is no failure and
+// offers nothing to click; a no, or a question nobody answered, offers "Ask again"; JuraCore's
+// "ask later" disables it with the seconds left.
+test("the status line names the access state, and offers Ask again only where asking helps", async () => {
+  const cases = [
+    [coreWith({ state: "pending", expiresIn: 570 }, { accessText: "JuraCore asks you to allow Shisu-ko" }), "Waiting for access", "JuraCore asks you to allow Shisu-ko (10 min left)", true, false],
+    [coreWith({ state: "denied" }, { accessText: "JuraCore was told not to allow Shisu-ko" }), "No access", "JuraCore was told not to allow Shisu-ko", false, false],
+    [coreWith({ state: "expired" }, { accessText: "Nobody answered" }), "No access", "Nobody answered", false, false],
+    [coreWith({ state: "limited", retryIn: 42 }, { accessText: "JuraCore asks to wait" }), "No access", "JuraCore asks to wait (42 s)", false, true],
+    [{ reachable: true, compatible: false, info: { ...INFO, contract: "2.0" }, error: "JuraCore speaks contract 2.0" }, "JuraCore incompatible", "JuraCore speaks contract 2.0", true, false],
+  ];
+  for (const [core, word, detail, askHidden, askDisabled] of cases) {
+    const popup = loadPopup((msg) => (msg.type === "coreStatus" ? core : offline));
+    await popup.checkCore(true);
+    assert.equal(popup.el("server-status").textContent, word, word);
+    assert.equal(popup.el("server-detail").textContent, detail, word);
+    assert.equal(popup.el("ask-access").hidden, askHidden, word);
+    assert.equal(popup.el("ask-access").disabled, askDisabled, word);
+    assert.equal(popup.el("start-server").hidden, true, `${word}: JuraCore is running`);
+  }
+});
 
-// A background for the update flow and the form: /health from `state.health` (a function is
-// called, so an answer can be held back), updateStatus judged from the /health answer the popup
-// sends with the question (the way background.js does, in short), the settings from
-// `state.settings` over the defaults with saveSettings merging its patch in, as background.js
-// does, and writing it back to the popup's storage listener the way the browser would, and the
-// other messages answered from `state` and recorded.
-function updateBackground(state) {
+test("online says which JuraCore and contract, a once-grant, and what it cannot do", async () => {
+  let core = online;
+  const popup = loadPopup((msg) => (msg.type === "coreStatus" ? core : { ok: false }));
+  await popup.checkCore(true);
+  assert.equal(popup.el("server-status").textContent, "JuraCore online");
+  assert.equal(popup.el("server-status").className, "badge ok");
+  assert.equal(popup.el("server-detail").textContent, "JuraCore 0.1.0 · contract 1.0");
+  core = coreWith({ state: "approved", scopes: ALL_SCOPES, kind: "once" }, { missing: ["transcription"], missingText: "JuraCore cannot transcribe (it has no transcription engine) yet" });
+  await popup.checkCore(false);
+  assert.equal(popup.el("server-detail").textContent, "JuraCore 0.1.0 · contract 1.0 · allowed once · JuraCore cannot transcribe (it has no transcription engine) yet");
+});
+
+test("Ask again sends a new access request and paints its answer", async () => {
   const sent = [];
+  const popup = loadPopup((msg) => {
+    sent.push(msg.type);
+    if (msg.type === "coreStatus") return coreWith({ state: "denied" }, { accessText: "no" });
+    if (msg.type === "requestAccess") return coreWith({ state: "pending", expiresIn: 600 }, { accessText: "asked" });
+    return offline;
+  });
+  await popup.checkCore(true);
+  assert.equal(popup.el("ask-access").hidden, false);
+  await popup.askAccessFromPopup();
+  assert.deepEqual(sent.filter((t) => t === "requestAccess"), ["requestAccess"]);
+  assert.equal(popup.el("server-status").textContent, "Waiting for access");
+  assert.equal(popup.el("server-detail").textContent, "asked (10 min left)");
+  assert.equal(popup.el("ask-access").hidden, true);
+});
+
+// The models scope is part of the access request: before the answer, a model question would only
+// be told "no access".
+test("the model list is asked for only once JuraCore let Shisu-ko in", async () => {
+  let core = coreWith({ state: "pending", expiresIn: 600 });
+  const sent = [];
+  const popup = loadPopup((msg) => {
+    sent.push(msg.type);
+    if (msg.type === "coreStatus") return core;
+    if (msg.type === "models") return { ok: true, default: "large-v3", models: [] };
+    return offline;
+  });
+  await popup.checkCore(true);
+  await settle();
+  assert.equal(sent.includes("models"), false);
+  core = online;
+  await popup.checkCore(false);
+  await settle();
+  assert.equal(sent.filter((t) => t === "models").length, 1);
+});
+
+// ------------------------------------------------------------------ model and template
+
+// A popup whose JuraCore let it in and lists `models` (the background's listModels answer).
+async function modelPopup(models) {
+  const popup = loadPopup((msg) => (msg.type === "coreStatus" ? online : msg.type === "models" ? models : offline));
+  await popup.checkCore(true);
+  await settle();
+  return popup;
+}
+
+test("the model hint says what JuraCore says about the name in the field, or its default", async () => {
+  const popup = await modelPopup({ ok: true, default: "large-v3", models: [
+    { name: "large-v3", state: "loaded", pinned: true, progress: null, error: null },
+    { name: "owner/fetching", state: "downloading", pinned: false, progress: 0.426, error: null },
+    { name: "medium", state: "loading", pinned: false, progress: null, error: null },
+    { name: "broken", state: "failed", pinned: false, progress: null, error: "no such repo" },
+  ] });
+  const field = popup.el("model");
+  const hint = popup.el("model-hint");
+  const read = (value) => {
+    field.value = value;
+    popup.renderModelHint();
+    return [hint.textContent, hint.className];
+  };
+  assert.deepEqual(read(""), [popup.MODEL_HINT, "hint"], "the loaded default");
+  assert.deepEqual(read("../x"), [popup.MODEL_NAME_HINT, "hint warn"]);
+  assert.deepEqual(read("broken"), ["no such repo", "hint error"]);
+  assert.deepEqual(read("owner/fetching"), ["Downloading owner/fetching… 43%", "hint"]);
+  assert.deepEqual(read("medium"), ["Loading medium…", "hint"]);
+  assert.deepEqual(read("small"), [popup.MODEL_HINT, "hint"], "a name JuraCore has not listed is asked for as it is");
+  assert.equal(field.placeholder, "large-v3 (JuraCore default)");
+  // The suggestions are the registry's names, and nothing else.
+  assert.deepEqual(popup.el("model-suggestions").options.map((o) => o.value), ["large-v3", "owner/fetching", "medium", "broken"]);
+});
+
+test("a JuraCore without a model registry says so under the field, and suggests nothing", async () => {
+  const popup = await modelPopup({ ok: false, reason: "unsupported", error: "JuraCore cannot list its models yet" });
+  popup.renderModelHint();
+  assert.match(popup.el("model-hint").textContent, /JuraCore does not list its models yet/);
+  assert.deepEqual(popup.el("model-suggestions").options, []);
+  assert.equal(popup.el("model").placeholder, "");
+  assert.doesNotMatch(HTML, /<datalist id="model-suggestions">\s*<option/, "no built-in suggestions in the page");
+});
+
+test("the card template hint: empty fills the newest card, a valid name creates from it, anything else is refused", () => {
+  const popup = loadPopup(() => offline);
+  const field = popup.el("mineTemplate");
+  const hint = popup.el("template-hint");
+  field.value = "";
+  popup.renderTemplateHint();
+  assert.match(hint.textContent, /fills the newest card/);
+  field.value = " default ";
+  popup.renderTemplateHint();
+  assert.equal(hint.textContent, "Alt+Shift+M creates a card from JuraCore's template default.");
+  assert.equal(hint.className, "hint");
+  field.value = "My Template";
+  popup.renderTemplateHint();
+  assert.equal(hint.className, "hint warn");
+});
+
+// ------------------------------------------------------------------ the form
+
+// A background for the form: coreStatus from `state.core` (a function is called, so an answer can
+// be held back), models and deckStatus from `state.models` and `state.deck` (values or functions),
+// the settings from `state.settings` over the defaults with saveSettings merging its patch in, as
+// background.js does, and writing it back to the popup's storage listener the way the browser
+// would, and the other messages answered from `state` and recorded.
+function formBackground(state) {
+  const sent = [];
+  const value = (v) => (typeof v === "function" ? value(v()) : v);
   const answer = (msg) => {
     sent.push(msg);
     switch (msg.type) {
-      case "api":
-        return typeof state.health === "function" ? state.health() : state.health;
+      case "coreStatus":
+        return state.core === undefined ? offline : value(state.core);
+      case "requestAccess":
+        return value(state.asked || state.core || offline);
+      case "models":
+        return state.models === undefined ? { ok: false, reason: "offline", error: "JuraCore is not running" } : value(state.models);
+      case "deckStatus":
+        return state.deck === undefined ? deckUnavailable : value(state.deck);
       case "getSettings":
         return Object.assign({}, DEFAULTS, state.settings || {});
       case "saveSettings": {
@@ -416,430 +552,19 @@ function updateBackground(state) {
       }
       case "startServerStatus":
         return { starting: false };
-      case "updateStatus": {
-        const health = msg.health;
-        const server = health ? { version: typeof health.version === "string" ? health.version : null, launcher: typeof health.launcher === "boolean" ? health.launcher : null } : null;
-        const latest = state.latest === undefined ? LATEST : state.latest;
-        let verdict = "unknown";
-        if (latest) {
-          if (!server) verdict = "offline";
-          else if (server.version === null) verdict = "unknown";
-          else if (server.version >= latest.version) verdict = "current";
-          else if (server.launcher === null) verdict = "behind";
-          else verdict = server.launcher ? "newer" : "cannot";
-        }
-        return {
-          latest,
-          checkedAt: state.checkedAt === undefined ? Date.now() - 3 * 60000 : state.checkedAt,
-          error: state.error || null,
-          server,
-          decision: { server: verdict, extension: state.extension || "current" },
-          snoozed: state.snoozed || null,
-          updating: state.updating || null,
-          extensionVersion: "0.9.0",
-        };
-      }
-      case "updateServer":
-        return typeof state.update === "function" ? state.update() : state.update;
-      case "snoozeUpdate":
-        state.snoozed = msg.version;
-        return { ok: true };
-      case "ankiDecks":
-        return typeof state.anki === "function" ? state.anki() : state.anki || decksOffline(null);
       default:
-        return offline;
+        return { ok: false };
     }
   };
   return { answer, sent, types: () => sent.map((m) => m.type) };
 }
 
-async function open(state, runtimeURL) {
-  const bg = updateBackground(state);
-  const popup = loadPopup(bg.answer, runtimeURL);
-  await popup.resumeStart();
-  await popup.checkServer(true);
-  await settle();
-  return { popup, bg, state };
-}
-
-test("a newer release than the server runs is offered in the banner", async () => {
-  const { popup, bg } = await open({ health: healthOf("0.8.0", true) });
-  assert.equal(popup.el("server-status").textContent, "Server online");
-  assert.equal(popup.el("update-banner").hidden, false);
-  assert.equal(popup.el("update-text").textContent, "Shisu-ko 0.9.0 is available — the server runs 0.8.0.");
-  assert.equal(popup.el("update-now").hidden, false);
-  assert.equal(popup.el("update-now").disabled, false);
-  assert.equal(popup.el("update-now").textContent, "Update");
-  assert.equal(popup.el("update-later").hidden, false);
-  assert.equal(popup.el("update-release").hidden, true);
-  // The poll asks again only when the server's answer changes; no question asks for a check.
-  const asked = bg.sent.filter((m) => m.type === "updateStatus");
-  assert.equal(asked.length, 1);
-  assert.equal(asked[0].check, undefined);
-  assert.deepEqual(asked[0].health, healthOf("0.8.0", true).data);
-  await popup.checkServer(false);
-  await settle();
-  assert.equal(bg.sent.filter((m) => m.type === "updateStatus").length, 1);
-  assert.equal(popup.el("update-result").textContent, "Newest release: 0.9.0, the server checked 3 min ago");
-});
-
-test("a server not started by the launcher gets the explanation and no Update button", async () => {
-  const { popup } = await open({ health: healthOf("0.8.0", false) });
-  assert.equal(popup.el("update-banner").hidden, false);
-  assert.equal(popup.el("update-text").textContent, "Shisu-ko 0.9.0 is available — the server runs 0.8.0 and was not started by run.cmd / run.sh, so it cannot update itself; restart it by hand to update");
-  assert.equal(popup.el("update-now").hidden, true);
-  assert.equal(popup.el("update-later").hidden, false);
-});
-
-test("a server from before the launcher flag gets a banner that names the release and no Update button", async () => {
-  // Every 0.8.0 server: /health carries the version and nothing about the launcher.
-  const { popup } = await open({ health: { ok: true, data: { version: "0.8.0", model: "large-v3", device: "cuda", compute_type: "float16" } } });
-  assert.equal(popup.el("server-status").textContent, "Server online");
-  assert.equal(popup.el("update-banner").hidden, false);
-  assert.equal(popup.el("update-text").textContent, "Shisu-ko 0.9.0 is available — the server runs 0.8.0, which cannot be updated from here; restart it by hand to update (run.cmd / run.sh update it at start)");
-  assert.equal(popup.el("update-now").hidden, true);
-  assert.equal(popup.el("update-release").hidden, true);
-  assert.equal(popup.el("update-later").hidden, false);
-});
-
-test("an extension behind the release is sent to the release page", async () => {
-  const { popup } = await open({ health: healthOf("0.9.0", true), extension: "newer", latest: { ...LATEST, xpi: "https://github.com/Multysquid/shisu-ko/releases/download/v0.9.0/shisu_ko-0.9.0.xpi" } });
-  assert.equal(popup.el("update-text").textContent, "A newer extension (0.9.0) is on the release page (the addons.mozilla.org listing may get it later)");
-  assert.equal(popup.el("update-now").hidden, true);
-  assert.equal(popup.el("update-release").hidden, false);
-  popup.openReleasePage();
-  await settle();
-  assert.deepEqual(popup.opened, [LATEST.url]);
-});
-
-// The release is there before its signed .xpi: Firefox is not sent to a page it cannot install
-// from, an unpacked Chrome build (whose zip is there from the start) is, and is not told about a
-// listing on addons.mozilla.org, which never updates a Chrome install.
-test("an extension behind a release without its signed .xpi yet is told so, and not sent to the page in Firefox", async () => {
-  const { popup } = await open({ health: healthOf("0.9.0", true), extension: "newer" });
-  assert.equal(popup.el("update-text").textContent, "A newer extension (0.9.0) is out; its signed .xpi reaches the release page once addons.mozilla.org has signed it");
-  assert.equal(popup.el("update-release").hidden, true);
-  assert.equal(popup.el("update-later").hidden, false);
-  const onChrome = await open({ health: healthOf("0.9.0", true), extension: "newer" }, "chrome-extension://test/");
-  assert.equal(onChrome.popup.el("update-text").textContent, "A newer extension (0.9.0) is on the release page; an unpacked build does not update itself");
-  assert.equal(onChrome.popup.el("update-release").hidden, false);
-});
-
-// Chrome updates a store install from the Chrome Web Store, after the store's review: the popup
-// says so and offers no release page, whose unpacked build would be a second extension, under an
-// id the launcher does not answer (no Start button there).
-test("a Chrome Web Store install behind the release is told the store updates it, and not sent to the page", async () => {
-  const TEXT = "A newer extension (0.9.0) is out; the Chrome Web Store updates this one once it has reviewed that version, which can take days after the GitHub release";
-  for (const latest of [LATEST, { ...LATEST, xpi: "https://github.com/Multysquid/shisu-ko/releases/download/v0.9.0/shisu_ko-0.9.0.xpi" }]) {
-    const { popup } = await open({ health: healthOf("0.9.0", true), extension: "newer", latest }, CHROME_STORE_URL);
-    assert.equal(popup.el("update-banner").hidden, false);
-    assert.equal(popup.el("update-text").textContent, TEXT);
-    assert.equal(popup.el("update-now").hidden, true);
-    assert.equal(popup.el("update-release").hidden, true);
-    assert.equal(popup.el("update-later").hidden, false);
-  }
-  // Every server banner (newer, cannot, behind) comes first there as anywhere: the store says
-  // nothing about the server, and a server that needs a restart by hand must still say so.
-  const server = await open({ health: healthOf("0.8.0", true), extension: "newer" }, CHROME_STORE_URL);
-  assert.equal(server.popup.el("update-text").textContent, "Shisu-ko 0.9.0 is available — the server runs 0.8.0.");
-  assert.equal(server.popup.el("update-now").hidden, false);
-  const cannot = await open({ health: healthOf("0.8.0", false), extension: "newer" }, CHROME_STORE_URL);
-  assert.equal(cannot.popup.el("update-text").textContent, "Shisu-ko 0.9.0 is available — the server runs 0.8.0 and was not started by run.cmd / run.sh, so it cannot update itself; restart it by hand to update");
-  assert.equal(cannot.popup.el("update-release").hidden, true);
-  const behind = await open({ health: { ok: true, data: { version: "0.8.0", model: "large-v3", device: "cuda", compute_type: "float16" } }, extension: "newer" }, CHROME_STORE_URL);
-  assert.equal(behind.popup.el("update-text").textContent, "Shisu-ko 0.9.0 is available — the server runs 0.8.0, which cannot be updated from here; restart it by hand to update (run.cmd / run.sh update it at start)");
-  assert.equal(behind.popup.el("update-release").hidden, true);
-  // An offline server has no line of its own (its next start updates it); the store's stays,
-  // beside the Start button the store install has.
-  const serverOff = await open({ health: offline, extension: "newer" }, CHROME_STORE_URL);
-  assert.equal(serverOff.popup.el("server-status").textContent, "Server offline");
-  assert.equal(serverOff.popup.el("start-server").hidden, false);
-  assert.equal(serverOff.popup.el("update-text").textContent, TEXT);
-  assert.equal(serverOff.popup.el("update-release").hidden, true);
-  // "Not now" hides it for the session, as it does the release page's banner.
-  const snoozed = await open({ health: healthOf("0.9.0", true), extension: "newer", snoozed: "0.9.0" }, CHROME_STORE_URL);
-  assert.equal(snoozed.popup.el("update-banner").hidden, true);
-  // Nothing newer: no banner at all.
-  const current = await open({ health: healthOf("0.9.0", true) }, CHROME_STORE_URL);
-  assert.equal(current.popup.el("update-banner").hidden, true);
-});
-
-test("no banner while the server is offline, and none for a server that says no version", async () => {
-  const { popup } = await open({ health: offline });
-  assert.equal(popup.el("server-status").textContent, "Server offline");
-  assert.equal(popup.el("update-banner").hidden, true);
-  assert.equal(popup.el("update-result").textContent, "Newest release: 0.9.0, the server checked 3 min ago");
-  // The smoke fixture: {model, device, compute_type} and nothing else.
-  const fixture = await open({ health: online });
-  assert.equal(fixture.popup.el("server-status").textContent, "Server online");
-  assert.equal(fixture.popup.el("server-detail").textContent, "large-v3 · cuda · float16");
-  assert.equal(fixture.popup.el("update-banner").hidden, true);
-  // Nothing newer, and no release known at all.
-  const current = await open({ health: healthOf("0.9.0", true) });
-  assert.equal(current.popup.el("update-banner").hidden, true);
-  const none = await open({ health: healthOf("0.9.0", true), latest: null });
-  assert.equal(none.popup.el("update-banner").hidden, true);
-  assert.equal(none.popup.el("update-result").textContent, "No release found, the server checked 3 min ago");
-});
-
-test("an answer overtaken by a later question is dropped", async () => {
-  // The popup opens while the server is offline and its first question is slow to come back; the
-  // server comes online and the second question puts the banner up. The first answer, "offline",
-  // then lands and must not take it down.
-  const state = { health: offline, latest: LATEST };
-  const bg = updateBackground(state);
-  let releaseFirst;
-  const held = new Promise((resolve) => {
-    releaseFirst = resolve;
-  });
-  const questions = []; // the updateStatus questions in the order they were asked
-  const popup = loadPopup(async (msg) => {
-    if (msg.type !== "updateStatus") return bg.answer(msg);
-    questions.push(msg);
-    const answer = bg.answer(msg);
-    if (questions.length === 1) await held;
-    return answer;
-  });
-  await popup.resumeStart();
-  await popup.checkServer(true);
-  await settle();
-  assert.equal(popup.el("update-banner").hidden, true);
-  state.health = healthOf("0.8.0", true);
-  await popup.checkServer(false);
-  await settle();
-  assert.equal(popup.el("update-banner").hidden, false);
-  assert.equal(popup.el("update-text").textContent, "Shisu-ko 0.9.0 is available — the server runs 0.8.0.");
-  releaseFirst();
-  await settle();
-  assert.equal(popup.el("update-banner").hidden, false, "the late answer is dropped");
-  assert.equal(popup.el("update-now").hidden, false);
-  assert.equal(questions.length, 2, "nothing is asked again");
-  // The same server again asks nothing more, and the banner is still up.
-  await popup.checkServer(false);
-  await settle();
-  assert.equal(questions.length, 2);
-  assert.equal(popup.el("update-banner").hidden, false);
-});
-
-test("a new check in the server's /health is a new question, and the banner follows it", async () => {
-  // The server's daily check found 0.9.1 while the popup was open: the version and the launcher
-  // flag are the same, `latest` is not.
-  const NEWER = { version: "0.9.1", tag: "v0.9.1", url: "https://github.com/Multysquid/shisu-ko/releases/tag/v0.9.1", xpi: null };
-  const withCheck = (version, checked) => ({ ok: true, data: { ...healthOf("0.8.0", true).data, latest: { version, url: null, xpi: null, published: null, checked, error: null } } });
-  const state = { health: withCheck("0.9.0", 1), latest: LATEST };
-  const { popup, bg } = await open(state);
-  assert.equal(popup.el("update-text").textContent, "Shisu-ko 0.9.0 is available — the server runs 0.8.0.");
-  await popup.checkServer(false);
-  await settle();
-  assert.equal(bg.sent.filter((m) => m.type === "updateStatus").length, 1, "the same check asks nothing");
-  state.health = withCheck("0.9.1", 2);
-  state.latest = NEWER;
-  await popup.checkServer(false);
-  await settle();
-  const asked = bg.sent.filter((m) => m.type === "updateStatus");
-  assert.equal(asked.length, 2);
-  assert.equal(asked[1].health.latest.version, "0.9.1", "the question carries the server's check");
-  assert.equal(popup.el("update-text").textContent, "Shisu-ko 0.9.1 is available — the server runs 0.8.0.");
-});
-
-test("Not now hides the banner for the session and tells the background", async () => {
-  const { popup, bg, state } = await open({ health: healthOf("0.8.0", true) });
-  await popup.snoozeUpdateFromPopup();
-  assert.equal(popup.el("update-banner").hidden, true);
-  assert.deepEqual(JSON.parse(JSON.stringify(bg.sent.filter((m) => m.type === "snoozeUpdate"))), [{ type: "snoozeUpdate", version: "0.9.0" }]);
-  assert.equal(state.snoozed, "0.9.0");
-  // A reopened popup is told the same and shows nothing.
-  const again = await open(state);
-  assert.equal(again.popup.el("update-banner").hidden, true);
-});
-
-test("Update asks the background, then watches /health until the new version answers", async () => {
-  const state = { health: healthOf("0.8.0", true) };
-  const { popup, bg } = await open(state);
-  const requestedAt = Date.now();
-  state.update = { ok: true, restarting: true, from: "0.8.0", to: "0.9.0", requestedAt, deadline: requestedAt + 120000 };
-  await popup.updateServerFromPopup();
-  assert.equal(bg.types().filter((t) => t === "updateServer").length, 1);
-  assert.equal(popup.updateFlow.state, "updating");
-  assert.equal(popup.el("server-status").textContent, "Updating server");
-  assert.equal(popup.el("server-status").className, "badge");
-  assert.equal(popup.el("server-detail").textContent, "Restarting with 0.9.0…");
-  assert.equal(popup.el("update-banner").hidden, false, "the banner stays while the update runs");
-  assert.equal(popup.el("update-now").disabled, true);
-  assert.equal(popup.el("update-now").textContent, "Updating…");
-  assert.equal(popup.el("update-later").hidden, true);
-  assert.equal(popup.el("start-server").hidden, true);
-  // The old server still answers for a moment, then nobody does, then the new one.
-  await popup.checkServer(false);
-  assert.equal(popup.updateFlow.state, "updating");
-  state.health = offline;
-  await popup.checkServer(false);
-  assert.equal(popup.updateFlow.state, "updating");
-  assert.equal(popup.updateFlow.down, true);
-  assert.equal(popup.el("server-status").textContent, "Updating server");
-  state.health = healthOf("0.9.0", true);
-  await popup.checkServer(false);
-  await settle();
-  assert.equal(popup.updateFlow.state, "done");
-  assert.equal(popup.el("server-status").textContent, "Server online");
-  assert.equal(popup.el("server-status").className, "badge ok");
-  assert.equal(popup.el("server-detail").textContent, "Updated to 0.9.0");
-  assert.equal(popup.el("update-banner").hidden, true, "nothing is newer any more");
-});
-
-test("the old version back after the restart says update.py could not update, and the banner stays", async () => {
-  const state = { health: healthOf("0.8.0", true) };
-  const { popup } = await open(state);
-  const requestedAt = Date.now();
-  state.update = { ok: true, restarting: true, from: "0.8.0", to: "0.9.0", requestedAt, deadline: requestedAt + 120000 };
-  await popup.updateServerFromPopup();
-  state.health = offline;
-  await popup.checkServer(false);
-  state.health = healthOf("0.8.0", true);
-  await popup.checkServer(false);
-  await settle();
-  assert.equal(popup.updateFlow.state, "stale");
-  assert.equal(popup.el("server-status").textContent, "Server online");
-  assert.equal(popup.el("server-detail").textContent, "The server restarted but still runs 0.8.0; look at its window: update.py said why");
-  assert.equal(popup.el("update-banner").hidden, false);
-  assert.equal(popup.el("update-now").disabled, false);
-});
-
-test("an old version long after the request counts as the restarted server even when no poll saw it down", async () => {
-  const state = { health: healthOf("0.8.0", true) };
-  const { popup } = await open(state);
-  const requestedAt = Date.now() - 11000;
-  state.update = { ok: true, restarting: true, from: "0.8.0", to: "0.9.0", requestedAt, deadline: requestedAt + 120000 };
-  await popup.updateServerFromPopup();
-  await popup.checkServer(false);
-  assert.equal(popup.updateFlow.state, "stale");
-  assert.equal(popup.el("server-detail").textContent, popup.stillOldHint("0.8.0"));
-});
-
-test("past the deadline without an answer the detail points at the log and the button is back", async () => {
-  const state = { health: healthOf("0.8.0", true) };
-  const { popup } = await open(state);
-  state.update = { ok: true, restarting: true, from: "0.8.0", to: "0.9.0", requestedAt: Date.now(), deadline: Date.now() - 1 };
-  await popup.updateServerFromPopup();
-  state.health = offline;
-  await popup.checkServer(false);
-  await settle();
-  assert.equal(popup.updateFlow.state, "lost");
-  assert.equal(popup.el("server-status").textContent, "Server offline");
-  assert.equal(popup.el("server-detail").textContent, popup.UPDATE_LOST_HINT);
-  assert.match(popup.UPDATE_LOST_HINT, /120 s/);
-  assert.equal(popup.el("start-server").hidden, false);
-  assert.equal(popup.el("start-server").disabled, false);
-  assert.equal(popup.el("update-banner").hidden, true, "offline: the next start updates");
-});
-
-test("a refusal from the server shows its reason in the banner without the Update button", async () => {
-  const state = { health: healthOf("0.8.0", true), update: { ok: false, error: "started with --no-update", refused: true, offline: false } };
-  const { popup } = await open(state);
-  await popup.updateServerFromPopup();
-  assert.equal(popup.updateFlow.state, "failed");
-  assert.equal(popup.el("update-text").textContent, "Shisu-ko 0.9.0 is available — the server runs 0.8.0. The server cannot update itself: started with --no-update");
-  assert.equal(popup.el("update-now").hidden, true);
-  assert.equal(popup.el("server-status").textContent, "Server online");
-  // A request that did not get through keeps the button for another try.
-  const gone = await open({ health: healthOf("0.8.0", true), update: { ok: false, error: "Server unreachable", refused: false, offline: true } });
-  await gone.popup.updateServerFromPopup();
-  assert.equal(gone.popup.el("update-text").textContent, "Shisu-ko 0.9.0 is available — the server runs 0.8.0. The update failed: Server unreachable");
-  assert.equal(gone.popup.el("update-now").hidden, false);
-  assert.equal(gone.popup.el("update-now").disabled, false);
-});
-
-test("a reopened popup resumes an update the background reports", async () => {
-  const requestedAt = Date.now() - 5000;
-  const state = { health: offline, updating: { from: "0.8.0", to: "0.9.0", requestedAt, deadline: requestedAt + 120000, down: true } };
-  const { popup } = await open(state);
-  assert.equal(popup.updateFlow.state, "updating");
-  assert.equal(popup.updateFlow.down, true);
-  assert.equal(popup.el("server-status").textContent, "Updating server");
-  assert.equal(popup.el("server-detail").textContent, "Restarting with 0.9.0…");
-  assert.equal(popup.el("start-server").hidden, true);
-  state.health = healthOf("0.9.0", true);
-  await popup.checkServer(false);
-  assert.equal(popup.updateFlow.state, "done");
-});
-
-// The day's check failed (GitHub blackholed) but kept the release, so the banner offered Update;
-// the viewer clicked it and reopened the popup while update.py runs. The first updateStatus
-// answer now waits ten seconds on GitHub; the record must reach the popup before that, with the
-// startServerStatus answer, or its first paint offers a start on top of the launcher's restart.
-test("a reopened popup learns of an update from startServerStatus, before a slow first updateStatus", async () => {
-  const requestedAt = Date.now() - 5000;
-  const updating = { from: "0.8.0", to: "0.9.0", requestedAt, deadline: requestedAt + 120000, down: false };
-  const state = { health: offline, updating };
-  const bg = updateBackground(state);
-  let releaseFirst;
-  const held = new Promise((resolve) => {
-    releaseFirst = resolve;
-  });
-  const popup = loadPopup(async (msg) => {
-    if (msg.type === "startServerStatus") return { starting: false, updating };
-    const answer = bg.answer(msg);
-    if (msg.type === "updateStatus" && msg.check) await held;
-    return answer;
-  });
-  await popup.resumeStart();
-  assert.equal(popup.updateFlow.state, "updating");
-  assert.equal(popup.el("server-status").textContent, "Updating server");
-  await popup.checkServer(popup.startFlow.state === "idle" && popup.updateFlow.state === "idle");
-  await settle();
-  assert.equal(popup.el("server-status").textContent, "Updating server");
-  assert.equal(popup.el("server-detail").textContent, "Restarting with 0.9.0…");
-  assert.equal(popup.el("start-server").hidden, true);
-  assert.equal(popup.updateFlow.down, true);
-  await popup.startServerFromPopup();
-  assert.equal(bg.types().includes("startServer"), false, "no start while the update runs");
-  // The slow answer lands and changes nothing; the new version then ends the update.
-  releaseFirst();
-  await settle();
-  await settle();
-  assert.equal(popup.updateFlow.state, "updating");
-  assert.equal(popup.el("start-server").hidden, true);
-  state.health = healthOf("0.9.0", true);
-  await popup.checkServer(false);
-  assert.equal(popup.updateFlow.state, "done");
-  assert.equal(popup.el("server-detail").textContent, "Updated to 0.9.0");
-});
-
-test("a start under way disables Update, and an update hides Start", async () => {
-  const state = { health: offline, latest: LATEST };
-  const bg = updateBackground(state);
-  const popup = loadPopup((msg) => (msg.type === "startServerStatus" ? { starting: true, deadline: Date.now() + 50000 } : bg.answer(msg)));
-  await popup.resumeStart();
-  await popup.checkServer(false);
-  await settle();
-  assert.equal(popup.startFlow.state, "waiting");
-  // Offline shows no banner; the button's state is still kept right for the moment it shows.
-  assert.equal(popup.el("update-now").disabled, true);
-  await popup.updateServerFromPopup();
-  assert.equal(bg.types().includes("updateServer"), false, "no update while a start is under way");
-});
-
-test("the result line shows the server's check, or its failure", async () => {
-  const state = { health: healthOf("0.9.0", true) };
-  const { popup } = await open(state);
-  assert.equal(popup.el("update-result").textContent, "Newest release: 0.9.0, the server checked 3 min ago");
-  assert.equal(popup.el("update-result").className, "hint");
-  state.error = "could not reach GitHub";
-  state.health = healthOf("0.9.0", false); // a changed answer: the popup asks again
-  await popup.checkServer(false);
-  await settle();
-  assert.equal(popup.el("update-result").textContent, "The server's update check failed: could not reach GitHub (last seen: 0.9.0)");
-  assert.equal(popup.el("update-result").className, "hint warn");
-});
-
-// ------------------------------------------------------------------ the form
-
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // The popup as init() leaves it: the form filled from `state.settings`, every listener in place,
-// the first /health answered. `saves()` lists the patches the background got, in order.
+// the first coreStatus answered. `saves()` lists the patches the background got, in order.
 async function openForm(state, opts) {
-  const bg = updateBackground(state);
+  const bg = formBackground(state);
   const popup = loadPopup(bg.answer, undefined, opts);
   state.onSave = popup.fireStorage;
   await popup.init();
@@ -856,7 +581,7 @@ async function openForm(state, opts) {
 }
 
 test("an edit saves the field it changed and nothing else, and a change made elsewhere lands in the form", async () => {
-  const state = { health: offline, settings: {} };
+  const state = { core: offline, settings: {} };
   const { popup, saves, elsewhere } = await openForm(state);
   assert.equal(popup.storageListeners.length, 1);
   assert.equal(popup.el("enabled").checked, true);
@@ -890,7 +615,7 @@ test("an edit saves the field it changed and nothing else, and a change made els
 });
 
 test("a change from elsewhere leaves a field with an edit of its own alone", async () => {
-  const state = { health: offline, settings: {} };
+  const state = { core: offline, settings: {} };
   const { popup, saves, elsewhere } = await openForm(state);
   const family = popup.el("subFontFamily");
   const slider = popup.el("fontScale");
@@ -927,7 +652,7 @@ test("a change from elsewhere leaves a field with an edit of its own alone", asy
 // instead of being put back for a round trip. A write that failed has no echo coming; its reply
 // ends the wait.
 test("a field keeps the value it sent until the store echoes it, and an earlier write's echo does not put it back", async () => {
-  const state = { health: offline, settings: {} };
+  const state = { core: offline, settings: {} };
   const { popup, saves } = await openForm(state);
   // Every write from here on is held: its echo and, behind it, its reply.
   const held = [];
@@ -998,7 +723,7 @@ test("a field keeps the value it sent until the store echoes it, and an earlier 
 // The popup closes with a click outside it; the text field's change event fires on that blur and
 // the document is gone within the millisecond, before the debounce could run.
 test("a text edit still on its way when the popup closes is saved from pagehide, before anything is awaited", async () => {
-  const state = { health: offline, settings: {} };
+  const state = { core: offline, settings: {} };
   const { popup, saves } = await openForm(state);
   const field = popup.el("ankiSentenceField");
   assert.deepEqual([...field.listeners.keys()], ["change"], "a text field saves once the edit is done");
@@ -1011,11 +736,11 @@ test("a text edit still on its way when the popup closes is saved from pagehide,
   assert.deepEqual(saves(), [{ ankiSentenceField: "Sentence" }], "and not again by the timer");
   assert.equal(state.settings.ankiSentenceField, "Sentence");
   // A page put out of view (the options page's tab) saves the same way.
-  popup.el("serverUrl").value = "http://127.0.0.1:8791";
-  popup.el("serverUrl").dispatch("change");
+  popup.el("coreUrl").value = "http://127.0.0.1:8791";
+  popup.el("coreUrl").dispatch("change");
   popup.document.hidden = true;
   popup.document.dispatch("visibilitychange");
-  assert.deepEqual(saves()[1], { serverUrl: "http://127.0.0.1:8791" });
+  assert.deepEqual(saves()[1], { coreUrl: "http://127.0.0.1:8791" });
   await wait(200);
   assert.equal(saves().length, 2);
 });
@@ -1024,7 +749,7 @@ test("a text edit still on its way when the popup closes is saved from pagehide,
 // textarea that saves once the edit is done (a save recolours every tab's lines), stored one word
 // per line with the blanks and the spaces out, the way the content script reads it.
 test("the known words and the katakana switch load into the form, and save trimmed, one word per line", async () => {
-  const state = { health: offline, settings: { knownWords: "食べる\n日本語", katakanaKnown: true } };
+  const state = { core: offline, settings: { knownWords: "食べる\n日本語", katakanaKnown: true } };
   const { popup, saves, elsewhere } = await openForm(state);
   const list = popup.el("knownWords");
   assert.equal(list.type, "textarea");
@@ -1057,7 +782,7 @@ test("the known words and the katakana switch load into the form, and save trimm
 // those marks land in the list, and the viewer's next edit saves them with it instead of
 // putting the list from before them back.
 test("a focused known-words list nobody is typing in takes the marks made on the video, and its next edit keeps them", async () => {
-  const state = { health: offline, settings: { knownWords: "食べる" } };
+  const state = { core: offline, settings: { knownWords: "食べる" } };
   const { popup, saves, elsewhere } = await openForm(state);
   const list = popup.el("knownWords");
   popup.document.activeElement = list; // clicked into, then off to the video
@@ -1087,7 +812,7 @@ test("a focused known-words list nobody is typing in takes the marks made on the
 // The particle switch: off for a viewer who never touched it, a checkbox like any other, above the
 // katakana one. The legend no longer promises green particles; the switch says it.
 test("the particle switch loads unchecked by default, sits above the katakana one, and saves when ticked", async () => {
-  const state = { health: offline, settings: {} };
+  const state = { core: offline, settings: {} };
   const { popup, saves, elsewhere } = await openForm(state);
   const box = popup.el("particlesKnown");
   assert.equal(box.type, "checkbox");
@@ -1109,7 +834,7 @@ test("the particle switch loads unchecked by default, sits above the katakana on
 // The name switch: off for a viewer who never touched it, a checkbox like any other, after the
 // katakana one.
 test("the name switch loads unchecked by default, sits after the katakana one, and saves when ticked", async () => {
-  const state = { health: offline, settings: {} };
+  const state = { core: offline, settings: {} };
   const { popup, saves, elsewhere } = await openForm(state);
   const box = popup.el("properNames");
   assert.equal(box.type, "checkbox");
@@ -1152,76 +877,10 @@ test("the switches that colour without a card and the known words sit in a close
   assert.ok(cssDeclarations("section details").includes("border-bottom: none"));
 });
 
-// The mousedown on the button blurs the text field, whose change event starts the 150 ms save;
-// the click lands well inside them.
-test("Reset style takes an edit still on its way with it, and runs the check it asked for", async () => {
-  const state = { health: offline, settings: { subPosition: 30, subFont: "mincho" } };
-  const { popup, bg, saves } = await openForm(state);
-  assert.equal(popup.el("subPosition").value, 30);
-  const health = () => bg.sent.filter((m) => m.type === "api" && m.path === "/health").length;
-  const before = health();
-  const pending = [];
-  state.health = () => new Promise((resolve) => pending.push(resolve));
-  const field = popup.el("serverUrl");
-  field.value = "http://127.0.0.1:8791";
-  field.dispatch("change");
-  await popup.resetStyle();
-  assert.equal(popup.el("subPosition").value, 11);
-  assert.equal(popup.el("subPositionOut").textContent, "11%");
-  assert.deepEqual(saves(), [
-    { subDock: "video-bottom", subPosition: 11, subFont: "default", subFontFamily: "", subTextColor: "#ffffff", subBackgroundOpacity: 72, subOutline: false, transcriptSide: "right", serverUrl: "http://127.0.0.1:8791" },
-  ]);
-  assert.equal(state.settings.serverUrl, "http://127.0.0.1:8791");
-  assert.equal(state.settings.subFont, "default");
-  assert.equal(health(), before + 1, "the new address is checked, and the check starts over");
-  assert.equal(popup.el("server-status").textContent, "Checking server");
-  pending[0](offline);
-  await settle();
-  assert.equal(popup.el("server-status").textContent, "Server offline");
-  await wait(200);
-  assert.equal(saves().length, 1, "the debounced save was folded in, not run as well");
-});
-
-// A mistyped address holds a /health request open for the request timeout; the corrected one
-// must not wait behind it, and the old address's answer is not this server's.
-test("a first check overtakes a refresh the old address holds up, and drops its answer", async () => {
-  const pending = [];
-  const state = { health: () => new Promise((resolve) => pending.push(resolve)) };
-  const bg = updateBackground(state);
-  const popup = loadPopup(bg.answer);
-  const refresh = popup.checkServer(false); // the interval's tick, to the old address
-  assert.equal(pending.length, 1);
-  const first = popup.checkServer(true); // the corrected address, after its save
-  assert.equal(pending.length, 2, "asked at once");
-  assert.equal(popup.el("server-status").textContent, "Checking server");
-  pending[0]({ ok: true, data: { model: "tiny", device: "cpu", compute_type: "int8" } }); // the old address, at last
-  await refresh;
-  await settle();
-  assert.equal(popup.el("server-status").textContent, "Checking server", "the old address's answer is dropped");
-  pending[1](offline);
-  await first;
-  await settle();
-  assert.equal(popup.el("server-status").textContent, "Server offline");
-  // A refresh still waits for the request under way, and the next one goes out after it.
-  const again = popup.checkServer(false);
-  const more = popup.checkServer(false);
-  assert.equal(pending.length, 3);
-  pending[2](healthOf("0.9.0", true));
-  await again;
-  await more;
-  await settle();
-  assert.equal(popup.el("server-status").textContent, "Server online");
-  const later = popup.checkServer(false);
-  assert.equal(pending.length, 4);
-  pending[3](offline);
-  await later;
-  assert.equal(popup.el("server-status").textContent, "Server offline");
-});
-
 // updateOutputs() runs for every event of every control; the font probe (a canvas, a context and
 // six measurements) and the outputs' text must not run with it.
 test("the font probe runs once per name, and a slider drag redraws neither the sample nor an unchanged output", async () => {
-  const state = { health: offline, settings: { subFontFamily: "Meiryo" } };
+  const state = { core: offline, settings: { subFontFamily: "Meiryo" } };
   const { popup, saves } = await openForm(state, { installedFonts: ["Meiryo"] });
   const sample = popup.el("font-sample");
   const hint = popup.el("font-hint");
@@ -1271,7 +930,7 @@ test("the font probe runs once per name, and a slider drag redraws neither the s
 });
 
 test("the dock select shows the stored dock, saves a new one alone, and follows a drag on the video", async () => {
-  const state = { health: offline, settings: { subDock: "video-left" } };
+  const state = { core: offline, settings: { subDock: "video-left" } };
   const { popup, saves, elsewhere } = await openForm(state);
   const dock = popup.el("subDock");
   assert.equal(dock.value, "video-left");
@@ -1286,14 +945,84 @@ test("the dock select shows the stored dock, saves a new one alone, and follows 
   assert.equal(saves().length, 1, "an echo is not saved again");
 });
 
+
+// The mousedown on the button blurs the text field, whose change event starts the 150 ms save;
+// the click lands well inside them.
+test("Reset style takes an edit still on its way with it, and runs the check it asked for", async () => {
+  const state = { core: offline, settings: { subPosition: 30, subFont: "mincho" } };
+  const { popup, bg, saves } = await openForm(state);
+  assert.equal(popup.el("subPosition").value, 30);
+  const checks = () => bg.sent.filter((m) => m.type === "coreStatus").length;
+  const before = checks();
+  const pending = [];
+  state.core = () => new Promise((resolve) => pending.push(resolve));
+  const field = popup.el("coreUrl");
+  field.value = "http://127.0.0.1:8781";
+  field.dispatch("change");
+  await popup.resetStyle();
+  assert.equal(popup.el("subPosition").value, 11);
+  assert.equal(popup.el("subPositionOut").textContent, "11%");
+  assert.deepEqual(saves(), [
+    { subDock: "video-bottom", subPosition: 11, subFont: "default", subFontFamily: "", subTextColor: "#ffffff", subBackgroundOpacity: 72, subOutline: false, transcriptSide: "right", coreUrl: "http://127.0.0.1:8781" },
+  ]);
+  assert.equal(state.settings.coreUrl, "http://127.0.0.1:8781");
+  assert.equal(state.settings.subFont, "default");
+  assert.equal(checks(), before + 1, "the new address is checked, and the check starts over");
+  assert.equal(bg.sent.filter((m) => m.type === "coreStatus").at(-1).fresh, true);
+  assert.equal(popup.el("server-status").textContent, "Checking JuraCore");
+  pending[0](offline);
+  await settle();
+  assert.equal(popup.el("server-status").textContent, "JuraCore offline");
+  await wait(200);
+  assert.equal(saves().length, 1, "the debounced save was folded in, not run as well");
+});
+
+// A mistyped address holds a request open for the request timeout; the corrected one must not
+// wait behind it, and the old address's answer is not this JuraCore's.
+test("a first check overtakes a refresh the old address holds up, and drops its answer", async () => {
+  const pending = [];
+  const state = { core: () => new Promise((resolve) => pending.push(resolve)) };
+  const bg = formBackground(state);
+  const popup = loadPopup(bg.answer);
+  const refresh = popup.checkCore(false); // the interval's tick, to the old address
+  assert.equal(pending.length, 1);
+  const first = popup.checkCore(true); // the corrected address, after its save
+  assert.equal(pending.length, 2, "asked at once");
+  assert.equal(popup.el("server-status").textContent, "Checking JuraCore");
+  pending[0](online); // the old address, at last
+  await refresh;
+  await settle();
+  assert.equal(popup.el("server-status").textContent, "Checking JuraCore", "the old address's answer is dropped");
+  pending[1](offline);
+  await first;
+  await settle();
+  assert.equal(popup.el("server-status").textContent, "JuraCore offline");
+  // A refresh still waits for the request under way, and the next one goes out after it.
+  const again = popup.checkCore(false);
+  const more = popup.checkCore(false);
+  assert.equal(pending.length, 3);
+  pending[2](online);
+  await again;
+  await more;
+  await settle();
+  assert.equal(popup.el("server-status").textContent, "JuraCore online");
+  const later = popup.checkCore(false);
+  assert.equal(pending.length, 4);
+  pending[3](offline);
+  await later;
+  assert.equal(popup.el("server-status").textContent, "JuraCore offline");
+});
+
+
 // popup.html is the options page too, alive in a tab for as long as the tab is: the poll is for
 // a status line somebody looks at.
 test("the poll skips a page out of view and catches up when it is back", async () => {
-  const state = { health: offline, settings: {} };
+  const state = { core: offline, settings: {} };
   const { popup, bg } = await openForm(state);
-  assert.equal(popup.intervals.length, 2, "the health refresh and the deck retry");
-  assert.equal(popup.intervals[0].ms, 2000);
-  const polls = () => bg.sent.filter((m) => m.type === "api" && m.path === "/health").length;
+  assert.equal(popup.intervals.length, 2, "the status refresh and the deck retry");
+  assert.equal(popup.intervals[0].ms, popup.STATUS_REFRESH_MS);
+  assert.equal(popup.STATUS_REFRESH_MS, 2000);
+  const polls = () => bg.sent.filter((m) => m.type === "coreStatus").length;
   const before = polls();
   popup.intervals[0].fn();
   await settle();
@@ -1312,229 +1041,144 @@ test("the poll skips a page out of view and catches up when it is back", async (
   assert.equal(polls(), before + 3);
 });
 
-// Every tick of the poll paints the status line again, and nothing on it changes while the
-// server's answer does not: a text set to its own value is left alone (setText), and so must be
-// the model field's placeholder, since an attribute set to its own value is a mutation all the
-// same; and the update banner is only painted again when the background was asked something.
-test("an unchanged /health answer is painted once per tick and rewrites no placeholder", async () => {
-  const data = { version: "0.9.0", launcher: true, default_model: "large-v3", models: ["large-v3", "small"], model: "large-v3", device: "cuda", compute_type: "float16" };
-  const state = { health: { ok: true, data }, settings: {} };
-  const { popup, bg } = await openForm(state);
+// Every tick of the poll paints the status line again, and nothing on it changes while JuraCore's
+// answer does not: a text set to its own value is left alone (setText), and so must be the model
+// field's placeholder and the suggestions, since an attribute set to its own value is a mutation
+// all the same.
+test("an unchanged answer is painted once per tick and rewrites no placeholder", async () => {
+  const state = { core: online, settings: {}, models: { ok: true, default: "large-v3", models: [{ name: "large-v3", state: "loaded" }, { name: "small", state: "available" }] } };
+  const { popup } = await openForm(state);
   const model = popup.el("model");
   const button = popup.el("start-server");
-  assert.equal(model.placeholder, "large-v3 (server default)");
-  assert.equal(popup.el("model-suggestions").options.map((o) => o.value).join(), "large-v3,small");
+  const list = popup.el("model-suggestions");
+  assert.equal(model.placeholder, "large-v3 (JuraCore default)");
+  assert.equal(list.options.map((o) => o.value).join(), "large-v3,small");
   const placeholderWrites = model.attrWrites;
   const paints = button.toggles;
-  const asked = bg.types().filter((t) => t === "updateStatus").length;
+  const options = list.options;
   for (let i = 0; i < 5; i++) {
     popup.intervals[0].fn();
     await settle();
   }
   assert.equal(model.attrWrites, placeholderWrites, "the placeholder it already has is left alone");
-  assert.equal(button.toggles, paints + 5, "one paint per tick, none for an update answer nobody asked for");
-  assert.equal(bg.types().filter((t) => t === "updateStatus").length, asked);
-  assert.equal(popup.el("model-suggestions").options.length, 2);
-  // A new default is still written, and a changed server still gets the banner painted.
-  state.health = { ok: true, data: Object.assign({}, data, { version: "0.8.0", default_model: "small" }) };
+  assert.equal(button.toggles, paints + 5, "one paint per tick");
+  assert.equal(list.options, options, "the same suggestions are not built again");
+  // A new default is still written.
+  state.models = { ok: true, default: "small", models: [{ name: "small", state: "loaded" }] };
   popup.intervals[0].fn();
   await settle();
-  assert.equal(model.placeholder, "small (server default)");
+  assert.equal(model.placeholder, "small (JuraCore default)");
   assert.equal(model.attrWrites, placeholderWrites + 1);
-  assert.equal(button.toggles, paints + 7, "painted with the answer, and again with the banner");
-  assert.equal(popup.el("update-banner").hidden, false);
+  assert.equal(list.options.map((o) => o.value).join(), "small");
 });
 
 // The outcome of a wait belongs to the address it waited at: "no answer after 90 s", or the hint
-// that names the very server URL the viewer has just changed, must not stand in for the offline
-// hint at the new address, nor an update's outcome for the model line of the server there.
-test("a new server address drops the verdicts reached at the old one", async () => {
-  const state = { health: offline, settings: {} };
-  const bg = updateBackground(state);
+// that names the very address the viewer has just changed, must not stand in for the offline hint
+// at the new address.
+test("a new address drops the verdicts reached at the old one", async () => {
+  const state = { core: offline, settings: {} };
+  const bg = formBackground(state);
   const popup = loadPopup((msg) => (msg.type === "startServerStatus" ? { starting: true, already: true, loading: false, deadline: Date.now() - 1 } : bg.answer(msg)));
   state.onSave = popup.fireStorage;
   await popup.init();
   await settle();
   assert.equal(popup.startFlow.state, "failed");
   assert.equal(popup.el("server-detail").textContent, popup.START_ELSEWHERE_HINT);
-  const field = popup.el("serverUrl");
-  const move = async (url) => {
-    field.value = url;
-    field.dispatch("change");
-    await wait(200);
-    await settle();
-  };
-  await move("http://127.0.0.1:8791");
+  const field = popup.el("coreUrl");
+  field.value = "http://127.0.0.1:8781";
+  field.dispatch("change");
+  await wait(200);
+  await settle();
   assert.equal(popup.startFlow.state, "idle");
-  assert.equal(popup.el("server-status").textContent, "Server offline");
+  assert.equal(popup.el("server-status").textContent, "JuraCore offline");
   assert.equal(popup.el("server-detail").textContent, popup.OFFLINE_HINT);
   assert.equal(popup.el("start-server").hidden, false);
   assert.equal(popup.el("start-server").disabled, false);
-  // An update the old address never answered again.
-  state.health = healthOf("0.8.0", true);
-  await popup.checkServer(false);
+  // The new address answers: its own JuraCore, online.
+  state.core = online;
+  field.value = "http://127.0.0.1:8782";
+  field.dispatch("change");
+  await wait(200);
   await settle();
-  state.update = { ok: true, restarting: true, from: "0.8.0", to: "0.9.0", requestedAt: Date.now(), deadline: Date.now() - 1 };
-  await popup.updateServerFromPopup();
-  state.health = offline;
-  await popup.checkServer(false);
-  assert.equal(popup.updateFlow.state, "lost");
-  assert.equal(popup.el("server-detail").textContent, popup.UPDATE_LOST_HINT);
-  await move("http://127.0.0.1:8792");
-  assert.equal(popup.updateFlow.state, "idle");
-  assert.equal(popup.el("server-status").textContent, "Server offline");
-  assert.equal(popup.el("server-detail").textContent, popup.OFFLINE_HINT);
-  // And one the old address came back from with the old version: the new address has its own.
-  state.health = healthOf("0.8.0", true);
-  await popup.checkServer(false);
-  await settle();
-  state.update = { ok: true, restarting: true, from: "0.8.0", to: "0.9.0", requestedAt: Date.now() - 11000, deadline: Date.now() + 120000 };
-  await popup.updateServerFromPopup();
-  await popup.checkServer(false);
-  assert.equal(popup.updateFlow.state, "stale");
-  assert.equal(popup.el("server-detail").textContent, popup.stillOldHint("0.8.0"));
-  await move("http://127.0.0.1:8793");
-  assert.equal(popup.updateFlow.state, "idle");
-  assert.equal(popup.el("server-status").textContent, "Server online");
-  assert.equal(popup.el("server-detail").textContent, "large-v3 · cuda · float16");
-  assert.equal(popup.el("update-banner").hidden, false, "the new address's server is offered the update");
-  assert.equal(popup.el("update-now").disabled, false);
+  assert.equal(popup.el("server-status").textContent, "JuraCore online");
+  assert.equal(popup.el("server-detail").textContent, "JuraCore 0.1.0 · contract 1.0");
 });
 
-// The detail line and the hints carry text the server wrote: a repo id under "Loading model" and
-// in the model hint (up to 193 characters, with no character a browser breaks after), the last line
-// of a load error (a URL, a path). One such word must wrap, not widen the 360 px popup and push the
-// switch off it; the header's 1fr column is as wide as its widest unbreakable word otherwise.
-test("a server-supplied word without spaces wraps in the status detail and the hints", () => {
+// The detail line and the hints carry text JuraCore wrote: a repo id in the model hint (up to 193
+// characters, with no character a browser breaks after), an error's message (a URL, a path). One
+// such word must wrap, not widen the 360 px popup and push the switch off it.
+test("a word from JuraCore without spaces wraps in the status detail and the hints", () => {
   for (const selector of [".detail", ".hint", ".sample"]) {
     assert.ok(cssDeclarations(selector).includes("overflow-wrap: anywhere"), `${selector} does not wrap anywhere`);
   }
 });
 
-test("relativeTime rounds to the unit that says something", () => {
-  const { relativeTime } = loadPopup(() => offline);
-  const now = 1000000000000;
-  assert.equal(relativeTime(now - 10000, now), "just now");
-  assert.equal(relativeTime(now - 59000, now), "just now");
-  assert.equal(relativeTime(now - 3 * 60000, now), "3 min ago");
-  assert.equal(relativeTime(now - 59 * 60000, now), "59 min ago");
-  assert.equal(relativeTime(now - 90 * 60000, now), "2 h ago");
-  assert.equal(relativeTime(now - 23 * 3600000, now), "23 h ago");
-  assert.equal(relativeTime(now - 24 * 3600000, now), "1 day ago");
-  assert.equal(relativeTime(now - 3 * 24 * 3600000, now), "3 days ago");
-  assert.equal(relativeTime(now + 5000, now), "just now", "a clock that went backwards is not the future");
-});
-
 // ------------------------------------------------------------------ word colours
 
-// Anki's decks as the background lists them (sorted there; the popup sorts again, so the order
-// here does not matter) and the answers the ankiDecks message can carry.
-const DECKS = ["Vocab", "Default", "Mining::JP"];
-const decksOk = (seen) => ({ ok: true, decks: DECKS, seen });
-const decksOffline = (seen) => ({ ok: false, reason: "offline", error: "Anki is not running or AnkiConnect is not installed", seen });
-const optionsOf = (select) => select.options.map((o) => [o.value, o.textContent]);
+// The answers the deckStatus message can carry.
+const deckOk = (deck) => ({ ok: true, reason: "ok", deck, automatic: false, error: null });
+const deckPending = { ok: false, reason: "pending", deck: null, automatic: false, error: null };
+const deckOffline = { ok: false, reason: "offline", deck: null, automatic: false, error: "AnkiConnect did not answer" };
+const deckUnavailable = { ok: false, reason: "unavailable", deck: null, automatic: false, error: "JuraCore is not running" };
+const OFFLINE_DECK_HINT = "Anki does not answer JuraCore: AnkiConnect did not answer";
 
 // A popup with a background that answers getSettings from `settings` over the defaults and
-// ankiDecks from `anki` (a value or a function; a test that changes the answer as it goes hands
+// deckStatus from `deck` (a value or a function; a test that changes the answer as it goes hands
 // in a function reading its own variable, which may hold a function in turn), recording every
 // message type and every settings patch saved.
-function deckPopup(settings, anki) {
+function deckPopup(settings, deck, core = offline) {
   const sent = [];
   const saves = [];
   const answer = (value) => (typeof value === "function" ? answer(value()) : value);
   const popup = loadPopup((msg) => {
     sent.push(msg.type);
     if (msg.type === "getSettings") return Object.assign({}, DEFAULTS, settings);
-    if (msg.type === "ankiDecks") return answer(anki);
+    if (msg.type === "deckStatus") return answer(deck);
     // The patches come out of the sandbox; a JSON round trip makes them deepEqual's own objects.
     if (msg.type === "saveSettings") saves.push(JSON.parse(JSON.stringify(msg.settings)));
     if (msg.type === "startServerStatus") return { starting: false };
-    return offline;
+    if (msg.type === "coreStatus") return answer(core);
+    return { ok: false };
   });
   return { popup, sent, saves };
 }
 // The debounced save is 150 ms behind the edit.
 const saved = () => new Promise((resolve) => setTimeout(resolve, 250));
+const asks = (sent) => sent.filter((t) => t === "deckStatus").length;
 
-test("renderDeckOptions keeps the automatic entry first, names the seen deck in it, and keeps the stored deck even when unlisted", () => {
-  const { popup } = deckPopup({}, null);
-  const select = popup.el("cardStatusDeck");
-  popup.renderDeckOptions(DECKS, null, "");
-  const auto = select.options[0];
-  assert.deepEqual(optionsOf(select), [["", "Automatic: no card mined yet"], ["Default", "Default"], ["Mining::JP", "Mining::JP"], ["Vocab", "Vocab"]]);
-  assert.equal(select.value, "");
-  popup.renderDeckOptions(DECKS, "Mining::JP", "Vocab");
-  assert.equal(select.options[0], auto, "the automatic option is the same element");
-  assert.equal(auto.textContent, "Automatic: Mining::JP");
-  assert.equal(auto.value, "");
-  assert.equal(select.value, "Vocab");
-  // Anki offline: no list, and the stored deck still has its option, so the value survives.
-  popup.renderDeckOptions([], null, "Old::Deck");
-  assert.deepEqual(optionsOf(select), [["", "Automatic: no card mined yet"], ["Old::Deck", "Old::Deck"]]);
-  assert.equal(select.value, "Old::Deck");
-  // A stored deck Anki does not list sorts in among the others, once.
-  popup.renderDeckOptions(DECKS, "Vocab", "Gone");
-  assert.deepEqual(optionsOf(select), [["", "Automatic: Vocab"], ["Default", "Default"], ["Gone", "Gone"], ["Mining::JP", "Mining::JP"], ["Vocab", "Vocab"]]);
-  assert.equal(select.value, "Gone");
-  popup.renderDeckOptions(DECKS, "Vocab", "Vocab");
-  assert.equal(optionsOf(select).filter(([value]) => value === "Vocab").length, 1);
-  // Before Anki was asked the entry keeps the page's description; junk in the list is dropped.
-  popup.renderDeckOptions(["Vocab", 5, null, ""], undefined, "");
-  assert.deepEqual(optionsOf(select), [["", "Automatic: the deck of the last mined card"], ["Vocab", "Vocab"]]);
+test("the deck field is a text field: JuraCore lists no decks, so the viewer names one", () => {
+  assert.match(HTML, /<input type="text" id="cardStatusDeck" spellcheck="false" placeholder="automatic: the deck of the last mined card">/);
+  assert.doesNotMatch(HTML, /<select id="cardStatusDeck">/);
 });
 
-test("refreshDecks paints the hint: automatic with and without a seen deck, a manual deck listed or not, Anki offline", async () => {
-  let anki = decksOk(null);
-  const { popup, sent } = deckPopup({}, () => anki);
-  const select = popup.el("cardStatusDeck");
+test("refreshDecks paints the hint for each of JuraCore's answers", async () => {
+  let deck = deckOk("Mining::JP");
+  const { popup, sent } = deckPopup({}, () => deck);
   const hint = popup.el("deck-hint");
   popup.el("cardStatus").checked = true; // the hint is about the colours: painted while a feature is on
-  await popup.refreshDecks();
-  assert.deepEqual(sent, ["ankiDecks"]);
-  assert.equal(hint.textContent, popup.DECK_NONE_HINT);
-  assert.equal(hint.className, "hint warn");
-  assert.equal(select.options[0].textContent, "Automatic: no card mined yet");
-  anki = decksOk("Mining::JP");
-  await popup.refreshDecks();
-  assert.equal(hint.textContent, "Looking at Mining::JP");
-  assert.equal(hint.className, "hint");
-  assert.equal(select.options[0].textContent, "Automatic: Mining::JP");
-  // The deck of the last mined card was renamed or deleted since: Anki no longer lists it, and
-  // the background's searches in it find nothing, so "Looking at" would be a false promise.
-  anki = decksOk("Mining");
-  await popup.refreshDecks();
-  assert.equal(hint.textContent, "The last mined card's deck Mining is no longer in Anki; mine a card, or choose a deck");
-  assert.equal(hint.className, "hint warn");
-  assert.equal(select.options[0].textContent, "Automatic: Mining");
-  assert.equal(select.value, "");
-  // A manual deck that Anki lists needs no hint; one it does not list is an error.
-  select.value = "Vocab";
-  await popup.refreshDecks();
-  assert.equal(hint.textContent, "");
-  assert.equal(hint.className, "hint");
-  assert.equal(select.value, "Vocab");
-  select.value = "Gone";
-  await popup.refreshDecks();
-  assert.equal(hint.textContent, "No deck named Gone in Anki");
-  assert.equal(hint.className, "hint error");
-  assert.equal(select.value, "Gone", "the stored deck is kept for Anki to come back with it");
-  // Anki offline: its reason on the hint, the seen deck still named, the stored deck kept.
-  anki = decksOffline("Mining::JP");
-  await popup.refreshDecks();
-  assert.equal(hint.textContent, "Anki is not running or AnkiConnect is not installed");
-  assert.equal(hint.className, "hint warn");
-  assert.deepEqual(optionsOf(select), [["", "Automatic: Mining::JP"], ["Gone", "Gone"]]);
-  assert.equal(select.value, "Gone");
-  // A message that fails outright reads the same way on the hint; the automatic entry keeps the
-  // page's description, since nobody got as far as the deck of the last mined card.
-  anki = () => {
+  const read = async () => {
+    await popup.refreshDecks();
+    return [hint.textContent, hint.className];
+  };
+  assert.deepEqual(await read(), ["Looking at Mining::JP", "hint"]);
+  assert.deepEqual(sent, ["deckStatus"]);
+  deck = deckPending;
+  assert.deepEqual(await read(), ["Waiting for JuraCore to read the deck", "hint"]);
+  deck = { ok: false, reason: "no_deck", error: "No card mined yet; pick a deck in the popup" };
+  assert.deepEqual(await read(), ["No card mined yet; pick a deck in the popup", "hint warn"]);
+  deck = { ok: false, reason: "no_deck", error: null };
+  assert.deepEqual(await read(), [popup.DECK_NONE_HINT, "hint warn"]);
+  deck = deckOffline;
+  assert.deepEqual(await read(), [OFFLINE_DECK_HINT, "hint warn"]);
+  deck = { ok: false, reason: "offline", error: null };
+  assert.deepEqual(await read(), ["Anki does not answer JuraCore: is Anki running with AnkiConnect?", "hint warn"]);
+  deck = deckUnavailable;
+  assert.deepEqual(await read(), ["JuraCore is not running", "hint warn"]);
+  // A message that fails outright reads the same way on the hint.
+  deck = () => {
     throw new Error("Could not establish connection");
   };
-  await popup.refreshDecks();
-  assert.equal(hint.textContent, "Could not establish connection");
-  assert.equal(hint.className, "hint warn");
-  assert.equal(select.options[0].textContent, "Automatic: the deck of the last mined card");
-  assert.equal(select.value, "Gone");
+  assert.deepEqual(await read(), ["Could not establish connection", "hint warn"]);
 });
 
 test("an answer overtaken by a later question does not overwrite the hint", async () => {
@@ -1542,13 +1186,13 @@ test("an answer overtaken by a later question does not overwrite the hint", asyn
   const held = new Promise((resolve) => {
     releaseFirst = resolve;
   });
-  let asks = 0;
+  let n = 0;
   const { popup } = deckPopup({}, async () => {
-    if (++asks === 1) {
+    if (++n === 1) {
       await held;
-      return decksOk("Default");
+      return deckOk("Default");
     }
-    return decksOk("Vocab");
+    return deckOk("Vocab");
   });
   popup.el("cardStatus").checked = true;
   const first = popup.refreshDecks();
@@ -1557,88 +1201,120 @@ test("an answer overtaken by a later question does not overwrite the hint", asyn
   releaseFirst();
   await first;
   assert.equal(popup.el("deck-hint").textContent, "Looking at Vocab");
-  assert.equal(popup.el("cardStatusDeck").options[0].textContent, "Automatic: Vocab");
 });
 
-test("init asks Anki for its decks only when a word-colour feature is on, and keeps the stored deck either way", async () => {
-  const off = deckPopup({ cardStatus: false, pitchAccent: false, cardStatusDeck: "Mining::JP" }, decksOk("Vocab"));
+test("init asks about the deck only when a word-colour feature is on, and keeps the stored deck either way", async () => {
+  const off = deckPopup({ cardStatus: false, pitchAccent: false, cardStatusDeck: "Mining::JP" }, deckOk("Vocab"));
   await off.popup.init();
   await settle();
-  assert.equal(off.sent.includes("ankiDecks"), false, "no ask for a viewer who never uses the feature");
+  assert.equal(asks(off.sent), 0, "no ask for a viewer who never uses the feature");
   assert.equal(off.popup.el("cardStatusDeck").value, "Mining::JP");
-  assert.deepEqual(optionsOf(off.popup.el("cardStatusDeck")), [["", "Automatic: the deck of the last mined card"], ["Mining::JP", "Mining::JP"]]);
   assert.equal(off.popup.el("deck-hint").textContent, "");
 
-  const status = deckPopup({ cardStatus: true, pitchAccent: false, cardStatusDeck: "" }, decksOk("Vocab"));
+  const status = deckPopup({ cardStatus: true, pitchAccent: false, cardStatusDeck: "" }, deckOk("Vocab"));
   await status.popup.init();
   await settle();
-  assert.equal(status.sent.filter((t) => t === "ankiDecks").length, 1);
+  assert.equal(asks(status.sent), 1);
   assert.equal(status.popup.el("deck-hint").textContent, "Looking at Vocab");
-  assert.equal(status.popup.el("cardStatusDeck").options[0].textContent, "Automatic: Vocab");
 
-  const pitch = deckPopup({ cardStatus: false, pitchAccent: true, cardStatusDeck: "Mining::JP" }, decksOffline(null));
+  const pitch = deckPopup({ cardStatus: false, pitchAccent: true, cardStatusDeck: "Mining::JP" }, deckOffline);
   await pitch.popup.init();
   await settle();
-  assert.equal(pitch.sent.filter((t) => t === "ankiDecks").length, 1);
+  assert.equal(asks(pitch.sent), 1);
   assert.equal(pitch.popup.el("cardStatusDeck").value, "Mining::JP", "an offline Anki does not lose the stored deck");
-  assert.equal(pitch.popup.el("deck-hint").textContent, "Anki is not running or AnkiConnect is not installed");
+  assert.equal(pitch.popup.el("deck-hint").textContent, OFFLINE_DECK_HINT);
 });
 
 // The options page is the same popup.html and lives for hours: a verdict from the one ask at
-// init would stay long after Anki was started (or its dialog clicked), while the tab's colours,
-// asking on their own clock, already work. init() sets a slow clock beside the health refresh
-// that asks again while the newest answer failed and a feature is on.
+// init would stay long after Anki was started, while the tab's colours, asking on their own clock,
+// already work. init() sets a slow clock that asks again while the newest answer failed and a
+// feature is on; a deck JuraCore is still reading is asked about on the status refresh's clock.
 const retryClock = (popup) => popup.intervals.find((clock) => clock.ms === popup.DECKS_RETRY_MS);
-const asks = (sent) => sent.filter((t) => t === "ankiDecks").length;
+const fastClock = (popup) => popup.intervals.find((clock) => clock.ms === popup.STATUS_REFRESH_MS);
 
-test("a failed deck verdict is asked again on the slow clock, so Anki started after the page opened reaches the hint and the list", async () => {
-  let anki = decksOffline(null);
-  const { popup, sent } = deckPopup({ cardStatus: true, pitchAccent: false, cardStatusDeck: "" }, () => anki);
-  const select = popup.el("cardStatusDeck");
+test("a failed deck verdict is asked again on the slow clock, so Anki started after the page opened reaches the hint", async () => {
+  let deck = deckOffline;
+  const { popup, sent } = deckPopup({ cardStatus: true, pitchAccent: false, cardStatusDeck: "" }, () => deck);
   const hint = popup.el("deck-hint");
   await popup.init();
   await settle();
   assert.equal(asks(sent), 1);
-  assert.equal(hint.textContent, "Anki is not running or AnkiConnect is not installed");
+  assert.equal(hint.textContent, OFFLINE_DECK_HINT);
   assert.equal(popup.DECKS_RETRY_MS, 30000);
-  assert.ok(popup.intervals.some((clock) => clock.ms === popup.HEALTH_REFRESH_MS), "the health refresh is still set up");
   const clock = retryClock(popup);
   assert.ok(clock, "init sets the deck retry clock");
+  // The fast clock leaves a failure to the slow one.
+  fastClock(popup).fn();
+  await settle();
+  assert.equal(asks(sent), 1);
   // Anki still away: asked again, the same verdict painted again.
   clock.fn();
   await settle();
   assert.equal(asks(sent), 2);
-  assert.equal(hint.textContent, "Anki is not running or AnkiConnect is not installed");
-  assert.equal(hint.className, "hint warn");
-  assert.deepEqual(optionsOf(select), [["", "Automatic: no card mined yet"]]);
-  // The server stopped meanwhile: the same, for its verdict.
-  anki = { ok: false, reason: "offline", error: "The Shisu-ko server is not running: it reads the decks", seen: null };
+  assert.equal(hint.textContent, OFFLINE_DECK_HINT);
+  // JuraCore stopped meanwhile: the same, for its verdict.
+  deck = deckUnavailable;
   clock.fn();
   await settle();
   assert.equal(asks(sent), 3);
-  assert.equal(hint.textContent, "The Shisu-ko server is not running: it reads the decks");
-  // Server and Anki up since: the next tick brings the list and the deck it looks at.
-  anki = decksOk("Vocab");
+  assert.equal(hint.textContent, "JuraCore is not running");
+  // Up since: the next tick brings the deck it looks at.
+  deck = deckOk("Vocab");
   clock.fn();
   await settle();
   assert.equal(asks(sent), 4);
   assert.equal(hint.textContent, "Looking at Vocab");
-  assert.equal(hint.className, "hint");
-  assert.equal(select.options[0].textContent, "Automatic: Vocab");
-  assert.deepEqual(optionsOf(select).map(([value]) => value), ["", "Default", "Mining::JP", "Vocab"]);
-  // A good answer is left alone: the list changes with the viewer's own edits, which ask on their own.
+  // A good answer is left alone: the viewer's own edits ask for what changes it.
   clock.fn();
-  clock.fn();
+  fastClock(popup).fn();
   await settle();
   assert.equal(asks(sent), 4);
 });
 
-// The deck retry follows the health refresh's rule (see "the poll skips a page out of view"): a
+test("a deck JuraCore is still reading is asked about again on the fast clock", async () => {
+  let deck = deckPending;
+  const { popup, sent } = deckPopup({ cardStatus: true }, () => deck);
+  await popup.init();
+  await settle();
+  assert.equal(popup.el("deck-hint").textContent, "Waiting for JuraCore to read the deck");
+  deck = deckOk("Vocab");
+  fastClock(popup).fn();
+  await settle();
+  assert.equal(asks(sent), 2);
+  assert.equal(popup.el("deck-hint").textContent, "Looking at Vocab");
+  fastClock(popup).fn();
+  await settle();
+  assert.equal(asks(sent), 2);
+});
+
+// Before JuraCore let Shisu-ko in, the deck answer only says "no access"; the approval must not
+// leave that verdict standing for the slow clock's thirty seconds.
+test("the approval asks about the deck again at once", async () => {
+  let core = coreWith({ state: "pending", expiresIn: 600 });
+  let deck = { ...deckUnavailable, error: "JuraCore asks you to allow Shisu-ko" };
+  const { popup, sent } = deckPopup({ cardStatus: true }, () => deck, () => core);
+  await popup.init();
+  await settle();
+  assert.equal(asks(sent), 1);
+  assert.equal(popup.el("deck-hint").textContent, "JuraCore asks you to allow Shisu-ko");
+  core = online;
+  deck = deckOk("Mining");
+  fastClock(popup).fn();
+  await settle();
+  assert.equal(asks(sent), 2);
+  assert.equal(popup.el("deck-hint").textContent, "Looking at Mining");
+  // Still approved on the next tick: nothing more asked.
+  fastClock(popup).fn();
+  await settle();
+  assert.equal(asks(sent), 2);
+});
+
+// The deck retry follows the status refresh's rule (see "the poll skips a page out of view"): a
 // hint nobody sees is not worth a knock at Anki every thirty seconds, and a page back in view
 // catches up now.
 test("the deck retry skips a page out of view and catches up when it is back", async () => {
-  let anki = decksOffline(null);
-  const { popup, sent } = deckPopup({ cardStatus: true, pitchAccent: false, cardStatusDeck: "" }, () => anki);
+  let deck = deckOffline;
+  const { popup, sent } = deckPopup({ cardStatus: true, pitchAccent: false, cardStatusDeck: "" }, () => deck);
   const hint = popup.el("deck-hint");
   await popup.init();
   await settle();
@@ -1649,15 +1325,13 @@ test("the deck retry skips a page out of view and catches up when it is back", a
   for (let i = 0; i < 10; i++) clock.fn();
   await settle();
   assert.equal(asks(sent), 1, "nothing while out of view");
-  assert.equal(hint.textContent, "Anki is not running or AnkiConnect is not installed");
-  // Anki started meanwhile: the return brings the list, without waiting for the clock.
-  anki = decksOk("Vocab");
+  assert.equal(hint.textContent, OFFLINE_DECK_HINT);
+  deck = deckOk("Vocab");
   popup.document.hidden = false;
   popup.document.dispatch("visibilitychange");
   await settle();
   assert.equal(asks(sent), 2, "one ask on return");
   assert.equal(hint.textContent, "Looking at Vocab");
-  // A good verdict is left alone on return too, like on the clock.
   popup.document.hidden = true;
   popup.document.dispatch("visibilitychange");
   popup.document.hidden = false;
@@ -1667,15 +1341,14 @@ test("the deck retry skips a page out of view and catches up when it is back", a
 });
 
 test("the deck retry asks nothing with both features off, nothing while an ask is still out, and nothing after a good answer", async () => {
-  let anki = decksOffline(null);
-  const { popup, sent } = deckPopup({ cardStatus: true, pitchAccent: false, cardStatusDeck: "" }, () => anki);
+  let deck = deckOffline;
+  const { popup, sent } = deckPopup({ cardStatus: true, pitchAccent: false, cardStatusDeck: "" }, () => deck);
   const checkbox = popup.el("cardStatus");
   const hint = popup.el("deck-hint");
   await popup.init();
   await settle();
   const clock = retryClock(popup);
   assert.equal(asks(sent), 1);
-  // Both features off since the failed verdict: nobody uses the colours, so Anki is not knocked at.
   checkbox.checked = false;
   popup.onChange({ target: checkbox });
   await saved();
@@ -1683,12 +1356,10 @@ test("the deck retry asks nothing with both features off, nothing while an ask i
   clock.fn();
   await settle();
   assert.equal(asks(sent), 1, "no ask for a viewer who uses neither feature");
-  // The feature back on: the save asks, and while that ask is out (Anki's dialog up, a slow
-  // Anki) the clock sends no second one.
   let release;
-  anki = () =>
+  deck = () =>
     new Promise((resolve) => {
-      release = () => resolve(decksOk("Vocab"));
+      release = () => resolve(deckOk("Vocab"));
     });
   checkbox.checked = true;
   popup.onChange({ target: checkbox });
@@ -1703,8 +1374,7 @@ test("the deck retry asks nothing with both features off, nothing while an ask i
   clock.fn();
   await settle();
   assert.equal(asks(sent), 2, "a good answer is left alone");
-  // A popup opened with both features off never asked: the clock does not start asking either.
-  const off = deckPopup({ cardStatus: false, pitchAccent: false, cardStatusDeck: "" }, decksOffline(null));
+  const off = deckPopup({ cardStatus: false, pitchAccent: false, cardStatusDeck: "" }, deckOffline);
   await off.popup.init();
   await settle();
   retryClock(off.popup).fn();
@@ -1712,43 +1382,39 @@ test("the deck retry asks nothing with both features off, nothing while an ask i
   assert.equal(asks(off.sent), 0);
 });
 
-test("a checkbox turned on or another deck asks Anki after the save; a checkbox turned off does not", async () => {
-  const { popup, sent } = deckPopup({}, decksOk(null));
+test("a checkbox turned on or another deck asks after the save; a checkbox turned off does not", async () => {
+  const { popup, sent } = deckPopup({}, deckOk("Mining"));
   const checkbox = popup.el("cardStatus");
   checkbox.checked = true;
   popup.onChange({ target: checkbox });
   await saved();
-  assert.deepEqual(sent, ["saveSettings", "ankiDecks"]);
-  assert.equal(popup.el("deck-hint").textContent, popup.DECK_NONE_HINT);
+  assert.deepEqual(sent, ["saveSettings", "deckStatus"]);
+  assert.equal(popup.el("deck-hint").textContent, "Looking at Mining");
   checkbox.checked = false;
   popup.onChange({ target: checkbox });
   await saved();
-  assert.deepEqual(sent, ["saveSettings", "ankiDecks", "saveSettings"]);
-  assert.equal(popup.el("deck-hint").textContent, "", "nothing to mine or choose a deck for once both features are off");
+  assert.deepEqual(sent, ["saveSettings", "deckStatus", "saveSettings"]);
+  assert.equal(popup.el("deck-hint").textContent, "", "nothing to say once both features are off");
   const pitch = popup.el("pitchAccent");
   pitch.checked = true;
   popup.onChange({ target: pitch });
   await saved();
-  assert.deepEqual(sent.slice(3), ["saveSettings", "ankiDecks"]);
-  assert.equal(popup.el("deck-hint").textContent, popup.DECK_NONE_HINT);
-  const select = popup.el("cardStatusDeck");
-  select.value = "Vocab";
-  popup.onChange({ target: select });
+  assert.deepEqual(sent.slice(3), ["saveSettings", "deckStatus"]);
+  const field = popup.el("cardStatusDeck");
+  field.value = "Vocab";
+  popup.onChange({ target: field });
   await saved();
-  assert.deepEqual(sent.slice(5), ["saveSettings", "ankiDecks"]);
-  assert.equal(popup.el("deck-hint").textContent, "");
-  assert.equal(select.value, "Vocab");
-  // Any other control saves and asks nothing.
+  assert.deepEqual(sent.slice(5), ["saveSettings", "deckStatus"]);
+  assert.equal(field.value, "Vocab");
   popup.onChange({ target: popup.el("pauseOnHover") });
   await saved();
   assert.deepEqual(sent.slice(7), ["saveSettings"]);
 });
 
 // A double click on a checkbox lands both edits inside the 150 ms debounce: the save writes the
-// feature off, and an ask then would have Anki asked for its decks for a viewer who uses neither
-// feature, with a "no card mined yet" hint under a feature that is off.
-test("a feature turned on and off again inside the debounce is saved off and asks Anki nothing", async () => {
-  const { popup, sent, saves } = deckPopup({}, decksOk(null));
+// feature off, and an ask then would have Anki asked about a deck for a viewer who uses neither.
+test("a feature turned on and off again inside the debounce is saved off and asks nothing", async () => {
+  const { popup, sent, saves } = deckPopup({}, deckOk("Mining"));
   const checkbox = popup.el("cardStatus");
   checkbox.checked = true;
   popup.onChange({ target: checkbox });
@@ -1759,84 +1425,70 @@ test("a feature turned on and off again inside the debounce is saved off and ask
   assert.deepEqual(saves[0], { cardStatus: false }, "the save carries the edited field alone");
   assert.equal(popup.el("deck-hint").textContent, "");
   // The same double click with the other feature on: the colours are in use, so the ask stands.
-  // That feature is on since an earlier save and not in this patch: the checkboxes are judged
-  // from the form.
   const pitch = popup.el("pitchAccent");
   pitch.checked = true;
   popup.onChange({ target: pitch });
   await saved();
-  assert.deepEqual(sent.slice(1), ["saveSettings", "ankiDecks"]);
-  assert.deepEqual(saves[1], { pitchAccent: true });
+  assert.deepEqual(sent.slice(1), ["saveSettings", "deckStatus"]);
   checkbox.checked = true;
   popup.onChange({ target: checkbox });
   checkbox.checked = false;
   popup.onChange({ target: checkbox });
   await saved();
-  assert.deepEqual(sent.slice(3), ["saveSettings", "ankiDecks"]);
-  assert.deepEqual(saves[2], { cardStatus: false });
+  assert.deepEqual(sent.slice(3), ["saveSettings", "deckStatus"]);
   // A deck change inside the same debounce keeps its ask whatever the checkboxes say.
-  const select = popup.el("cardStatusDeck");
-  select.value = "Vocab";
-  popup.onChange({ target: select });
+  const field = popup.el("cardStatusDeck");
+  field.value = "Vocab";
+  popup.onChange({ target: field });
   pitch.checked = false;
   popup.onChange({ target: pitch });
   await saved();
-  assert.deepEqual(sent.slice(5), ["saveSettings", "ankiDecks"]);
+  assert.deepEqual(sent.slice(5), ["saveSettings", "deckStatus"]);
 });
 
-// The hint is about the colours: with both features off it says nothing. The options page is the
-// same popup.html and lives on, so a verdict left behind by an untick would stay for good, and
-// nudge the viewer to mine or choose a deck for features they just switched off.
+// The hint is about the colours: with both features off it says nothing, and an answer landing
+// after the untick paints nothing.
 test("both features off leave no deck hint: an untick clears the last verdict, and an answer landing after it paints none", async () => {
-  let anki = decksOk(null);
-  const { popup, sent } = deckPopup({}, () => anki);
+  let deck = deckOffline;
+  const { popup } = deckPopup({}, () => deck);
   const checkbox = popup.el("cardStatus");
   const pitch = popup.el("pitchAccent");
-  const select = popup.el("cardStatusDeck");
   const hint = popup.el("deck-hint");
-  // A stored deck Anki does not list: the error, then nothing once the feature is off.
-  select.value = "Gone";
   checkbox.checked = true;
   popup.onChange({ target: checkbox });
   await saved();
-  assert.equal(hint.textContent, "No deck named Gone in Anki");
-  assert.equal(hint.className, "hint error");
+  assert.equal(hint.textContent, OFFLINE_DECK_HINT);
   checkbox.checked = false;
   popup.onChange({ target: checkbox });
   await saved();
-  assert.deepEqual(sent, ["saveSettings", "ankiDecks", "saveSettings"]);
   assert.equal(hint.textContent, "");
   assert.equal(hint.className, "hint");
-  assert.equal(select.value, "Gone", "the stored deck is kept");
   // The other feature keeps the hint: one of the two is enough for the colours to matter.
-  select.value = "";
+  deck = deckOk("Mining");
   pitch.checked = true;
   popup.onChange({ target: pitch });
   await saved();
-  assert.equal(hint.textContent, popup.DECK_NONE_HINT);
+  assert.equal(hint.textContent, "Looking at Mining");
   checkbox.checked = true;
   popup.onChange({ target: checkbox });
   await saved();
   checkbox.checked = false;
   popup.onChange({ target: checkbox });
   await saved();
-  assert.equal(hint.textContent, popup.DECK_NONE_HINT, "pitch accent is still on");
+  assert.equal(hint.textContent, "Looking at Mining", "pitch accent is still on");
+  // An ask out while the viewer unticks: the answer lands under two off features and paints nothing.
+  let release;
+  deck = () =>
+    new Promise((resolve) => {
+      release = () => resolve(deckOk("Vocab"));
+    });
   pitch.checked = false;
   popup.onChange({ target: pitch });
   await saved();
   assert.equal(hint.textContent, "");
-  // An ask out while the viewer unticks: Anki's answer (the dialog clicked later, a slow list)
-  // lands under two off features and paints nothing, though the list is worth keeping.
-  let release;
-  anki = () =>
-    new Promise((resolve) => {
-      release = () => resolve(decksOk("Vocab"));
-    });
   pitch.checked = true;
   popup.onChange({ target: pitch });
   await saved();
-  assert.equal(sent.filter((t) => t === "ankiDecks").length, 4);
-  assert.equal(hint.textContent, "", "no answer yet");
   pitch.checked = false;
   popup.onChange({ target: pitch });
   await saved();
@@ -1844,125 +1496,78 @@ test("both features off leave no deck hint: an untick clears the last verdict, a
   await settle();
   assert.equal(hint.textContent, "");
   assert.equal(hint.className, "hint");
-  assert.equal(select.options[0].textContent, "Automatic: Vocab");
-  assert.deepEqual(optionsOf(select).map(([value]) => value), ["", "Default", "Mining::JP", "Vocab"]);
 });
 
-// Reset style takes an edit still on its way with it (see "Reset style takes an edit still on its
-// way with it"): the deck ask that edit carried follows that one save, the way the server check
-// does, and does not survive to the next, unrelated edit.
+// Reset style takes an edit still on its way with it: the deck ask that edit carried follows that
+// one save, and does not survive to the next, unrelated edit.
 test("Reset style takes a pending deck edit with it, and the ask it carried follows that one save", async () => {
-  const { popup, sent, saves } = deckPopup({}, decksOk(null));
-  const select = popup.el("cardStatusDeck");
+  const { popup, sent, saves } = deckPopup({}, deckOk("Vocab"));
+  const field = popup.el("cardStatusDeck");
   const hint = popup.el("deck-hint");
-  select.value = "Vocab";
-  popup.onChange({ target: select });
+  field.value = "Vocab";
+  popup.onChange({ target: field });
   await popup.resetStyle();
   await settle();
-  assert.deepEqual(sent, ["saveSettings", "ankiDecks"], "one save, the deck edit folded into the reset's, and the ask it carried");
+  assert.deepEqual(sent, ["saveSettings", "deckStatus"], "one save, the deck edit folded into the reset's, and the ask it carried");
   assert.equal(saves[0].cardStatusDeck, "Vocab");
   assert.equal(saves[0].subPosition, DEFAULTS.subPosition);
-  assert.equal(select.value, "Vocab");
-  assert.equal(hint.textContent, "", "both features off: no hint, though the list was asked for");
-  assert.equal(select.options[0].textContent, "Automatic: no card mined yet");
+  assert.equal(hint.textContent, "", "both features off: no hint");
   await saved();
-  assert.deepEqual(sent, ["saveSettings", "ankiDecks"], "the debounced save was folded in, not run as well");
+  assert.deepEqual(sent, ["saveSettings", "deckStatus"], "the debounced save was folded in, not run as well");
   popup.onChange({ target: popup.el("pauseOnHover") });
   await saved();
-  assert.deepEqual(sent, ["saveSettings", "ankiDecks", "saveSettings"], "an unrelated edit asks nothing");
-  // A feature ticked and the style reset in the same breath: the tick is saved, and the ask stands.
-  const checkbox = popup.el("cardStatus");
-  checkbox.checked = true;
-  popup.onChange({ target: checkbox });
-  await popup.resetStyle();
-  await settle();
-  assert.deepEqual(sent.slice(3), ["saveSettings", "ankiDecks"]);
-  assert.equal(saves[2].cardStatus, true);
-  assert.equal(hint.textContent, "", "Vocab is listed: nothing to say");
-  popup.onChange({ target: popup.el("pauseOnHover") });
-  await saved();
-  assert.deepEqual(sent.slice(5), ["saveSettings"]);
+  assert.deepEqual(sent, ["saveSettings", "deckStatus", "saveSettings"], "an unrelated edit asks nothing");
 });
 
-// The options page and the toolbar popup are two copies of this form. A deck chosen in one has no
-// option in the other until Anki lists it there, and a select given a value it has no option for
-// shows none: the option is built from Anki's last answer here. The hint then follows the deck,
-// and the features by the rules of an edit made here (onChange), less the
-// save, which is the other copy's; the popup's own save, echoed, asks nothing more.
-test("the word colours edited in the other copy of the form land in the select and the hint", async () => {
-  const state = { health: offline, settings: {}, anki: decksOk("Mining::JP") };
+// The options page and the toolbar popup are two copies of this form. The word colours edited in
+// one land in the other by the rules of an edit made here (onChange), less the save, which is the
+// other copy's; the popup's own save, echoed, asks nothing more.
+test("the word colours edited in the other copy of the form land in the field and the hint", async () => {
+  const state = { core: offline, settings: {}, deck: deckOk("Mining::JP") };
   const { popup, bg, elsewhere } = await openForm(state);
-  const select = popup.el("cardStatusDeck");
+  const field = popup.el("cardStatusDeck");
   const hint = popup.el("deck-hint");
-  const asked = () => bg.types().filter((t) => t === "ankiDecks").length;
+  const asked = () => bg.types().filter((t) => t === "deckStatus").length;
   assert.equal(asked(), 0, "both features off: nothing asked at init");
-  assert.deepEqual(optionsOf(select), [["", "Automatic: the deck of the last mined card"]]);
-  // A deck chosen elsewhere with both features off: it shows at once, and Anki is asked for its
-  // standing, as for a deck chosen here; the hint says nothing under two off features.
   elsewhere({ cardStatusDeck: "Vocab" });
-  assert.equal(select.value, "Vocab");
-  assert.deepEqual(optionsOf(select), [["", "Automatic: the deck of the last mined card"], ["Vocab", "Vocab"]]);
+  assert.equal(field.value, "Vocab");
   assert.equal(asked(), 1);
   await settle();
-  assert.equal(hint.textContent, "");
-  assert.deepEqual(optionsOf(select).map(([value]) => value), ["", "Default", "Mining::JP", "Vocab"]);
-  // A feature turned on elsewhere: the hint is asked for.
+  assert.equal(hint.textContent, "", "both features off: no hint");
   elsewhere({ cardStatus: true });
   assert.equal(popup.el("cardStatus").checked, true);
   assert.equal(asked(), 2);
   await settle();
-  assert.equal(hint.textContent, "", "a listed manual deck needs no hint");
-  // A deck Anki does not list: its option is built from Anki's last list, and the hint says so.
-  elsewhere({ cardStatusDeck: "Gone" });
-  assert.equal(select.value, "Gone");
-  assert.deepEqual(optionsOf(select).map(([value]) => value), ["", "Default", "Gone", "Mining::JP", "Vocab"]);
+  assert.equal(hint.textContent, "Looking at Mining::JP");
+  state.deck = deckOffline;
+  elsewhere({ cardStatusDeck: "" });
+  assert.equal(field.value, "");
   assert.equal(asked(), 3);
   await settle();
-  assert.equal(hint.textContent, "No deck named Gone in Anki");
-  assert.equal(hint.className, "hint error");
-  // Back to automatic elsewhere.
-  elsewhere({ cardStatusDeck: "" });
-  assert.equal(select.value, "");
-  assert.equal(asked(), 4);
-  await settle();
-  assert.equal(hint.textContent, "Looking at Mining::JP");
-  assert.deepEqual(optionsOf(select).map(([value]) => value), ["", "Default", "Mining::JP", "Vocab"], "the unlisted deck went with its choice");
-  // A deck chosen elsewhere while Anki is away: the hint says so.
-  state.anki = decksOffline("Mining::JP");
-  elsewhere({ cardStatusDeck: "Vocab" });
-  assert.equal(asked(), 5);
-  await settle();
-  assert.equal(hint.textContent, "Anki is not running or AnkiConnect is not installed");
-  elsewhere({ cardStatusDeck: "" });
-  assert.equal(asked(), 6);
-  await settle();
-  assert.equal(hint.textContent, "Anki is not running or AnkiConnect is not installed");
+  assert.equal(hint.textContent, OFFLINE_DECK_HINT);
   // The feature turned off elsewhere: the hint goes, and nothing is asked.
   elsewhere({ cardStatus: false });
-  assert.equal(asked(), 6);
+  assert.equal(asked(), 3);
   assert.equal(hint.textContent, "");
   // A change elsewhere to anything else asks nothing, and neither does the echo of this form's
   // own edit: its save asked already.
   elsewhere({ fontScale: 1.2, ankiSentenceField: "Sentence" });
-  assert.equal(asked(), 6);
-  state.anki = decksOk("Mining::JP");
+  assert.equal(asked(), 3);
+  state.deck = deckOk("Mining::JP");
   popup.el("pitchAccent").checked = true;
   popup.el("pitchAccent").dispatch("input");
   await wait(200);
   await settle();
   assert.equal(state.settings.pitchAccent, true);
-  assert.equal(asked(), 7, "once, from the save");
+  assert.equal(asked(), 4, "once, from the save");
   assert.equal(hint.textContent, "Looking at Mining::JP");
-  // The other feature turned on elsewhere asks, as here; turned off again with pitch accent still
-  // on, it asks nothing, as an untick made here does not: the hint has nothing new to say.
   elsewhere({ cardStatus: true });
-  assert.equal(asked(), 8);
-  await settle();
-  assert.equal(hint.textContent, "Looking at Mining::JP");
+  assert.equal(asked(), 5);
   elsewhere({ cardStatus: false });
-  assert.equal(asked(), 8, "an untick with the other feature on asks nothing");
+  assert.equal(asked(), 5, "an untick with the other feature on asks nothing");
+  await settle();
   assert.equal(hint.textContent, "Looking at Mining::JP", "pitch accent is still on");
   elsewhere({ pitchAccent: false });
-  assert.equal(asked(), 8);
+  assert.equal(asked(), 5);
   assert.equal(hint.textContent, "", "both off: the hint goes without an ask");
 });

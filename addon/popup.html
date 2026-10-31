@@ -8,22 +8,25 @@
   <header>
     <img src="icons/icon.svg" alt="" width="28" height="28">
     <h1>Shisu-ko</h1>
-    <!-- The master switch: off means no subtitles, no server requests, no key handling, no Anki
-         watching, nothing on the page. Alt+Shift+S flips it too. -->
+    <!-- The master switch: off means no subtitles, no JuraCore sessions, no key handling, no Anki
+         enrichment, nothing on the page. Alt+Shift+S flips it too. -->
     <label class="switch" title="Turn Shisu-ko on or off (Alt+Shift+S)">
       <input type="checkbox" id="enabled">
       <span class="track"></span>
       <span id="enabled-label" class="switch-label">On</span>
     </label>
     <div class="statusline">
-      <span id="server-status" class="badge">Checking server</span>
+      <span id="server-status" class="badge">Checking JuraCore</span>
       <span id="server-detail" class="detail"></span>
-      <!-- Shown only while the server is offline, in Firefox and in the Chrome Web Store
-           install (the launcher is registered for those; an unpacked Chrome build's id is not
+      <!-- Shown only while JuraCore is offline, in Firefox and in the Chrome Web Store install
+           (JuraCore's launcher is registered for those; an unpacked Chrome build's id is not
            fixed, see START_AVAILABLE in popup.js). It asks for the nativeMessaging permission on
-           the first click and then has the background start server/run.cmd (run.sh) through
-           the "shisuko" native host; popup.js owns the state. -->
-      <button id="start-server" type="button" class="linkbtn hidden">Start server</button>
+           the first click and then has the background start JuraCore through the "juracore"
+           native host; popup.js owns the state. -->
+      <button id="start-server" type="button" class="linkbtn hidden">Start JuraCore</button>
+      <!-- Shown when JuraCore turned the access request down, or nobody answered it in time: a
+           new request, which JuraCore puts in front of the viewer again. -->
+      <button id="ask-access" type="button" class="linkbtn hidden">Ask again</button>
     </div>
   </header>
 
@@ -31,21 +34,6 @@
     <div id="permission-banner" class="banner hidden">
       <p>Shisu-ko cannot see YouTube pages yet.</p>
       <button id="grant-permission" type="button">Allow on YouTube</button>
-    </div>
-
-    <!-- A newer release than the server runs (or than this extension is): the server checks
-         GitHub once a day, /health reports it, and popup.js writes the text for the case at hand (renderUpdate).
-         "Update" asks the server to update itself and restart; "Not now" hides the banner for this
-         browser session; the release page link is for the extension, whose signed .xpi every
-         release carries (the addons.mozilla.org listing gets only some releases, later), and is
-         never offered to a Chrome Web Store install, which the store updates. -->
-    <div id="update-banner" class="banner notice hidden">
-      <p id="update-text"></p>
-      <div class="actions">
-        <button id="update-now" type="button">Update</button>
-        <button id="update-release" type="button" class="linkbtn hidden">Release page</button>
-        <button id="update-later" type="button" class="linkbtn">Not now</button>
-      </div>
     </div>
 
     <section>
@@ -71,13 +59,20 @@
         <input type="checkbox" id="autoMine">
         <span>Auto-attach to new Yomitan cards</span>
       </label>
-      <p class="hint"><kbd>Alt+Shift+M</kbd> mines the current line by hand. The server adds the audio and the picture, through AnkiConnect.</p>
+      <p class="hint"><kbd>Alt+Shift+M</kbd> mines the current line by hand. JuraCore adds the audio and the picture, through AnkiConnect.</p>
+      <!-- Empty: a mine fills the newest card. A JuraCore card template's id: a mine creates a card
+           from it. There is no built-in template (JuraCore's onboarding makes the first). -->
+      <label class="row field">
+        <span class="lead">Card template <span class="soft">optional, JuraCore's template id</span></span>
+        <input type="text" id="mineTemplate" spellcheck="false" placeholder="none: fill the newest card">
+      </label>
+      <p class="hint" id="template-hint"></p>
     </section>
 
-    <!-- Both read the cards of one Anki deck, which the server reads: the one the last mined card
-         went to, unless the select names another. popup.js asks the server for Anki's decks only
-         while one of the two is on and says under the select which deck is looked at, or what
-         stands in the way. -->
+    <!-- Both read the cards of one Anki deck, which JuraCore reads: the one the last mined card
+         went to, unless the field names another. popup.js asks about the deck only while one of
+         the two is on and says under the field which deck is looked at, or what stands in the
+         way. -->
     <section>
       <h2>Word colours</h2>
       <label class="row check">
@@ -87,9 +82,7 @@
       <p class="hint legend"><span class="sw learned"></span>learned <span class="sw learning"></span>learning <span class="sw suspended"></span>suspended <span class="sw new"></span>new <span class="sw proper"></span>names and Latin text, when switched on · other words keep the text colour</p>
       <label class="row field">
         <span class="lead">Deck</span>
-        <select id="cardStatusDeck">
-          <option value="">Automatic: the deck of the last mined card</option>
-        </select>
+        <input type="text" id="cardStatusDeck" spellcheck="false" placeholder="automatic: the deck of the last mined card">
       </label>
       <p class="hint" id="deck-hint"></p>
       <label class="row check">
@@ -253,32 +246,19 @@
     <details>
       <summary>Transcription model</summary>
       <div class="drawer">
-        <!-- The server validates the name; popup.js only mirrors the rule for an early hint and
-             adds the models already downloaded (from /health) to the suggestions. -->
+        <!-- JuraCore validates the name; popup.js mirrors the contract's rule for an early hint,
+             and the suggestions are JuraCore's own registry (GET /v1/models), nothing else. -->
         <label class="row field">
-          <span class="lead">Model <span class="soft">Kitsune, Whisper size or Hugging Face repo id</span></span>
-          <input type="text" id="model" list="model-suggestions" spellcheck="false" placeholder="server default">
+          <span class="lead">Model <span class="soft">a name JuraCore lists, or a Hugging Face repo id</span></span>
+          <input type="text" id="model" list="model-suggestions" spellcheck="false" placeholder="JuraCore default">
         </label>
-        <datalist id="model-suggestions">
-          <option value="kitsune-0.6b"></option>
-          <option value="kitsune-0.6b-int8"></option>
-          <option value="kitsune-0.3b"></option>
-          <option value="kitsune-0.3b-int8"></option>
-          <option value="kitsune-0.1b"></option>
-          <option value="large-v3"></option>
-          <option value="large-v3-turbo"></option>
-          <option value="kotoba-tech/kotoba-whisper-v2.0-faster"></option>
-          <option value="distil-large-v3"></option>
-          <option value="medium"></option>
-          <option value="small"></option>
-          <option value="base"></option>
-        </datalist>
+        <datalist id="model-suggestions"></datalist>
         <p class="hint" id="model-hint"></p>
       </div>
     </details>
 
     <details>
-      <summary>Anki, clips and server</summary>
+      <summary>Anki, clips and JuraCore</summary>
       <div class="drawer">
         <div class="grid">
           <label class="row field">
@@ -315,14 +295,9 @@
           </select>
         </label>
         <label class="row field">
-          <span class="lead">Shisu-ko server URL</span>
-          <input type="text" id="serverUrl" spellcheck="false">
+          <span class="lead">JuraCore address <span class="soft">this computer only</span></span>
+          <input type="text" id="coreUrl" spellcheck="false">
         </label>
-        <!-- The server's daily check (renderUpdateResult in popup.js): the newest release and
-             when the server checked, or why its check failed. -->
-        <div class="updates">
-          <p class="hint" id="update-result"></p>
-        </div>
       </div>
     </details>
   </main>
