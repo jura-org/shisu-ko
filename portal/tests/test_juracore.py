@@ -739,6 +739,9 @@ def test_a_squatter_on_the_port_never_gets_the_token(tmp_path, core, caplog):
         with pytest.raises(portal.CoreError) as caught:
             page_sync(services)
         assert caught.value.code in ("unverified", "unauthorized")
+        services.core.step()  # still unverified: it proves again and asks for no new access
+        assert services.core.state == "unverified" and services.core.token == token
+        assert "/v1/clients/request" not in squatter.paths
         assert not any(token in h or "jct_" in h for h in squatter.seen), squatter.seen
         assert any("could not be verified" in r.getMessage() for r in caplog.records)
         assert "could not be verified" in portal.core_hint(services.core.public())

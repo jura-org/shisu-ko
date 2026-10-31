@@ -499,6 +499,7 @@ class Squatter:
 
     def __init__(self):
         self.seen: list[str] = []
+        self.paths: list[str] = []
         squatter = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -507,6 +508,7 @@ class Squatter:
 
             def do_GET(self):  # noqa: N802
                 squatter.seen.append(self.headers.get("Authorization") or "")
+                squatter.paths.append(urllib.parse.urlsplit(self.path).path)
                 path = urllib.parse.urlsplit(self.path).path
                 if path == "/v1/info":
                     body = {"service": "juracore", "version": "0", "contract": "1.0", "capabilities": ALL_CAPABILITIES}

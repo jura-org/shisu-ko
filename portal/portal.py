@@ -1093,7 +1093,7 @@ class Core:
             return  # offline: tried again on the next turn
         with self.lock:
             state, pending, token = self.state, self.pending, self.token
-        if state == "online" and token and not self.proven and not self.socket_ready():
+        if state in ("online", "unverified") and token and not self.proven and not self.socket_ready():
             try:
                 self.prove(token)  # before any request needs the token, and to leave `unverified`
             except CoreError:
