@@ -2949,11 +2949,15 @@
     makeDraggable($("anki-sheet"), $("anki-sheet").querySelector(".sheet-scroll"), closeAnkiSetup);
     $("anki-template").addEventListener("change", renderTemplateChoice);
     $("anki-save").addEventListener("click", saveAnkiSetup);
+    // JuraCore's refusal stays until the viewer changes something.
+    $("anki-own").addEventListener("input", () => { if ($("anki-message").dataset.error) ankiMessage(""); });
   }
 
-  function ankiMessage(text) {
+  function ankiMessage(text, error = false) {
     $("anki-message").textContent = text || "";
     $("anki-message").hidden = !text;
+    if (error) $("anki-message").dataset.error = "1";
+    else delete $("anki-message").dataset.error;
   }
 
   async function openAnkiSetup() {
@@ -3052,7 +3056,7 @@
     if (!res || res.status !== 200 || !res.data || !res.data.ok) {
       // JuraCore checked the template against Anki: its answer names the deck or field it lacks,
       // above the form, where the sheet scrolls back to.
-      ankiMessage((res && res.data && res.data.error) || S.ankiLoadFailed);
+      ankiMessage((res && res.data && res.data.error) || S.ankiLoadFailed, true);
       $("anki-sheet").querySelector(".sheet-scroll").scrollTop = 0;
       return;
     }

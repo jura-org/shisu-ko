@@ -131,6 +131,8 @@ try {
   await page.screenshot({ path: join(SHOTS, "3-template-refused.png") });
   for (const [role, field] of [["word", "Word"], ["reading", "Reading"], ["sentence", "Sentence"], ["sentence_audio", "SentenceAudio"],
     ["picture", "Picture"], ["meaning", "Meaning"]]) await page.fill(`#anki-fields input[data-role="${role}"]`, field);
+  await page.evaluate(() => { document.querySelector("#anki-sheet .sheet-scroll").scrollTop = 0; });
+  await page.screenshot({ path: join(SHOTS, "3b-template-filled.png"), scale: "css" });
   await page.locator("#anki-save").tap();
   const saved = await until(async () => (await page.locator("#toasts").innerText()).includes("Anki setup saved"));
   const state = await fake("/_fake/state");
