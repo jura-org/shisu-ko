@@ -1,7 +1,7 @@
 @echo off
 setlocal
 REM Starts the phone portal (portal\portal.py) with the server's Python environment, which has
-REM yt-dlp and PyAV. Arguments are passed through, e.g.
+REM yt-dlp. The portal talks to JuraCore on 127.0.0.1:8780. Arguments are passed through, e.g.
 REM       portal.cmd                   this computer only (http://127.0.0.1:8791/)
 REM       portal.cmd --mode lan        phones and tablets on the local network, once paired
 REM       portal.cmd --mode tailscale  your own devices on your tailnet

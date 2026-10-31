@@ -108,6 +108,32 @@ test("statusText speaks plainly", () => {
   assert.match(L.statusText({ data: { status: "error", error: "HTTP 403", retrying: false } }).text, /gave up\): HTTP 403/);
 });
 
+test("statusText and watchStatus say what JuraCore lacks before anything else", () => {
+  assert.match(L.statusText({ access: "waiting", offline: true }).text, /Waiting for JuraCore access/);
+  assert.match(L.statusText({ access: "offline", offline: true }).text, /not running/);
+  assert.match(L.statusText({ access: "denied", offline: true }).text, /refused/);
+  assert.deepEqual(L.watchStatus({ access: "waiting", offline: true }), { text: L.STRINGS.waitingAccess, busy: true });
+  assert.deepEqual(L.watchStatus({ access: "denied", offline: true }), { text: L.STRINGS.coreDenied, busy: false });
+  // An access the page has never heard of is a plain reconnect.
+  assert.deepEqual(L.watchStatus({ access: "something new", offline: true }), { text: "Reconnecting…", busy: true });
+  const none = { status: "pending", transcription: false };
+  assert.match(L.statusText({ data: none }).text, /no transcription engine/);
+  assert.deepEqual(L.watchStatus({ data: none, t: 0 }), { text: L.STRINGS.noTranscription, busy: false });
+});
+
+test("cueDiff: full keeps what it names, a delta removes and adds, a held id is never replaced", () => {
+  const held = new Set([1, 2, 3]);
+  const full = L.cueDiff(held, { cursor: 7, full: true, remove: [], add: [{ id: 2 }, { id: 3 }, { id: 4 }] });
+  assert.deepEqual([...full.remove], [1]);
+  assert.deepEqual(full.add.map((c) => c.id), [4]);
+  assert.equal(full.cursor, 7);
+  const delta = L.cueDiff(held, { cursor: 8, full: false, remove: [3, 9], add: [{ id: 3 }, { id: 2 }, { id: 5 }] });
+  assert.deepEqual([...delta.remove], [3]); // 9 was never held
+  assert.deepEqual(delta.add.map((c) => c.id), [3, 5]); // 3 comes back; 2 is held already
+  assert.deepEqual(L.cueDiff(held, null), { remove: new Set(), add: [], cursor: null });
+  assert.equal(L.cueDiff(held, { cursor: "x" }).cursor, null);
+});
+
 test("formatTime", () => {
   assert.equal(L.formatTime(65), "1:05");
   assert.equal(L.formatTime(3725), "1:02:05");
@@ -421,18 +447,18 @@ test("closing the dictionary sheet never does anything else", () => {
   assert.equal(L.dismissAction({ ...closed, wordCue: 8, sinceCloseMs: 600 }), "pass"); // later: an ordinary tap
 });
 
-test("ankiSyncText shows the server's Anki sync: off, syncing, the error, the last sync, or waiting", () => {
+test("ankiSyncText shows JuraCore's Anki sync: off, syncing, the error, the last sync, or waiting", () => {
   const clock = () => "12:04";
-  assert.equal(L.ankiSyncText(null, clock), "", "a server from before the sync moved there says nothing");
+  assert.equal(L.ankiSyncText(null, clock), "", "no Anki status from JuraCore says nothing");
   assert.equal(L.ankiSyncText({}, clock), "");
-  assert.equal(L.ankiSyncText({ state: "off", last: null, error: null }, clock), "Anki sync: off on the server");
+  assert.equal(L.ankiSyncText({ state: "off", last: null, error: null }, clock), "Anki sync: off in JuraCore");
   assert.equal(L.ankiSyncText({ state: "syncing", last: 1, error: null }, clock), "Anki sync: syncing…");
-  assert.equal(L.ankiSyncText({ state: "watching", last: 1, error: null }, clock), "Anki sync: last 12:04");
-  assert.equal(L.ankiSyncText({ state: "watching", last: null, error: null }, clock), "Anki sync: on, after the next new card");
-  assert.equal(L.ankiSyncText({ state: "halted", last: 1, error: "not signed in to AnkiWeb" }, clock),
+  assert.equal(L.ankiSyncText({ state: "idle", last: 1, error: null }, clock), "Anki sync: last 12:04");
+  assert.equal(L.ankiSyncText({ state: "waiting", last: 1, error: null }, clock), "Anki sync: last 12:04");
+  assert.equal(L.ankiSyncText({ state: "idle", last: null, error: null }, clock), "Anki sync: on, after the next new card");
+  assert.equal(L.ankiSyncText({ state: "error", last: 1, error: "not signed in to AnkiWeb" }, clock),
     "Anki sync failed: not signed in to AnkiWeb");
-  assert.equal(L.ankiSyncText({ state: "unreachable", last: null, error: "AnkiConnect is not answering" }, clock),
-    "Anki sync failed: AnkiConnect is not answering");
+  assert.equal(L.ankiSyncText({ state: "error", last: null, error: null }, clock), "Anki sync failed: unknown");
 });
 
 // ------------------------------------------------------------ word colours
@@ -451,6 +477,10 @@ test("applyDeck keeps the rows a full answer brings and applies a delta to them"
   assert.equal(L.applyDeck(held, { token: "nodeck", status: "no_deck" }).rows.size, 0);
   assert.equal(L.applyDeck(held, null), held);
   assert.equal(L.applyDeck(held, { token: "e1.3", status: "ok", notes: [[1, "", "", "new", null], "x"] }).rows.size, 2);
+  // JuraCore's "nothing moved" keeps every row under the token it names.
+  const same = L.applyDeck(held, { token: "e1.2", unchanged: true });
+  assert.equal(same.rows, held.rows);
+  assert.equal(same.status, held.status);
 });
 
 test("the server's rows mark a line through words.js, cut into the tokens Yomitan gave", () => {

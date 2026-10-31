@@ -3,9 +3,10 @@
 """Shisu-ko mining portal: a phone-sized page that plays a YouTube video with Shisu-ko's live
 subtitles, looks words up through the Yomitan API and mines them into Anki.
 
-It is a separate process that composes services already running on this machine: the Shisu-ko
-server (cues, sentence audio), the Yomitan API (tokenising, dictionary entries, card fields, word
-audio), AnkiConnect, yt-dlp (the video, as an HLS stream it proxies) and PyAV (the card's picture).
+It is a separate process that composes services already running on this machine: JuraCore, over
+its API v1 (cues, the deck's rows, card templates; it cuts each card's clip and picture and writes
+the card into Anki), the Yomitan API (tokenising, dictionary entries, word audio) and yt-dlp (the
+video, as an HLS stream it proxies). It never talks to AnkiConnect.
 Who may use it depends on the access mode: this machine only (local), paired devices on the LAN
 (lan), or the owner's own Tailscale devices (tailscale).
 """
@@ -18,7 +19,6 @@ import hashlib
 import html
 import http.client
 import http.cookies
-import io
 import ipaddress
 import json
 import logging
@@ -37,118 +37,91 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 # ---------------------------------------------------------------- the card
 #
-# Which deck and note type a mined word goes to, and what each field holds, is set up in the page
-# (Settings > Anki) and kept in portal-state.json. ~/.shisu-ko/portal.json, when present, overrides
-# any of those keys (a hand-written setup that the page cannot change).
+# A mined word becomes a card through JuraCore (POST /v1/mine, kind create) from a card template:
+# a deck, a note type, and which field holds each role (word, reading, sentence, sentence audio,
+# picture, meaning, source). JuraCore stores the templates and validates them against Anki; the
+# portal remembers which one it mines with (`mining` in portal-state.json), and may edit one of
+# its own, PORTAL_TEMPLATE. ~/.shisu-ko/portal.json, when present, fixes any of MINING_KEYS (a
+# hand-written choice that the page cannot change). There is no built-in layout: until a template
+# is chosen, the page asks for one.
 
-CARD_KEYS = ("deck", "note_model", "tags", "duplicate_scope", "fields", "first_field", "sentence_field",
-             "default_gloss_dictionary")
-CARD_DEFAULTS = {"tags": ["shisu-ko-portal"], "duplicate_scope": "deck", "default_gloss_dictionary": ""}
-
-# The portal's own markers, filled by the portal itself rather than by Yomitan.
-PORTAL_MARKERS = {"popup-selection-text", "cloze-prefix", "cloze-body", "cloze-suffix",
-                  "portal-sentence", "portal-picture", "portal-sentence-audio"}
-SENTENCE_CLOZE = "{cloze-prefix}<b>{cloze-body}</b>{cloze-suffix}"
-# What the setup screen offers for a field, besides Yomitan's markers and "empty".
-PORTAL_SOURCES = {
-    "sentence-cloze": {"label": "Sentence, word in bold", "template": SENTENCE_CLOZE},
-    "sentence": {"label": "Sentence", "template": "{portal-sentence}"},
-    "picture": {"label": "Picture of the video", "template": "{portal-picture}"},
-    "sentence-audio": {"label": "Sentence audio", "template": "{portal-sentence-audio}"},
-    "definition": {"label": "Selected definition", "template": "{popup-selection-text}"},
-}
-# Yomitan's own markers (the ones its Anki settings offer for terms) shown in the setup screen.
-YOMITAN_MARKERS = [
-    "expression", "reading", "furigana", "furigana-plain", "glossary", "glossary-brief",
-    "glossary-no-dictionary", "glossary-first", "glossary-first-brief", "glossary-first-no-dictionary",
-    "audio", "pitch-accents", "pitch-accent-graphs", "pitch-accent-positions", "pitch-accent-categories",
-    "frequencies", "frequency-harmonic-rank", "frequency-average-rank", "part-of-speech", "conjugation",
-    "phonetic-transcriptions", "tags", "dictionary", "url",
-]
-
-# Field-name guesses for a note type the page has not seen: (pattern, template), first match wins.
-# Names are compared lower-cased with spaces, dashes and underscores removed. The extension's own
-# defaults, "Picture" and "SentenceAudio", come first, so both tools fill the same fields.
-FIELD_GUESSES = [
-    (r"sentenceaudio|sentaudio|audiosentence|sentencesound|例文音声|文音声", "{portal-sentence-audio}"),
-    (r"picture|image|screenshot|photo|snapshot|bild|imagen|画像|写真|スクショ", "{portal-picture}"),
-    (r"sentencefurigana|sentencereading", ""),
-    (r"sentence|context|example|satz|frase|phrase|例文|文", SENTENCE_CLOZE),
-    (r"wordaudio|termaudio|vocabaudio|^audio$|^sound$|pronunciation|発音|音声", "{audio}"),
-    (r"furigana|ふりがな|振り仮名", "{furigana}"),
-    (r"reading|kana|yomi|pronunciationtext|読み|よみ", "{reading}"),
-    (r"pitchaccentgraph|pitchgraph|graph", "{pitch-accent-graphs}"),
-    (r"pitchaccentposition|pitchposition|pitchnumber", "{pitch-accent-positions}"),
-    (r"pitch|accent|アクセント", "{pitch-accents}"),
-    (r"freq|frequency|rank|頻度", "{frequency-harmonic-rank}"),
-    (r"selected|chosen|picked|mydefinition", "{popup-selection-text}"),
-    (r"^back$|def$|definition|glossary|meaning|bedeutung|significado|signification|意味|定義|translation|english", "{glossary}"),
-    (r"^(word|expression|term|vocab|vocabulary|target|front|kanji|headword|lemma|wort|palabra|mot|単語|語)$", "{expression}"),
-    (r"word|expression|term|vocab", "{expression}"),
-]
+MINING_KEYS = ("template", "default_gloss_dictionary")
+PORTAL_TEMPLATE = "shisu-ko-portal"
+TEMPLATE_ID_RE = re.compile(r"^[a-z0-9_-]{1,40}$")
+# The roles of a v1 card template (api/openapi.yaml, CardTemplate), in the order the setup shows them.
+TEMPLATE_ROLES = ("word", "reading", "sentence", "sentence_audio", "picture", "meaning", "source")
+FIELD_NAME_RE = re.compile(r'^[^\x00-\x1f\x7f"{}:<>]{1,64}$')
+TAG_RE = re.compile(r"^[^\s\x00-\x1f]{1,60}$")
+TEMPLATE_TAGS = ["shisu-ko-portal"]
+# The clip of exactly the line, as the portal always cut it: no padding.
+TEMPLATE_AUDIO = {"format": "mp3", "pad_ms": 0}
 
 
-def guess_fields(names: list[str]) -> dict[str, str]:
-    """A first mapping for a note type's fields; whatever matches nothing stays empty. The first
-    field, which Anki's duplicate check compares, gets the word when nothing else claimed it."""
-    out = {}
-    for name in names:
-        key = re.sub(r"[\s_\-]+", "", name).lower()
-        out[name] = next((tpl for pattern, tpl in FIELD_GUESSES if re.search(pattern, key)), "")
-    if names and not out[names[0]] and "{expression}" not in out.values():
-        out[names[0]] = "{expression}"
-    return out
-
-
-def validate_card(data, partial: bool = False) -> dict:
-    """A card setup, checked. Unknown keys are refused, so a typo in portal.json is an error at
-    start instead of a silently ignored setting. `partial` allows missing keys (an override)."""
+def validate_mining(data, partial: bool = False) -> dict:
+    """The portal's mining choice, checked: which JuraCore template it mines with, and the
+    dictionary whose first gloss is a card's meaning when none is picked. Unknown keys are
+    refused, so a typo in portal.json is an error at start. `partial` allows missing keys."""
     if not isinstance(data, dict):
-        raise ValueError("the card setup must be a JSON object")
+        raise ValueError("the mining setup must be a JSON object")
     out = {}
     for key, value in data.items():
-        if key not in CARD_KEYS:
-            raise ValueError(f"unknown key {key!r} (known: {', '.join(CARD_KEYS)})")
-        if key == "tags":
-            ok = isinstance(value, list) and all(isinstance(t, str) and t and " " not in t for t in value)
-        elif key == "fields":
-            ok = isinstance(value, dict) and value and all(isinstance(k, str) and isinstance(v, str) for k, v in value.items())
-        elif key in ("default_gloss_dictionary", "sentence_field"):
-            ok = isinstance(value, str)  # may be empty: no default dictionary, no sentence field
+        if key not in MINING_KEYS:
+            raise ValueError(f"unknown key {key!r} (known: {', '.join(MINING_KEYS)})")
+        if key == "template":
+            ok = isinstance(value, str) and bool(TEMPLATE_ID_RE.match(value))
         else:
-            ok = isinstance(value, str) and value.strip() != ""
+            ok = isinstance(value, str) and len(value) <= 200
         if not ok:
             raise ValueError(f"bad value for {key!r}")
         out[key] = value
-    if partial:
-        return out
-    for key in ("deck", "note_model", "fields"):
-        if key not in out:
-            raise ValueError(f"{key!r} is missing")
-    card = {**CARD_DEFAULTS, **out}
-    fields = card["fields"]
-    card.setdefault("first_field", next(iter(fields)))
-    card.setdefault("sentence_field", next((k for k, v in fields.items() if "cloze-body" in v or "portal-sentence}" in v), ""))
-    if card["first_field"] not in fields:
-        raise ValueError(f"first_field {card['first_field']!r} is not one of the fields")
-    if card["sentence_field"] and card["sentence_field"] not in fields:
-        raise ValueError(f"sentence_field {card['sentence_field']!r} is not one of the fields")
-    return card
+    if not partial and "template" not in out:
+        raise ValueError("'template' is missing")
+    return out
+
+
+def template_body(body: dict) -> dict:
+    """The portal's own card template (PORTAL_TEMPLATE) from the setup page, as JuraCore's
+    CardTemplate: only the contract's keys, every value checked. JuraCore checks the deck, the
+    note type and the field names against Anki when it saves the template."""
+    deck, note_type = body.get("deck"), body.get("note_type")
+    for key, value in (("deck", deck), ("note_type", note_type)):
+        if not (isinstance(value, str) and value.strip() and len(value) <= 200):
+            raise ValueError(f"{key}: a name of 1-200 characters")
+    fields = body.get("fields")
+    if not isinstance(fields, dict):
+        raise ValueError("fields: an object of role to field name")
+    roles = {}
+    for role, name in fields.items():
+        if role not in TEMPLATE_ROLES:
+            raise ValueError(f"unknown role {role!r} (known: {', '.join(TEMPLATE_ROLES)})")
+        if name in ("", None):
+            continue
+        if not (isinstance(name, str) and FIELD_NAME_RE.match(name)):
+            raise ValueError(f"bad field name for {role}")
+        roles[role] = name
+    if "sentence" not in roles:
+        raise ValueError("a card template needs a sentence field")
+    tags = body.get("tags", TEMPLATE_TAGS)
+    if not (isinstance(tags, list) and len(tags) <= 20 and all(isinstance(t, str) and TAG_RE.match(t) for t in tags)):
+        raise ValueError("tags: up to 20 words without spaces")
+    return {"id": PORTAL_TEMPLATE, "name": "Shisu-ko portal", "deck": deck.strip(), "note_type": note_type.strip(),
+            "fields": roles, "tags": list(tags), "audio": dict(TEMPLATE_AUDIO)}
 
 
 # portal.json keys that no longer mean anything: accepted, warned about once at start, ignored.
-# auto_sync switched the portal's own Anki sync (0.20.0, 0.21.0); the Shisu-ko server syncs Anki now.
-RETIRED_KEYS = ("auto_sync",)
+# auto_sync switched the portal's own Anki sync (0.20.0, 0.21.0); the card keys described a note
+# the portal wrote itself through AnkiConnect, before JuraCore's card templates.
+RETIRED_KEYS = ("auto_sync", "deck", "note_model", "tags", "duplicate_scope", "fields", "first_field",
+                "sentence_field")
 
 
-def read_card_file(path: Path):
-    """~/.shisu-ko/portal.json as a (partial) card override, or None when there is no file."""
+def read_mining_file(path: Path):
+    """~/.shisu-ko/portal.json as a (partial) mining override, or None when there is no file."""
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -156,38 +129,38 @@ def read_card_file(path: Path):
     data = json.loads(text)
     if isinstance(data, dict) and any(key in data for key in RETIRED_KEYS):
         retired = [key for key in RETIRED_KEYS if key in data]
-        log.warning("%s: %s no longer does anything (the Shisu-ko server syncs Anki after mining); ignored",
+        log.warning("%s: %s no longer does anything; ignored. Cards come from a JuraCore card template now: "
+                    "set one up in the page (Settings > Anki) or in JuraCore, and name it here as \"template\"",
                     path, ", ".join(retired))
         data = {key: value for key, value in data.items() if key not in RETIRED_KEYS}
-    return validate_card(data, partial=True)
+    return validate_mining(data, partial=True)
 
 
 # ---------------------------------------------------------------- services
 
-SHISUKO_URL = ("127.0.0.1", 8790)
+CORE_URL = ("127.0.0.1", 8780)  # JuraCore, API v1; loopback only
 YOMITAN_URL = ("127.0.0.1", 19633)
-ANKI_URL = ("127.0.0.1", 8765)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 # The word colours mark a line with the extension's own matcher, served from the checkout as it is:
 # one words.js for both, never a copy that could drift.
 WORDS_JS = Path(__file__).resolve().parent.parent / "addon" / "words.js"
-# What the page may say about the deck it holds: the server's token, nothing else (the deck is the
-# card setup's, chosen here).
+# What the page may say about the deck it holds: JuraCore's token, nothing else (the deck is the
+# card template's, chosen here).
 DECK_TOKEN_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 SHISUKO_HOME = Path(os.environ.get("SHISUKO_HOME") or Path.home() / ".shisu-ko")
 CONFIG_PATH = SHISUKO_HOME / "portal.json"
 YOMITAN_API_DOCS = "https://github.com/yomidevs/yomitan-api"
-ANKICONNECT_DOCS = "https://ankiweb.net/shared/info/2055492159"
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
 STATIC_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,60}$")
-JOB_ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
-EXTRA_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+# A mine's id, from the page, is JuraCore's operation id as it is (OperationId in the contract).
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+# The page's name for one watch view; the portal keeps one JuraCore session per viewer and video.
+VIEWER_RE = re.compile(r"^[0-9a-f]{16,32}$")
 MAX_BODY = 64 * 1024
-MAX_CLIP_SECONDS = 30.0
+MAX_CLIP_SECONDS = 60.0  # the longest clip JuraCore cuts
 TOKENIZE_BATCH = 12
 LOOKUP_ENTRIES = 12
-STREAM_URL_TTL = 2 * 3600
 OWNER_REFRESH_SECONDS = 60
 OWNER_MISS_REFRESH_SECONDS = 10
 PAIRING_TTL = 30 * 60
@@ -265,32 +238,6 @@ def utf16_length(text: str) -> int:
     """The length JavaScript gives a string: UTF-16 code units, two for a character beyond the BMP
     (𠮟). The page counts every offset this way."""
     return len(text.encode("utf-16-le", "surrogatepass")) // 2
-
-
-def build_cloze(text: str, start: int, end: int) -> tuple[str, str, str]:
-    """The sentence split around the tapped span, each part HTML-escaped for an Anki field. The
-    span is the page's, in UTF-16 code units; one that cuts a character in half is refused."""
-    if not isinstance(text, str) or not text:
-        raise ValueError("empty sentence")
-    units = text.encode("utf-16-le", "surrogatepass")
-    if not (isinstance(start, int) and isinstance(end, int) and 0 <= start < end <= len(units) // 2):
-        raise ValueError("span outside the sentence")
-    try:
-        parts = [units[a * 2:b * 2].decode("utf-16-le") for a, b in ((0, start), (start, end), (end, len(units) // 2))]
-    except UnicodeDecodeError:
-        raise ValueError("span splits a character") from None
-    return tuple(html.escape(part, quote=False) for part in parts)
-
-
-def render_template(template: str, values: dict) -> str:
-    return re.sub(r"\{([a-z0-9-]+)\}", lambda m: values.get(m.group(1), ""), template)
-
-
-def template_markers(fields: dict) -> set[str]:
-    found = set()
-    for template in fields.values():
-        found.update(re.findall(r"\{([a-z0-9-]+)\}", template))
-    return found
 
 
 # Structured-content tags kept as they are; any other tag becomes a <span>. No attribute survives
@@ -493,11 +440,6 @@ def compact_entries(data: dict, limit: int = LOOKUP_ENTRIES, default_dictionary:
     return out
 
 
-def frame_time(start: float, end: float) -> float:
-    """Where in a cue the picture is taken: a little in, so the frame belongs to the line."""
-    return start + min(0.75, max(0.0, end - start) / 2)
-
-
 # ---------------------------------------------------------------- upstream calls
 
 
@@ -509,7 +451,7 @@ def request(addr, method: str, path: str, body: bytes | None = None, headers=Non
         resp = conn.getresponse()
         return resp.status, resp.read()
     except (OSError, http.client.HTTPException) as exc:
-        name = {SHISUKO_URL: "the Shisu-ko server", YOMITAN_URL: "the Yomitan API", ANKI_URL: "AnkiConnect"}.get(tuple(addr), "a service")
+        name = {CORE_URL: "JuraCore", YOMITAN_URL: "the Yomitan API"}.get(tuple(addr), "a service")
         raise UpstreamError(f"{name} is not answering at {addr[0]}:{addr[1]} ({exc.__class__.__name__})", 503) from exc
     finally:
         conn.close()
@@ -521,21 +463,6 @@ def yomitan(action: str, payload: dict, timeout: float = 20.0):
     if status != 200:
         raise UpstreamError(f"Yomitan {action} answered {status} (is Firefox with Yomitan open?)")
     return json.loads(data)
-
-
-def anki(action: str, timeout: float = 15.0, **params):
-    # AnkiConnect wants no Content-Type header, so the request is built without one.
-    status, data = request(ANKI_URL, "POST", "/", json.dumps({"action": action, "version": 6, "params": params}).encode(),
-                           {}, timeout)
-    if status != 200:
-        raise UpstreamError(f"AnkiConnect answered {status}")
-    reply = json.loads(data)
-    if reply.get("error"):
-        # Anki answered and refused: a verdict on the request (a duplicate, a bad field), never
-        # worth repeating, so a 4xx. Only "could not ask" (unreachable, timeout) is a 5xx.
-        error = str(reply["error"])
-        raise UpstreamError(f"Anki: {error}", 409 if "duplicate" in error.lower() else 422)
-    return reply.get("result")
 
 
 # ---------------------------------------------------------------- retries
@@ -567,51 +494,534 @@ def retry(fn, tries: int = 2, base: float = 1.0, factor: float = 2.0, max_delay:
     raise AssertionError("unreachable")
 
 
-def anki_retry(action: str, **params):
-    """An AnkiConnect call that is safe to repeat (reads, storeMediaFile), retried on timeouts."""
-    return retry(lambda: anki(action, **params))
+# ---------------------------------------------------------------- JuraCore, API v1
+#
+# JuraCore (http://127.0.0.1:8780) transcribes, cuts the clips and pictures, reads the deck and
+# writes every card; the portal is one of its clients. It is a native program on this computer:
+# it asks for access once, as "Shisu-ko portal", keeps the token JuraCore hands out in a file only
+# this user can read (CORE_STATE_PATH, 0600), and sends no Origin, so the token is bound to "a
+# program on this computer" and refused when a browser presents it. The phone never sees the
+# token, a JuraCore session id or JuraCore's address: it talks to the portal alone, and the core
+# stays on loopback.
+
+CORE_NAME = "Shisu-ko portal"
+CORE_DESCRIPTION = "The phone portal: Japanese subtitles and mining on a phone or tablet, through this computer."
+# What the portal does: sessions and cues (transcribe), the deck's rows and the card templates
+# (anki.read), cards (anki.write). Not `media`: JuraCore cuts a card's clip and picture itself.
+CORE_SCOPES = ("transcribe", "anki.read", "anki.write")
+CORE_STATE_PATH = SHISUKO_HOME / "portal-juracore.json"
+CORE_POLL_SECONDS = 2.0  # the access loop: a pending request's poll, an offline core's retry
+CORE_INFO_SECONDS = 60.0  # how long a /v1/info answer (its capabilities) is believed
+CORE_LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+TOKEN_RE = re.compile(r"^jct_[0-9a-f]{64}$")
+REQUEST_ID_RE = re.compile(r"^r_[0-9a-f]{32}$")
+SECRET_RE = re.compile(r"^jcr_[0-9a-f]{64}$")
+CONTRACT_RE = re.compile(r"^1\.[0-9]+$")
+SESSION_ID_RE = re.compile(r"^s_[0-9a-f]{32}$")
+# What the page is told about an access the portal does not have yet.
+CORE_WAITING = {
+    "offline": "JuraCore is not running on this computer",
+    "contract": "this JuraCore speaks another API version",
+    "waiting": "Waiting for JuraCore access: allow “Shisu-ko portal” in JuraCore",
+    "denied": "JuraCore refused the portal access",
+    "error": "JuraCore refused the access request",
+}
 
 
-def search_quote(text: str) -> str:
-    """Text for an Anki search term in double quotes: \\ and " escaped, wildcards * and _ literal."""
-    return text.replace("\\", "\\\\").replace('"', '\\"').replace("*", "\\*").replace("_", "\\_")
+class CoreError(UpstreamError):
+    """JuraCore answered with an error envelope (or not at all: code `offline`). `status` is
+    JuraCore's own HTTP status; the handlers decide what the page gets."""
+
+    def __init__(self, code: str, message: str, status: int, retry_after=None, details=None):
+        super().__init__(message, status)
+        self.code = code
+        self.retry_after = retry_after
+        self.details = details if isinstance(details, dict) else {}
 
 
-def find_same_note(note: dict, first_field: str, sentence_field: str, call=anki):
-    """The id of a note already holding this note's first field and sentence in its deck, or None."""
-    fields = note["fields"]
-    query = f'"deck:{search_quote(note["deckName"])}" "{search_quote(first_field)}:{search_quote(fields[first_field])}"'
-    ids = call("findNotes", query=query) or []
-    for info in (call("notesInfo", notes=ids[-50:]) if ids else []):
-        have = {k: v.get("value") for k, v in (info.get("fields") or {}).items()}
-        if have.get(first_field) == fields[first_field] and (not sentence_field or have.get(sentence_field) == fields.get(sentence_field)):
-            return info.get("noteId")
+def write_private_json(path: Path, data) -> None:
+    """atomic_write_json() for a secret: the temporary file is made 0600 before its first byte,
+    then renamed into place (trust.md's rule for JuraCore's own credential file)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def core_address(value: str) -> tuple[str, int]:
+    """--core host:port, on this computer only: JuraCore binds loopback, and a token sent anywhere
+    else would leave the machine."""
+    host, _, port = value.rpartition(":")
+    host = host.strip("[]") or "127.0.0.1"
+    if host not in CORE_LOOPBACK:
+        raise argparse.ArgumentTypeError(f"{value!r}: JuraCore runs on this computer (127.0.0.1, localhost or [::1])")
+    try:
+        return host, int(port)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r}: host:port please") from None
+
+
+class Core:
+    """The portal's side of JuraCore's access flow, and every request to it.
+
+    `state` is offline (nothing answers), contract (not API 1.x), waiting (a request is pending,
+    or about to be made), denied (the viewer said no: asked again only from the page, ask_again()),
+    error (the request itself was refused) or online (a token). A 401 drops the token and asks
+    again at once: an Allow once that ran out, a revocation, a restarted JuraCore."""
+
+    def __init__(self, addr=CORE_URL, path: Path = CORE_STATE_PATH, transport=None, clock=time.monotonic):
+        self.addr = tuple(addr)
+        self.path = path
+        self.transport = transport or request
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.state = "offline"
+        self.token = self.grant = None
+        self.scopes: list[str] = []
+        self.pending = None  # {id, secret}: the access request being polled
+        self.error = None
+        self.info = None
+        self.info_at = -math.inf
+        self.ask_after = -math.inf  # a 429's retry_after
+        self.logged = None  # the last state logged, so each change is logged once
+        self.load()
+
+    # ---- the token file
+
+    def where(self) -> str:
+        host, port = self.addr
+        return f"{host if ':' not in host else f'[{host}]'}:{port}"
+
+    def load(self) -> None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict) or data.get("core") != self.where():
+            return  # another JuraCore's token, or none: ask this one
+        if isinstance(data.get("token"), str) and TOKEN_RE.match(data["token"]):
+            self.token, self.grant = data["token"], data.get("grant")
+            self.scopes = [s for s in data.get("scopes") or [] if s in CORE_SCOPES]
+        pending = data.get("request")
+        if (isinstance(pending, dict) and REQUEST_ID_RE.match(str(pending.get("id")))
+                and SECRET_RE.match(str(pending.get("secret")))):
+            self.pending = {"id": pending["id"], "secret": pending["secret"]}
+
+    def save(self) -> None:
+        data = {"core": self.where(), "token": self.token, "grant": self.grant, "scopes": self.scopes,
+                "request": self.pending}
+        try:
+            write_private_json(self.path, data)
+        except OSError as exc:
+            log.warning("JuraCore: could not keep the access in %s: %s", self.path, exc)
+
+    # ---- one request
+
+    def call(self, method: str, path: str, body=None, *, auth: bool = True, bearer=None, timeout: float = 15.0):
+        """(status, JSON answer) for a 2xx; any other answer raises CoreError with JuraCore's code.
+        No Origin is ever sent: the portal is a program on this computer."""
+        headers = {}
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode()
+            headers["Content-Type"] = "application/json"
+        token = bearer or (self.token if auth else None)
+        if auth and not token:
+            raise CoreError("unauthorized", CORE_WAITING.get(self.state, CORE_WAITING["waiting"]), 401)
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            status, raw = self.transport(self.addr, method, path, data, headers, timeout)
+        except UpstreamError as exc:
+            if isinstance(exc.__cause__, TimeoutError):
+                # JuraCore is there but slow (a mine waiting on Anki): not a reason to call it gone.
+                raise CoreError("timeout", f"JuraCore did not answer {method} {path} in {timeout:.0f} s", 504) from exc
+            self.went_offline()
+            raise CoreError("offline", str(exc), 503) from exc
+        try:
+            payload = json.loads(raw) if raw else None
+        except ValueError:
+            payload = None
+        if 200 <= status < 300:
+            return status, payload
+        err = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}
+        code = err.get("code") if isinstance(err.get("code"), str) else str(status)
+        message = err.get("message") if isinstance(err.get("message"), str) else f"JuraCore answered {status}"
+        if status == 401 and auth and bearer is None:
+            self.drop(token)
+        raise CoreError(code, message, status, err.get("retry_after"), err.get("details"))
+
+    def went_offline(self) -> None:
+        with self.lock:
+            self.info = None
+            self.state = "offline"
+        self.note()
+        self.wake.set()  # the access loop looks again now, not after its online rest
+
+    def drop(self, token) -> None:
+        """The token stopped working (401): forget it and ask again at once."""
+        with self.lock:
+            if token != self.token:
+                return  # another thread already dropped it
+            self.token = self.grant = None
+            self.scopes = []
+            self.state = "waiting"
+        log.warning("JuraCore no longer accepts the portal's token (revoked, an Allow once that ended, "
+                    "or a restart); asking for access again")
+        self.save()
+        self.wake.set()
+
+    # ---- what JuraCore can do
+
+    def refresh_info(self, force: bool = False):
+        with self.lock:
+            fresh = self.info is not None and self.clock() - self.info_at < CORE_INFO_SECONDS
+        if fresh and not force:
+            return self.info
+        _, info = self.call("GET", "/v1/info", auth=False, timeout=5)
+        ok = (isinstance(info, dict) and info.get("service") == "juracore"
+              and CONTRACT_RE.match(str(info.get("contract"))) and isinstance(info.get("capabilities"), list))
+        with self.lock:
+            self.info = info if ok else None
+            self.info_at = self.clock()
+            if not ok:
+                self.state = "contract"
+            elif self.state in ("offline", "contract"):
+                self.state = "online" if self.token else "waiting"
+        self.note()
+        return self.info
+
+    def has(self, capability: str) -> bool:
+        info = self.info
+        return bool(info) and capability in info.get("capabilities", [])
+
+    def require(self, scope: str, *capabilities: str) -> None:
+        """Raise CoreError unless the portal holds a token with `scope` and JuraCore advertises
+        every capability: the page then says what is missing instead of waiting."""
+        if self.state != "online" or not self.token:
+            raise CoreError("unauthorized", CORE_WAITING.get(self.state, CORE_WAITING["waiting"]), 401)
+        if scope not in self.scopes:
+            raise CoreError("scope_denied", f"JuraCore did not allow the portal {scope}", 403, details={"scope": scope})
+        for capability in capabilities:
+            if not self.has(capability):
+                raise CoreError("not_implemented", f"JuraCore cannot do {capability} yet", 501,
+                                details={"capability": capability})
+
+    def public(self) -> dict:
+        """What the page and /api/health may know: never the token or the request's secret."""
+        with self.lock:
+            info = self.info or {}
+            return {"state": self.state, "message": CORE_WAITING.get(self.state) if self.state != "online" else None,
+                    "request": self.pending["id"] if self.pending and self.state == "waiting" else None,
+                    "error": self.error, "version": info.get("version"), "contract": info.get("contract"),
+                    "capabilities": list(info.get("capabilities") or []), "scopes": list(self.scopes)}
+
+    def note(self) -> None:
+        """Log each change of state once, with what to do."""
+        with self.lock:
+            key = (self.state, self.pending["id"] if self.pending else None)
+            if key == self.logged:
+                return
+            self.logged = key
+            state, pending = self.state, self.pending
+        where = f"http://{self.where()}"
+        if state == "online":
+            log.info("JuraCore at %s: access granted (%s)", where, ", ".join(self.scopes))
+        elif state == "offline":
+            log.warning("JuraCore is not answering at %s; start it, and the portal connects by itself", where)
+        elif state == "contract":
+            log.error("JuraCore at %s does not speak API 1.x; update the portal or JuraCore", where)
+        elif state == "waiting" and pending:
+            log.warning("waiting for JuraCore access: allow \"%s\" in JuraCore, or run "
+                        "`juracore clients approve %s --always`", CORE_NAME, pending["id"])
+        elif state == "denied":
+            log.warning("JuraCore refused the portal access; ask again from the page (Settings), or restart the portal")
+        elif state == "error":
+            log.error("JuraCore refused the access request: %s", self.error)
+
+    # ---- the access flow
+
+    def step(self) -> None:
+        """One turn of the access loop: learn what JuraCore is, then ask, poll or rest."""
+        try:
+            self.refresh_info()
+        except CoreError:
+            return  # offline: tried again on the next turn
+        with self.lock:
+            state, pending = self.state, self.pending
+        if state in ("online", "contract", "denied", "error"):
+            return
+        try:
+            if pending:
+                self.poll(pending)
+            elif self.clock() >= self.ask_after:
+                self.ask()
+        except CoreError as exc:
+            if exc.code != "offline":
+                log.warning("JuraCore access: %s (%s)", exc, exc.code)
+        self.note()
+
+    def ask(self) -> None:
+        body = {"name": CORE_NAME, "description": CORE_DESCRIPTION, "scopes": list(CORE_SCOPES)}
+        try:
+            _, answer = self.call("POST", "/v1/clients/request", body, auth=False, timeout=10)
+        except CoreError as exc:
+            if exc.code == "rate_limited":
+                wait = exc.retry_after if isinstance(exc.retry_after, (int, float)) else 60
+                with self.lock:
+                    self.ask_after = self.clock() + wait
+                return
+            if exc.status == 400:
+                with self.lock:
+                    self.state, self.error = "error", str(exc)
+            raise
+        if not (isinstance(answer, dict) and REQUEST_ID_RE.match(str(answer.get("id")))
+                and SECRET_RE.match(str(answer.get("secret")))):
+            raise CoreError("internal", "JuraCore's access answer is off the contract", 502)
+        with self.lock:
+            self.pending = {"id": answer["id"], "secret": answer["secret"]}
+            self.state = "waiting"
+        self.save()
+
+    def poll(self, pending: dict) -> None:
+        try:
+            _, answer = self.call("GET", f"/v1/clients/request/{pending['id']}", auth=False,
+                                  bearer=pending["secret"], timeout=10)
+        except CoreError as exc:
+            if exc.code == "not_found":  # a restarted JuraCore forgot it: ask anew
+                self.forget_request()
+                return
+            raise
+        status = answer.get("status") if isinstance(answer, dict) else None
+        if status == "approved":
+            token = answer.get("token")
+            if not (isinstance(token, str) and TOKEN_RE.match(token)):
+                # The token is in exactly one answer, and this was not it (lost to a crash): ask anew.
+                self.forget_request()
+                return
+            grant = answer.get("grant") if isinstance(answer.get("grant"), dict) else {}
+            scopes = [s for s in grant.get("scopes") or CORE_SCOPES if s in CORE_SCOPES]
+            with self.lock:
+                self.token, self.grant, self.scopes = token, grant.get("id"), scopes
+                self.pending, self.state, self.error = None, "online", None
+            self.save()
+        elif status == "denied":
+            with self.lock:
+                self.pending, self.state = None, "denied"
+            self.save()
+        elif status == "expired":
+            self.forget_request()  # "not now", never "allow": the next turn asks again
+        # pending: the next turn polls again
+
+    def forget_request(self) -> None:
+        with self.lock:
+            self.pending = None
+            if self.state != "online":
+                self.state = "waiting"
+        self.save()
+
+    def ask_again(self) -> None:
+        """The viewer's "Ask again" after a deny or a refused request."""
+        with self.lock:
+            if self.state in ("denied", "error"):
+                self.state, self.error, self.ask_after = "waiting", None, -math.inf
+        self.wake.set()
+
+    def run(self) -> None:
+        while True:
+            try:
+                self.step()
+            except Exception:  # noqa: BLE001 - the loop must outlive any one bad answer
+                log.exception("JuraCore access loop")
+            # A wake set by this turn itself (offline) must not skip the rest; one set by a request
+            # while resting (a 401, JuraCore gone) ends it.
+            self.wake.clear()
+            with self.lock:
+                online = self.state == "online"
+            self.wake.wait(CORE_INFO_SECONDS if online else CORE_POLL_SECONDS)
+
+
+# ---------------------------------------------------------------- JuraCore sessions, as the page sees them
+#
+# The page holds a list of cues under small numeric ids and applies what changed; JuraCore names a
+# cue by its result and an id within it, and a session can mix results whose ids collide. A
+# ViewerSession is one JuraCore session (one page, one video) and the translation between the two:
+# each (result, id) gets a page id that is never reused within the session. The page echoes the
+# cursor of the last answer it applied, and the portal passes it on as it is, so a lost answer
+# costs one full resend, never a wrong set. The page names the session it holds (`key`); a new key
+# (JuraCore closed the session, the portal restarted) makes the page drop every cue and start over.
+
+SESSION_IDLE_SECONDS = 180  # no sync for this long: the portal closes the session
+SESSIONS_MAX = 16  # JuraCore allows 32 per grant; the oldest goes first
+DECK_ASK_SECONDS = 5  # a page's deck is asked for at most this often
+DECK_CHECK_SECONDS = 30  # the in-deck check's own copy of the rows
+# How long one mine asks again while JuraCore answers 202 (JuraCore itself waits up to 20 s before
+# each), within the page's 90 s deadline; then the page asks again with the same job.
+MINE_WAIT_SECONDS = 45
+
+
+class ViewerSession:
+    def __init__(self, viewer: str, video_id: str, sid: str, language, clock=time.monotonic):
+        self.key = secrets.token_hex(8)
+        self.viewer, self.video_id, self.sid, self.language = viewer, video_id, sid, language
+        self.clock = clock
+        self.used = clock()
+        self.deck_at = -math.inf
+        self.lock = threading.Lock()
+        self.page_ids: dict[tuple, int] = {}  # (result, id) -> page id, never reused here
+        self.refs: dict[int, tuple] = {}  # page id -> (result, id)
+        self.held: dict[str, dict[int, int]] = {}  # result -> {cue id: page id}, the page's set
+        self.results: dict[str, dict] = {}  # result -> {model, weights, revision, language}
+
+    def page_id(self, result: str, cue_id: int) -> int:
+        key = (result, cue_id)
+        if key not in self.page_ids:
+            self.page_ids[key] = len(self.page_ids) + 1
+            self.refs[self.page_ids[key]] = key
+        return self.page_ids[key]
+
+    def apply(self, cues: dict, results: dict) -> dict:
+        """JuraCore's CueSet -> the page's {cursor, full, remove: [page ids], add: [cues]}."""
+        self.results = {r: info for r, info in (results or {}).items() if isinstance(info, dict)}
+        full = bool(cues.get("full"))
+        remove = []
+        if full:
+            self.held = {}
+        else:
+            for result in cues.get("drop_results") or []:
+                remove.extend(self.held.pop(result, {}).values())
+            for ref in cues.get("remove") or []:
+                page = self.held.get(ref.get("result"), {}).pop(ref.get("id"), None)
+                if page is not None:
+                    remove.append(page)
+        add = []
+        for cue in cues.get("add") or []:
+            result, cue_id = cue.get("result"), cue.get("id")
+            if not isinstance(result, str) or not isinstance(cue_id, int):
+                continue
+            page = self.page_id(result, cue_id)
+            self.held.setdefault(result, {})[cue_id] = page
+            item = {"id": page, "start": cue.get("start"), "end": cue.get("end"), "text": cue.get("text")}
+            if isinstance(cue.get("words"), list):
+                item["words"] = cue["words"]
+            add.append(item)
+        return {"cursor": cues.get("cursor"), "full": full, "remove": remove, "add": add}
+
+    def selection_cue(self, page_id) -> dict | None:
+        """The cue a mine names, as JuraCore's CueSelection; None when the page's id is not one
+        this session holds now (a stale line: the page must refetch)."""
+        ref = self.refs.get(page_id) if isinstance(page_id, int) else None
+        if not ref or self.held.get(ref[0], {}).get(ref[1]) != page_id:
+            return None
+        revision = (self.results.get(ref[0]) or {}).get("revision")
+        if not isinstance(revision, int):
+            return None
+        return {"result": ref[0], "id": ref[1], "revision": revision}
+
+
+def merged_spans(spans) -> list[list[float]]:
+    """Coverage spans of every result as one sorted list; spans that touch become one range."""
+    out = []
+    for a, b in sorted((float(s[0]), float(s[1])) for s in spans if isinstance(s, (list, tuple)) and len(s) == 2):
+        if out and a <= out[-1][1] + 0.05:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def page_sync(sess: ViewerSession, answer: dict, transcription: bool) -> dict:
+    """A JuraCore sync answer as the page reads it: the session's state in the names the page
+    knows (lib.js statusText()), and the cue diff in page ids."""
+    source = answer.get("source") or {}
+    language = answer.get("language") or {}
+    error = answer.get("error")
+    # A notice whose model served nobody is a problem worth saying; one another model covered is not.
+    stuck = next((n for n in answer.get("notices") or [] if isinstance(n, dict) and n.get("actual") is None), None)
+    reply = {
+        "ok": True,
+        "session": sess.key,
+        "status": answer.get("status"),
+        "error": error.get("message") if isinstance(error, dict) else None,
+        "title": source.get("title"),
+        "duration": source.get("duration"),
+        "live": bool(source.get("live")),
+        "busy": bool(answer.get("busy")),
+        "language": sess.language,
+        "language_paused": bool(language.get("paused")),
+        "heard": language.get("heard"),
+        "covered": merged_spans(c.get("span") for c in answer.get("coverage") or [] if isinstance(c, dict)),
+        "model_error": stuck.get("message") if stuck else None,
+        "transcription": transcription,
+        "cues": sess.apply(answer.get("cues") or {}, answer.get("results") or {}),
+    }
+    if answer.get("status") == "error":
+        for key in ("retrying", "retry_in"):
+            if key in answer:
+                reply[key] = answer[key]
+    return reply
+
+
+def apply_deck(held: dict, answer: dict) -> dict:
+    """The rows held after a GET /v1/deck answer: {token, status, rows (id -> row)}, as lib.js
+    applyDeck() keeps them for the page."""
+    if not isinstance(answer, dict) or not isinstance(answer.get("token"), str):
+        return held
+    if answer.get("unchanged"):
+        return {**held, "token": answer["token"]}
+    status = answer.get("status") if isinstance(answer.get("status"), str) else "error"
+    rows = {} if status != "ok" or answer.get("full") else dict(held.get("rows") or {})
+    if status == "ok":
+        for row in answer.get("notes") or []:
+            if isinstance(row, list) and len(row) == 5 and isinstance(row[0], int) and isinstance(row[1], str) and row[1]:
+                rows[row[0]] = row
+        for note in answer.get("removed") or []:
+            rows.pop(note, None)
+    return {"token": answer["token"], "status": status, "rows": rows}
+
+
+def core_hint(core: dict) -> str | None:
+    """What to do about JuraCore, for the home screen; None when nothing is missing."""
+    state = core.get("state")
+    if state == "offline":
+        return "Start JuraCore on this computer: the portal connects to it by itself."
+    if state == "contract":
+        return "This JuraCore speaks another API version: update the portal or JuraCore."
+    if state == "waiting":
+        how = f" or run: juracore clients approve {core['request']} --always" if core.get("request") else ""
+        return f"Allow “{CORE_NAME}” in JuraCore (its window or tray){how}"
+    if state == "denied":
+        return "JuraCore refused the portal. Ask again, then allow it in JuraCore."
+    if state == "error":
+        return f"JuraCore refused the access request: {core.get('error')}"
+    capabilities = set(core.get("capabilities") or [])
+    if "transcription" not in capabilities:
+        return "JuraCore has no transcription engine yet: no subtitles will come."
+    if "mining.create" not in capabilities:
+        return "JuraCore cannot create cards yet: mining is off."
     return None
 
 
-def add_note_once(note: dict, first_field: str, sentence_field: str, call=anki, tries: int = 3,
-                  sleep=time.sleep, rand=random.random):
-    """addNote that never adds the same note twice.
-
-    A timeout or a dropped connection can hide an add that went through, so before every retry
-    Anki is asked whether a note with this exact first field and sentence now exists; if so its id is the
-    answer and nothing is added.
-    """
-    for attempt in range(tries + 1):
-        try:
-            if attempt:
-                existing = find_same_note(note, first_field, sentence_field, call)
-                if existing:
-                    log.info("addNote had gone through before the failure: note %s", existing)
-                    return existing
-            return call("addNote", note=note)
-        except Exception as exc:
-            if attempt >= tries or not is_transient(exc):
-                raise
-            delay = backoff_delay(attempt, 1.0, 2.0, 8.0, rand)
-            log.info("addNote: retrying in %.1f s after: %s", delay, exc)
-            sleep(delay)
-    raise AssertionError("unreachable")
+def operation_answer(op: dict, term: str) -> tuple[int, dict]:
+    """A finished JuraCore mining operation as the page's mine answer: (HTTP status, body)."""
+    outcome, error = op.get("outcome"), op.get("error") if isinstance(op.get("error"), dict) else {}
+    if op.get("state") == "done" and outcome == "duplicate":
+        return 409, {"ok": False, "duplicate": True, "note": op.get("note_id"), "error": f"{term} is already in the deck"}
+    if op.get("state") == "done":
+        return 200, {"ok": True, "note": op.get("note_id"), "word": term, "fields": op.get("fields") or [],
+                     "media": op.get("media") or []}
+    code = error.get("code") or "internal"
+    message = error.get("message") or "JuraCore could not add the card"
+    # A failed operation is final: asked again with its id, JuraCore answers the same failure. A
+    # retry is a new operation (no card was written), except after an uncertain write, whose id
+    # makes JuraCore look for the note again before any new write.
+    return 422, {"ok": False, "final": True, "retry_same": code == "uncertain", "code": code, "error": message,
+                 "anki_down": code == "anki_unavailable"}
 
 
 class Services:
@@ -622,25 +1032,23 @@ class Services:
         self.lock = threading.Lock()
         self.owners: set[str] = set()
         self.owners_at = 0.0
-        self.model = None
-        self.model_at = 0.0
-        self.streams: dict[str, tuple[str, float]] = {}
-        self.stream_locks: dict[str, threading.Lock] = {}
         self.audio_cache: dict[tuple, dict] = {}
-        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mine")
         self.watch = WatchReporter(watch_history_state(getattr(args, "watch_history", "off"))[0])
         self.hls = HlsProxy(capture_tracking=self.watch.mode == "on", on_tracking=self.watch.set_tracking)
         self.state = PortalState()
         self.positions = self.state
-        self.card_file = None  # portal.json's keys, read at start
+        self.core = Core(getattr(args, "core", None) or CORE_URL)
+        self.sessions: dict[tuple, ViewerSession] = {}  # (viewer, video id) -> its JuraCore session
+        self.operations: dict[str, tuple[float, dict]] = {}  # job id -> (when, the POST /v1/mine body)
+        self.operation_locks: dict[str, threading.Lock] = {}
+        self.template_cache = None  # (when, JuraCore's templates)
+        self.deck_rows: dict = {}  # the in-deck check's rows: {template, token, status, rows, at}
+        self.mining_file = None  # portal.json's keys, read at start
         self.pairing = None
         self.public_url = None
-        self.language_code = None
-        self.language_at = 0.0
+        self.language_code = None  # the subtitle language of the last session JuraCore opened
         self.pair_hits: dict[str, list[float]] = {}
         self.pair_total: list[float] = []
-        self.jobs: dict[str, tuple[float, dict]] = {}
-        self.job_locks: dict[str, threading.Lock] = {}
 
     # ---- who may use the portal
     #
@@ -741,65 +1149,321 @@ class Services:
                 owners = self.owners
         return ip_allowed(addr, owners)
 
-    # ---- Shisu-ko
+    # ---- JuraCore: sessions and cues
 
-    def loaded_model(self):
-        """The model the server holds now. /sync names it so this client never asks for a switch."""
+    def viewer_session(self, viewer: str, video_id: str, fresh: bool = False) -> ViewerSession:
+        """The JuraCore session of this page on this video, opened at its first sync."""
         with self.lock:
-            if self.model and time.time() - self.model_at < 30:
-                return self.model
-        status, data = request(SHISUKO_URL, "GET", "/health", timeout=5)
-        model = json.loads(data).get("model") if status == 200 else None
+            sess = self.sessions.get((viewer, video_id))
+        if sess and not fresh:
+            return sess
+        _, opened = self.core.call("POST", "/v1/sessions", {"source": f"youtube:{video_id}", "model": "default",
+                                                            "words": True}, timeout=10)
+        if not isinstance(opened, dict) or not SESSION_ID_RE.match(str(opened.get("id"))):
+            raise CoreError("internal", "JuraCore's session answer is off the contract", 502)
+        sess = ViewerSession(viewer, video_id, opened["id"], opened.get("language"))
         with self.lock:
-            self.model, self.model_at = model, time.time()
-        return model
+            self.sessions[(viewer, video_id)] = sess
+            if sess.language:
+                self.language_code = sess.language
+        self.close_idle()
+        return sess
+
+    def close_idle(self) -> None:
+        """Close the sessions no page has synced for a while, and the oldest past SESSIONS_MAX."""
+        now = time.monotonic()
+        with self.lock:
+            idle = {k for k, s in self.sessions.items() if now - s.used > SESSION_IDLE_SECONDS}
+            oldest = sorted(self.sessions, key=lambda k: self.sessions[k].used)
+            idle.update(oldest[:max(0, len(self.sessions) - SESSIONS_MAX)])
+            gone = [self.sessions.pop(k) for k in idle]
+        for sess in gone:
+            self.close_session(sess)
+
+    def close_session(self, sess: ViewerSession) -> None:
+        try:
+            self.core.call("DELETE", f"/v1/sessions/{sess.sid}", timeout=5)
+        except CoreError as exc:
+            log.info("[%s] closing JuraCore's session: %s", sess.video_id, exc)  # gone already: JuraCore closes idle ones itself
+
+    def leave(self, viewer: str, video_id: str) -> None:
+        """The page left the video: its session closes now, not after the idle wait."""
+        with self.lock:
+            sess = self.sessions.pop((viewer, video_id), None)
+        if sess:
+            self.close_session(sess)
 
     def sync(self, body: dict) -> dict:
-        video_id = body.get("video_id")
+        video_id, viewer = body.get("video_id"), body.get("viewer")
         if not valid_video_id(video_id):
             raise UpstreamError("bad video id", 400)
-        payload = {
-            "video_id": video_id,
-            "url": f"https://www.youtube.com/watch?v={video_id}",
-            "t": max(0.0, float(body.get("t") or 0)),
-            "since": max(0, int(body.get("since") or 0)),
-            "paused": bool(body.get("paused")),
-            "model": self.loaded_model(),
-            # Whisper's word timings per cue, for the word sweep; a server without them ignores it.
-            "words": True,
-        }
-        deck = body.get("deck")
-        if isinstance(deck, dict):
-            # The word colours: the card setup's deck (none: the deck the server saw a card mined
-            # into), the note's first field as the word, as the extension reads it by default.
-            since = deck.get("since")
-            payload["deck"] = {"name": str((self.card() or {}).get("deck") or ""),
-                               "since": since if isinstance(since, str) and DECK_TOKEN_RE.fullmatch(since) else None}
-        status, data = request(SHISUKO_URL, "POST", "/sync", json.dumps(payload).encode(),
-                               {"Content-Type": "application/json"}, timeout=10)
-        reply = json.loads(data) if data else {}
-        if status != 200:
-            raise UpstreamError(reply.get("error") or f"Shisu-ko answered {status}", 502)
-        reply.pop("speech", None)
+        if not (isinstance(viewer, str) and VIEWER_RE.match(viewer)):
+            raise UpstreamError("bad viewer id", 400)
+        t = max(0.0, float(body.get("t") or 0))
+        cursor = body.get("cursor")
+        cursor = cursor if isinstance(cursor, int) and not isinstance(cursor, bool) and cursor >= 0 else None
+        self.core.require("transcribe", "sessions", "sources.youtube")
+        sess = self.viewer_session(viewer, video_id)
+        reply = None
+        for attempt in range(2):
+            with sess.lock:
+                ask = {"playhead": t, "paused": bool(body.get("paused")),
+                       "cursor": cursor if body.get("session") == sess.key else None}
+                try:
+                    _, answer = self.core.call("POST", f"/v1/sessions/{sess.sid}/sync", ask, timeout=10)
+                except CoreError as exc:
+                    if exc.code != "not_found" or attempt:
+                        raise
+                    answer = None
+                if answer is not None:
+                    sess.used = time.monotonic()
+                    reply = page_sync(sess, answer, self.core.has("transcription"))
+                    break
+            # JuraCore closed the session (idle, revoked, restarted): a new one, and the page starts over.
+            log.info("[%s] JuraCore's session is gone; opening another", video_id)
+            sess = self.viewer_session(viewer, video_id, fresh=True)
+        deck = self.deck_for(sess, body.get("deck"))
+        if deck:
+            reply["deck"] = deck
         return reply
 
-    def clip(self, video_id: str, start: float, end: float, wait: float = 0.0) -> bytes:
-        """Sentence audio as MP3; waits up to `wait` seconds while the server still fetches audio."""
-        query = urllib.parse.urlencode({"video_id": video_id, "start": f"{start:.3f}", "end": f"{end:.3f}", "format": "mp3"})
-        deadline = time.time() + wait
-        while True:
-            status, data = request(SHISUKO_URL, "GET", "/clip?" + query, timeout=60)
-            if status == 200:
-                return data
-            if status != 503 or time.time() >= deadline:
-                detail = ""
-                try:
-                    detail = json.loads(data).get("error") or ""
-                except ValueError:
-                    pass
-                raise UpstreamError(f"sentence audio not available ({status}{': ' + detail if detail else ''})",
-                                    503 if status == 503 else 502)
-            time.sleep(2)
+    # ---- JuraCore: the deck's rows (word colours, the in-deck check)
+
+    def deck(self, since=None) -> dict:
+        """GET /v1/deck for the mining template's deck and word field (none: the automatic deck,
+        where the last mined card went, and the note's usual fields)."""
+        template = self.template() or {}
+        params = {"name": template.get("deck") or "", "word": (template.get("fields") or {}).get("word") or ""}
+        params = {k: v for k, v in params.items() if v}
+        if since:
+            params["since"] = since
+        query = urllib.parse.urlencode(params)
+        _, answer = self.core.call("GET", "/v1/deck" + (f"?{query}" if query else ""), timeout=10)
+        return answer if isinstance(answer, dict) else {}
+
+    def deck_ready(self) -> bool:
+        return self.core.state == "online" and self.core.has("deck") and "anki.read" in self.core.scopes
+
+    def deck_for(self, sess: ViewerSession, ask) -> dict | None:
+        """The page's word colours: the rows changed since the token it holds, at most every
+        DECK_ASK_SECONDS. The page names a token only; the deck is the card template's."""
+        if not isinstance(ask, dict) or not self.deck_ready():
+            return None
+        since = ask.get("since")
+        since = since if isinstance(since, str) and DECK_TOKEN_RE.fullmatch(since) else None
+        now = time.monotonic()
+        if since and now - sess.deck_at < DECK_ASK_SECONDS:
+            return None
+        sess.deck_at = now
+        try:
+            answer = self.deck(since)
+        except CoreError as exc:
+            log.info("the deck: %s", exc)
+            return None
+        return None if answer.get("unchanged") or not isinstance(answer.get("token"), str) else answer
+
+    def in_deck(self, term: str):
+        """Whether the template's deck holds this word (its word, or the kana reading of a word
+        usually written in kana); None when JuraCore cannot read the deck. The authority is
+        JuraCore's own duplicate check when the card is created."""
+        if not self.deck_ready():
+            return None
+        template = (self.template() or {}).get("id")
+        with self.lock:
+            held = self.deck_rows if self.deck_rows.get("template") == template else {"template": template}
+        if time.monotonic() - held.get("at", -math.inf) > DECK_CHECK_SECONDS:
+            try:
+                answer = self.deck(held.get("token"))
+            except CoreError as exc:
+                log.info("the in-deck check: %s", exc)
+                return None
+            held = {**apply_deck(held, answer), "template": template, "at": time.monotonic()}
+            with self.lock:
+                self.deck_rows = held
+        if held.get("status") != "ok":
+            return None
+        return any(term in (row[1], row[2]) for row in held["rows"].values())
+
+    # ---- JuraCore: card templates and mining
+
+    def mining(self) -> dict:
+        """The mining choice in force: the page's saved one with portal.json's keys on top."""
+        return {**self.state.mining(), **(self.mining_file or {})}
+
+    def templates(self, fresh: bool = False) -> list[dict]:
+        with self.lock:
+            cached = self.template_cache
+        if cached and not fresh and time.monotonic() - cached[0] < 30:
+            return cached[1]
+        self.core.require("anki.read", "anki.templates")
+        _, answer = self.core.call("GET", "/v1/anki/templates", timeout=10)
+        found = [t for t in (answer or {}).get("templates") or [] if isinstance(t, dict) and isinstance(t.get("id"), str)]
+        with self.lock:
+            self.template_cache = (time.monotonic(), found)
+        return found
+
+    def template(self) -> dict | None:
+        """The template the portal mines with, as JuraCore holds it; None when none is chosen, or
+        JuraCore cannot say."""
+        chosen = self.mining().get("template")
+        if not chosen:
+            return None
+        try:
+            return next((t for t in self.templates() if t["id"] == chosen), None)
+        except CoreError:
+            return None
+
+    def mine(self, body: dict) -> tuple[int, dict]:
+        """One card per job id, which is JuraCore's operation id. The request is built once and
+        kept, so every retry (the page's, after a lost answer; ours, while JuraCore answers 202)
+        sends the same body, and JuraCore never writes twice."""
+        job = body.get("job_id")
+        if not (isinstance(job, str) and JOB_ID_RE.match(job)):
+            raise UpstreamError("job_id please", 400)
+        with self.lock:
+            for old in [k for k, (at, _) in self.operations.items() if time.time() - at > 3600]:
+                self.operations.pop(old, None)
+                self.operation_locks.pop(old, None)
+            lock = self.operation_locks.setdefault(job, threading.Lock())
+        with lock:
+            with self.lock:
+                held = self.operations.get(job)
+            req = held[1] if held else self.mine_request(job, body)
+            with self.lock:
+                self.operations[job] = (time.time(), req)
+            self.core.require("anki.write", "mining.create")
+            deadline = time.monotonic() + MINE_WAIT_SECONDS
+            while True:
+                status, op = self.core.call("POST", "/v1/mine", req, timeout=30)
+                op = op if isinstance(op, dict) else {}
+                if status == 200 and op.get("state") in ("done", "failed"):
+                    break
+                if time.monotonic() >= deadline:
+                    return 503, {"ok": False, "pending": True, "error": "JuraCore is still adding the card"}
+                time.sleep(1)  # pending or uncertain: the same body again; JuraCore never starts a second write
+        term = req["create"].get("word", "")
+        answer = operation_answer(op, term)
+        log.info("mine %s: %s %s (note %s)", job[:8], op.get("state"), op.get("outcome"), op.get("note_id"))
+        return answer
+
+    def mine_request(self, job: str, body: dict) -> dict:
+        """POST /v1/mine's body, from the page's mine: only the contract's keys."""
+        video_id, viewer = body.get("video_id"), body.get("viewer")
+        if not valid_video_id(video_id):
+            raise UpstreamError("bad video id", 400)
+        cue = body.get("cue") or {}
+        text = cue.get("text")
+        try:
+            start, end = float(cue.get("start")), float(cue.get("end"))
+        except (TypeError, ValueError):
+            raise UpstreamError("cue needs start and end", 400) from None
+        if not (isinstance(text, str) and text.strip()) or not (0 <= start < end) or end - start > MAX_CLIP_SECONDS:
+            raise UpstreamError("cue text or timing out of range", 400)
+        term, reading = body.get("term"), body.get("reading") or ""
+        if not isinstance(term, str) or not term or len(term) > 40 or not isinstance(reading, str):
+            raise UpstreamError("no word", 400)
+        template = self.mining().get("template")
+        if not template:
+            raise UpstreamError("Set up your Anki card first: Settings > Anki", 428)
+        with self.lock:
+            sess = self.sessions.get((viewer, video_id)) if isinstance(viewer, str) else None
+        ref = sess.selection_cue(body.get("cue_id")) if sess and body.get("session") == sess.key else None
+        if ref is None:
+            # The page's line is not one this session holds now (a model switch, the creator's
+            # subtitles, a restart): nothing is written, and the page fetches the lines again.
+            raise CoreError("stale_cue", "the line changed under the word; mine it again", 409)
+        create = {"template": template, "word": term}
+        if reading:
+            create["reading"] = reading[:200]
+        definition = str(body.get("definition") or "")[:2000]
+        if definition:
+            create["meaning"] = definition
+        if body.get("force") is True:
+            create["force"] = True
+        return {"operation_id": job, "kind": "create",
+                "selection": {"source": f"youtube:{video_id}", "range": [start, end], "text": text[:2000], "cue": ref},
+                "create": create}
+
+    def card_info(self) -> dict:
+        """Settings > Anki: the choice in force, JuraCore's templates, its decks, and what is fixed."""
+        out = {"ok": True, "mining": self.mining(), "saved": self.state.mining(),
+               "overrides": sorted(self.mining_file or {}), "override_file": str(self.args.config),
+               "roles": list(TEMPLATE_ROLES), "own": PORTAL_TEMPLATE, "tags": TEMPLATE_TAGS,
+               "templates": [], "decks": None, "error": None}
+        try:
+            out["templates"] = self.templates(fresh=True)
+        except CoreError as exc:
+            out["error"] = str(exc)
+            return out
+        try:
+            # Not in the 1.0 contract yet: a JuraCore without it leaves the deck to be typed.
+            _, answer = self.core.call("GET", "/v1/anki/decks", timeout=10)
+            decks = (answer or {}).get("decks")
+            if isinstance(decks, list):
+                out["decks"] = sorted(d for d in decks if isinstance(d, str))
+        except CoreError as exc:
+            log.info("JuraCore's deck list: %s", exc)
+        return out
+
+    def save_card(self, body: dict) -> dict:
+        """The page's choice: one of JuraCore's templates, or the portal's own, saved to JuraCore
+        here (JuraCore checks the deck, the note type and every field against Anki)."""
+        locked = set(self.mining_file or {})
+        wanted = validate_mining({k: body[k] for k in MINING_KEYS if k in body and k not in locked}, partial=True)
+        template = wanted.get("template")
+        if template == PORTAL_TEMPLATE and "deck" in body:
+            self.core.require("anki.write", "anki.templates")
+            try:
+                card = template_body(body)
+            except ValueError as exc:
+                raise UpstreamError(str(exc), 400) from None
+            self.core.call("PUT", f"/v1/anki/templates/{PORTAL_TEMPLATE}", card, timeout=20)
+            log.info("card template %s saved: deck %s, note type %s", PORTAL_TEMPLATE, card["deck"], card["note_type"])
+        elif template and not any(t["id"] == template for t in self.templates(fresh=True)):
+            raise UpstreamError(f"JuraCore has no card template {template!r}", 400)
+        self.state.set_mining({**self.state.mining(), **wanted})
+        with self.lock:
+            self.template_cache = None
+            self.deck_rows = {}
+        return self.card_info()
+
+    # ---- what the page shows about the computer
+
+    def health(self) -> dict:
+        """Every service the portal needs, each with what to do when it is missing."""
+        import importlib.util
+
+        core = self.core.public()
+        services = {"juracore": {"ok": core["state"] == "online", **core, "hint": core_hint(core)}}
+        try:
+            services["yomitan"] = {"ok": True, "version": yomitan("yomitanVersion", {}, timeout=3).get("version")}
+        except Exception as exc:  # noqa: BLE001 - health reports, it does not fail
+            services["yomitan"] = {"ok": False, "error": str(exc),
+                                   "hint": f"Open the browser that has Yomitan, and install the Yomitan API: {YOMITAN_API_DOCS}"}
+        try:
+            self.core.require("anki.read", "anki.status")
+            _, status = self.core.call("GET", "/v1/anki/status", timeout=5)
+            status = status if isinstance(status, dict) else {}
+            services["anki"] = {"ok": bool(status.get("reachable")), "sync": status.get("sync"),
+                                "error": status.get("error"),
+                                "hint": "Start Anki, with the AnkiConnect add-on: JuraCore adds the cards through it."}
+        except CoreError:
+            pass  # JuraCore's own line says what is missing
+        services["ytdlp"] = {"ok": importlib.util.find_spec("yt_dlp") is not None}
+        if not services["ytdlp"]["ok"]:
+            services["ytdlp"]["hint"] = ("yt-dlp is missing: videos play in YouTube's own player. Run the portal "
+                                         "with a Python that has yt-dlp (~/.shisu-ko/venv).")
+        return {"ok": True, "services": services, "card": bool(self.mining().get("template")),
+                "media_bytes_in": self.hls.bytes_in, "media_bytes_out": self.hls.bytes_out}
+
+    def info(self) -> dict:
+        chosen = self.mining().get("template")
+        template = self.template() if chosen else None
+        card = None
+        if chosen:
+            card = {"template": chosen, "deck": (template or {}).get("deck"), "note_type": (template or {}).get("note_type")}
+        return {"ok": True, "mode": self.args.mode, "language": self.language_code, "card": card,
+                "watch_history": self.watch.mode, "core": self.core.public()}
 
     # ---- Yomitan
 
@@ -812,33 +1476,8 @@ class Services:
         return [by_index.get(i, [{"text": t, "segs": [[t, ""]], "term": None}]) for i, t in enumerate(texts)]
 
     def lookup(self, text: str) -> list[dict]:
-        card = self.card()
         return compact_entries(yomitan("termEntries", {"term": text}),
-                               default_dictionary=(card or {}).get("default_gloss_dictionary", ""))
-
-    def anki_fields(self, term: str, reading: str, fields: dict) -> dict:
-        """Yomitan's rendered card fields and media for the entry with this headword and reading."""
-        markers = sorted((template_markers(fields) - PORTAL_MARKERS) | {"expression", "reading"})
-        entries = yomitan("termEntries", {"term": term}).get("dictionaryEntries", [])
-        index = 0
-        for i, entry in enumerate(entries[:20]):
-            head = (entry.get("headwords") or [{}])[0]
-            if head.get("term") == term and (not reading or head.get("reading") == reading):
-                index = i
-                break
-        result = yomitan("ankiFields", {"text": term, "type": "term", "markers": markers,
-                                        "maxEntries": index + 1, "includeMedia": True}, timeout=45)
-        fields = result.get("fields") or []
-        if not fields:
-            raise UpstreamError(f"Yomitan found no entry for {term}", 404)
-        chosen = fields[-1]
-        for f in fields:
-            if f.get("expression") == term and (not reading or f.get("reading") == reading):
-                chosen = f
-                break
-        audio = [m for m in result.get("audioMedia") or []
-                 if m.get("term") == chosen.get("expression") and m.get("reading") == chosen.get("reading")]
-        return {"fields": chosen, "audio": audio[:1], "dictionaryMedia": result.get("dictionaryMedia") or []}
+                               default_dictionary=self.mining().get("default_gloss_dictionary", ""))
 
     def word_audio(self, term: str, reading: str):
         key = (term, reading)
@@ -858,26 +1497,7 @@ class Services:
             self.audio_cache[key] = media
         return media
 
-    # ---- video frame
-
-    def stream_url(self, video_id: str, fresh: bool = False) -> str:
-        with self.lock:
-            lock = self.stream_locks.setdefault(video_id, threading.Lock())
-        with lock:
-            with self.lock:
-                cached = self.streams.get(video_id)
-            if cached and not fresh and time.time() - cached[1] < STREAM_URL_TTL:
-                return cached[0]
-            yt_dlp = import_ytdlp()
-            opts = ydl_options("bestvideo[height<=720][vcodec^=avc1]/bestvideo[height<=720]/best[height<=720]/best")
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
-            url = info.get("url") or next((f.get("url") for f in info.get("requested_formats") or [] if f.get("vcodec") != "none"), None)
-            if not url:
-                raise UpstreamError("no video stream found", 502)
-            with self.lock:
-                self.streams[video_id] = (url, time.time())
-            return url
+    # ---- the video
 
     def media(self, video_id: str, t: float = 0.0) -> dict:
         """How the page plays this video: our HLS stream, or YouTube's player when we cannot."""
@@ -894,197 +1514,7 @@ class Services:
         return {"ok": True, "kind": "hls", "url": f"{self.hls.prefix(video)}master.m3u8{start}",
                 "duration": video.duration, "title": video.title, "height": max(video.heights.values())}
 
-    def frame(self, video_id: str, t: float) -> bytes:
-        # The segment the phone played, when the video streams through this PC: fast, and the
-        # very frame on screen. Else a frame from a DASH stream URL.
-        try:
-            return self.hls.frame(video_id, t)
-        except Exception as exc:  # noqa: BLE001 - any failure falls back to the DASH path
-            log.info("[%s] HLS frame unavailable (%s); using a DASH stream", video_id, exc)
-        last_error = None
-        for attempt in range(2):
-            url = self.stream_url(video_id, fresh=attempt > 0)
-            try:
-                return frame_jpeg(url, t, relative=False)
-            except UpstreamError as exc:
-                last_error = exc
-        raise last_error
-
-    # ---- mining
-
-    def card(self):
-        """The card setup in force: the page's saved one with portal.json's keys on top; None
-        until there is a deck, a note type and fields (the page then asks for them)."""
-        merged = {**(self.state.card() or {}), **(self.card_file or {})}
-        if not merged:
-            return None
-        try:
-            return validate_card(merged)
-        except ValueError as exc:
-            log.warning("the card setup is incomplete (%s): the page will ask for it", exc)
-            return None
-
-    def need_card(self) -> dict:
-        card = self.card()
-        if card is None:
-            raise UpstreamError("Set up your Anki card first: Settings > Anki", 428)
-        return card
-
-    def in_deck(self, term: str) -> bool:
-        """Whether a note with this headword already exists (Anki's own duplicate rule)."""
-        card = self.need_card()
-        probe = {"deckName": card["deck"], "modelName": card["note_model"], "fields": {card["first_field"]: term},
-                 "options": {"allowDuplicate": False, "duplicateScope": card["duplicate_scope"]}}
-        verdict = (anki("canAddNotesWithErrorDetail", timeout=5, notes=[probe]) or [{}])[0]
-        return not verdict.get("canAdd") and "duplicate" in str(verdict.get("error", "")).lower()
-
-    def mine(self, body: dict) -> dict:
-        """One mine per job id: a client retrying a job (its answer lost on the way) gets the first
-        result back, and a retry arriving while the first attempt runs waits for it."""
-        job = body.get("job_id")
-        if not (isinstance(job, str) and JOB_ID_RE.match(job)):
-            return self.mine_once(body)
-        with self.lock:
-            lock = self.job_locks.setdefault(job, threading.Lock())
-            for old in [k for k, (at, _) in self.jobs.items() if time.time() - at > 3600]:
-                self.jobs.pop(old, None)
-                self.job_locks.pop(old, None)
-        with lock:
-            with self.lock:
-                done = self.jobs.get(job)
-            if done:
-                log.info("job %s already done: note %s", job, done[1].get("note"))
-                return done[1]
-            result = self.mine_once(body)
-            if result.get("ok"):
-                with self.lock:
-                    self.jobs[job] = (time.time(), result)
-            return result
-
-    def mine_once(self, body: dict) -> dict:
-        video_id = body.get("video_id")
-        if not valid_video_id(video_id):
-            raise UpstreamError("bad video id", 400)
-        cue = body.get("cue") or {}
-        text = cue.get("text")
-        try:
-            start, end = float(cue.get("start")), float(cue.get("end"))
-        except (TypeError, ValueError):
-            raise UpstreamError("cue needs start and end", 400) from None
-        if not (0 <= start < end) or end - start > MAX_CLIP_SECONDS:
-            raise UpstreamError("cue timing out of range", 400)
-        span = body.get("span") or []
-        try:
-            prefix, cloze, suffix = build_cloze(text, int(span[0]), int(span[1]))
-        except (ValueError, TypeError, IndexError) as exc:
-            raise UpstreamError(f"bad span: {exc}", 400) from None
-        term = body.get("term")
-        reading = body.get("reading") or ""
-        if not isinstance(term, str) or not term or len(term) > 40:
-            raise UpstreamError("no word", 400)
-        definition = str(body.get("definition") or "")[:500]
-        card = self.need_card()
-        tags = list(card["tags"])
-        for tag in body.get("extra_tags") or []:
-            if isinstance(tag, str) and EXTRA_TAG_RE.match(tag) and tag not in tags and len(tags) < len(card["tags"]) + 3:
-                tags.append(tag)
-
-        if not body.get("force") and retry(lambda: self.in_deck(term)):
-            return {"ok": False, "duplicate": True, "error": f"{term} is already in {card['deck']}"}
-
-        # The picture and the sentence audio come from the cue's own timestamps, fetched while
-        # Yomitan renders the fields; only when a field uses them.
-        wanted = template_markers(card["fields"])
-        frame_job = self.pool.submit(self.frame, video_id, frame_time(start, end)) if "portal-picture" in wanted else None
-        clip_job = self.pool.submit(self.clip, video_id, start, end, 45.0) if "portal-sentence-audio" in wanted else None
-        found = retry(lambda: self.anki_fields(term, reading, card["fields"]))
-        values = dict(found["fields"])
-        warnings = []
-        values.update({"popup-selection-text": html.escape(definition, quote=False),
-                       "cloze-prefix": prefix, "cloze-body": cloze, "cloze-suffix": suffix,
-                       "portal-sentence": html.escape(text, quote=False)})
-        base = f"shisuko_{video_id}_{round(start * 1000)}"
-        if frame_job:
-            try:
-                name = anki_retry("storeMediaFile", filename=f"{base}.jpg", data=base64.b64encode(frame_job.result()).decode())
-                values["portal-picture"] = f'<img src="{html.escape(name or base + ".jpg")}">'
-            except Exception as exc:  # noqa: BLE001 - a missing picture must not cost the card
-                warnings.append(f"no picture: {exc}")
-        if clip_job:
-            try:
-                name = anki_retry("storeMediaFile", filename=f"{base}.mp3", data=base64.b64encode(clip_job.result()).decode())
-                values["portal-sentence-audio"] = f"[sound:{name or base + '.mp3'}]"
-            except Exception as exc:  # noqa: BLE001
-                warnings.append(f"no sentence audio: {exc}")
-        for media in found["audio"]:
-            if media.get("ankiFilename") and media.get("content"):
-                anki_retry("storeMediaFile", filename=media["ankiFilename"], data=media["content"])
-        if "audio" in wanted and not values.get("audio"):
-            warnings.append("no word audio")
-        fields = {name: render_template(template, values) for name, template in card["fields"].items()}
-        if not fields.get(card["first_field"]):
-            fields[card["first_field"]] = html.escape(term, quote=False)  # Anki refuses a note whose first field is empty
-        for media in found["dictionaryMedia"]:
-            filename = media.get("ankiFilename")
-            if filename and media.get("content") and any(filename in v for v in fields.values()):
-                anki_retry("storeMediaFile", filename=filename, data=media["content"])
-        note = {"deckName": card["deck"], "modelName": card["note_model"], "fields": fields, "tags": tags,
-                "options": {"allowDuplicate": bool(body.get("force")), "duplicateScope": card["duplicate_scope"]}}
-        note_id = add_note_once(note, card["first_field"], card["sentence_field"])
-        log.info("mined %s (note %s)%s", term, note_id, f" warnings: {warnings}" if warnings else "")
-        return {"ok": True, "note": note_id, "word": term, "warnings": warnings}
-
-    def health(self) -> dict:
-        """Every service the portal needs, each with what to do when it is missing."""
-        import importlib.util
-
-        services = {}
-
-        def check(name, call, hint):
-            try:
-                services[name] = {"ok": True, **call()}
-            except Exception as exc:  # noqa: BLE001 - health reports, it does not fail
-                services[name] = {"ok": False, "error": str(exc), "hint": hint}
-
-        def shisuko():
-            data = json.loads(request(SHISUKO_URL, "GET", "/health", timeout=3)[1])
-            # anki_sync: the server's Anki sync after mining, {state, last, error}; None from a server before it.
-            return {"version": data.get("version"), "anki_sync": data.get("anki_sync")}
-
-        check("shisuko", shisuko,
-              "Start the Shisu-ko server (server/run.cmd on Windows, server/run.sh elsewhere).")
-        check("yomitan", lambda: {"version": yomitan("yomitanVersion", {}, timeout=3).get("version")},
-              f"Open the browser that has Yomitan, and install the Yomitan API: {YOMITAN_API_DOCS}")
-        check("anki", lambda: {"version": anki("version", timeout=3)},
-              f"Start Anki, with the AnkiConnect add-on installed: {ANKICONNECT_DOCS}")
-        for module, name, hint in (
-                ("yt_dlp", "ytdlp", "yt-dlp is missing: videos play in YouTube's own player. Run the portal with the "
-                                    "Shisu-ko server's Python (~/.shisu-ko/venv)."),
-                ("av", "pyav", "PyAV is missing: cards get no picture. Run the portal with the Shisu-ko server's Python.")):
-            services[name] = {"ok": importlib.util.find_spec(module) is not None}
-            if not services[name]["ok"]:
-                services[name]["hint"] = hint
-        return {"ok": True, "services": services, "card": self.card() is not None,
-                "media_bytes_in": self.hls.bytes_in, "media_bytes_out": self.hls.bytes_out}
-
-    def language(self):
-        """The server's subtitle language (its /health), cached a minute; None when unknown."""
-        with self.lock:
-            if time.time() - self.language_at < 60:
-                return self.language_code
-        try:
-            language = json.loads(request(SHISUKO_URL, "GET", "/health", timeout=3)[1]).get("language")
-        except (UpstreamError, ValueError):
-            language = None
-        with self.lock:
-            self.language_code, self.language_at = language, time.time()
-        return language
-
-    def info(self) -> dict:
-        card = self.card()
-        return {"ok": True, "mode": self.args.mode, "language": self.language(),
-                "card": {"deck": card["deck"], "note_model": card["note_model"]} if card else None,
-                "watch_history": self.watch.mode}
+    # ---- the YouTube watch history
 
     def watched(self, report: dict) -> bool:
         """A checked /api/watched report: held for YouTube when the video streamed through the
@@ -1105,26 +1535,6 @@ class Services:
                     report[param] = itag
             return self.watch.report(report, video.tracking, waiting=self.hls.tracking_pending(video))
 
-    def card_info(self) -> dict:
-        return {"ok": True, "card": self.card(), "saved": self.state.card(),
-                "overrides": sorted(self.card_file or {}), "override_file": str(self.args.config),
-                "sources": PORTAL_SOURCES, "markers": YOMITAN_MARKERS, "defaults": CARD_DEFAULTS}
-
-    def save_card(self, body: dict) -> dict:
-        """The setup made in the page. The note type's own field order decides the first field."""
-        wanted = {k: body[k] for k in ("deck", "note_model", "fields", "tags", "default_gloss_dictionary") if k in body}
-        card = validate_card(wanted)
-        names = anki("modelFieldNames", timeout=8, modelName=card["note_model"])
-        unknown = [f for f in card["fields"] if f not in names]
-        if unknown:
-            raise UpstreamError(f"{card['note_model']} has no field {unknown[0]!r}", 400)
-        card["fields"] = {name: card["fields"].get(name, "") for name in names}
-        card["first_field"] = names[0]
-        card = validate_card({k: v for k, v in card.items() if k != "sentence_field"})
-        self.state.set_card(card)
-        log.info("card set up: deck %s, note type %s", card["deck"], card["note_model"])
-        return self.card_info()
-
 def cookies_browser():
     """The browser whose YouTube cookies the Shisu-ko server sends, from its config.json."""
     try:
@@ -1134,58 +1544,6 @@ def cookies_browser():
     if isinstance(chosen, str) and chosen.strip() and chosen.strip().lower() != "none":
         return chosen.strip().lower()
     return None
-
-
-# ---------------------------------------------------------------- pictures, with PyAV
-
-
-def encode_jpeg(frame) -> bytes:
-    """One decoded video frame as a JPEG, with PyAV's own MJPEG encoder (no Pillow, no ffmpeg)."""
-    import av
-
-    codec = av.CodecContext.create("mjpeg", "w")
-    codec.width, codec.height = frame.width, frame.height
-    codec.pix_fmt = "yuvj420p"
-    codec.time_base = frame.time_base or 1
-    codec.options = {"qscale": "3"}
-    image = frame.reformat(format="yuvj420p")
-    data = b"".join(bytes(p) for p in codec.encode(image)) + b"".join(bytes(p) for p in codec.encode(None))
-    if not data.startswith(b"\xff\xd8"):
-        raise UpstreamError("the frame did not encode as a JPEG", 502)
-    return data
-
-
-def frame_jpeg(source, t: float, relative: bool) -> bytes:
-    """A JPEG of the first frame at time t of `source` (the bytes of a segment, or a URL).
-
-    `relative`: t counts from the source's first frame (an HLS segment, whose timestamps continue
-    the whole stream's); else t is the stream's own time, reached with a seek (a whole video).
-    """
-    try:
-        import av
-    except ImportError:
-        raise UpstreamError("PyAV is not installed in this Python, so no picture", 503) from None
-    try:
-        container = av.open(io.BytesIO(source) if isinstance(source, bytes) else source, timeout=30)
-    except av.error.FFmpegError as exc:
-        raise UpstreamError(f"the video could not be opened ({exc})", 502) from None
-    with container:
-        stream = container.streams.video[0]
-        base = stream.time_base
-        if not relative and t > 1:
-            container.seek(int(t / base), stream=stream)
-        first = last = None
-        for frame in container.decode(stream):
-            if frame.pts is None:
-                continue
-            at = float(frame.pts * base)
-            first = at if first is None else first
-            last = frame
-            if at >= (first + t if relative else t) - 0.001:
-                return encode_jpeg(frame)
-        if last is not None:
-            return encode_jpeg(last)
-    raise UpstreamError("no video frame at that time", 502)
 
 
 # ---------------------------------------------------------------- video: an HLS proxy
@@ -1632,18 +1990,6 @@ class HlsProxy:
                         self.segment(video, key, i)
             except Exception as exc:  # noqa: BLE001 - warming is a bonus; playback fetches on its own
                 log.info("[%s] warming %s failed: %s", video.video_id, key, exc)
-
-    def frame(self, video_id: str, t: float) -> bytes:
-        """A JPEG of time t from the highest variant, cut from the very segment the player shows."""
-        with self.lock:
-            video = self.videos.get(video_id)
-        if video is None or video.master is None:
-            raise UpstreamError("stream not resolved", 404)
-        key = max(video.heights, key=video.heights.get)
-        durations = self.media_playlist(video, key)[2]
-        index, offset = segment_at(durations, t)
-        return frame_jpeg(self.segment(video, key, index), offset, relative=True)
-
 
 # ---------------------------------------------------------------- the viewer's YouTube watch history
 #
@@ -2184,16 +2530,20 @@ class PortalState:
             if self.load()["positions"].pop(video_id, None) is not None:
                 self.save()
 
-    # ---- the card setup made in the page
+    # ---- the mining choice made in the page: {template, default_gloss_dictionary}. A `card` left
+    # from before JuraCore (a note the portal wrote itself) is never read.
 
-    def card(self):
+    def mining(self) -> dict:
         with self.lock:
-            card = self.load().get("card")
-        return dict(card) if isinstance(card, dict) else None
+            saved = self.load().get("mining")
+        try:
+            return validate_mining(saved, partial=True) if isinstance(saved, dict) else {}
+        except ValueError:
+            return {}
 
-    def set_card(self, card: dict) -> None:
+    def set_mining(self, mining: dict) -> None:
         with self.lock:
-            self.load()["card"] = card
+            self.load()["mining"] = mining
             self.save()
 
     # ---- paired devices (lan mode): only a hash of each device's token is kept
@@ -2402,15 +2752,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(200, self.services.info())
             if path == "/api/card":
                 return self.json(200, self.services.card_info())
-            if path == "/api/anki/options":
-                return self.json(200, {"ok": True, "decks": sorted(anki("deckNames", timeout=8)),
-                                       "models": sorted(anki("modelNames", timeout=8))})
-            if path == "/api/anki/fields":
-                model = (query.get("model") or [""])[0]
-                if not model or len(model) > 200:
-                    return self.json(400, {"ok": False, "error": "model please"})
-                names = anki("modelFieldNames", timeout=8, modelName=model)
-                return self.json(200, {"ok": True, "fields": names, "guess": guess_fields(names)})
             if path == "/api/devices":
                 current = self.services.state.device_for(self.device_token())
                 return self.json(200, {"ok": True, "mode": self.services.args.mode, "devices": [
@@ -2438,12 +2779,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(200, {"ok": True, "position": self.services.positions.get(video_id)})
             if path == "/api/positions":
                 return self.json(200, {"ok": True, "videos": self.services.positions.all()})
-            if path == "/api/clip":
-                video_id = (query.get("video_id") or [""])[0]
-                start, end = float(query["start"][0]), float(query["end"][0])
-                if not valid_video_id(video_id) or not (0 <= start < end) or end - start > MAX_CLIP_SECONDS:
-                    return self.json(400, {"ok": False, "error": "bad clip request"})
-                return self.answer(200, self.services.clip(video_id, start, end), "audio/mpeg")
             if path == "/api/audio":
                 term = (query.get("term") or [""])[0]
                 reading = (query.get("reading") or [""])[0]
@@ -2454,6 +2789,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json(404, {"ok": False, "error": "no audio for this word"})
                 return self.answer(200, base64.b64decode(media["content"]), media.get("mediaType") or "audio/mpeg")
             return self.static(path)
+        except CoreError as exc:
+            return self.json(*core_failure(exc, self.services.core))
         except UpstreamError as exc:
             return self.json(exc.status, {"ok": False, "error": str(exc)})
         except (KeyError, ValueError) as exc:
@@ -2554,6 +2891,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(200, {"ok": True, "forgotten": self.services.state.forget(device_id)})
             if path == "/api/sync":
                 return self.json(200, self.services.sync(body))
+            if path == "/api/session/close":
+                viewer, video_id = body.get("viewer"), body.get("video_id")
+                if not (isinstance(viewer, str) and VIEWER_RE.match(viewer)) or not valid_video_id(video_id):
+                    return self.json(400, {"ok": False, "error": "viewer and video_id please"})
+                self.services.leave(viewer, video_id)
+                return self.json(200, {"ok": True})
+            if path == "/api/juracore/ask":
+                self.services.core.ask_again()
+                return self.json(200, {"ok": True, "core": self.services.core.public()})
             if path == "/api/tokenize":
                 texts = body.get("texts")
                 if (not isinstance(texts, list) or not texts or len(texts) > TOKENIZE_BATCH
@@ -2612,14 +2958,33 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json(400, {"ok": False, "error": "term: 1-40 characters"})
                 return self.json(200, {"ok": True, "in_deck": self.services.in_deck(term)})
             if path == "/api/mine":
-                result = self.services.mine(body)
-                return self.json(200 if result.get("ok") else 409, result)
+                return self.json(*self.services.mine(body))
             return self.json(404, {"ok": False, "error": "not found"})
+        except CoreError as exc:
+            return self.json(*core_failure(exc, self.services.core))
         except UpstreamError as exc:
             return self.json(exc.status, {"ok": False, "error": str(exc)})
         except (KeyError, TypeError, ValueError) as exc:
             log.exception("bad request on %s", path)
             return self.json(400, {"ok": False, "error": f"bad request: {exc}"})
+
+
+def core_failure(exc: CoreError, core: Core) -> tuple[int, dict]:
+    """What the page gets when JuraCore refused or could not be asked: the reason, and flags the
+    page acts on (`access`: the portal waits for access; `stale`: fetch the lines again; `missing`:
+    a capability or scope JuraCore does not give)."""
+    body = {"ok": False, "error": str(exc), "code": exc.code}
+    if exc.code in ("offline", "unauthorized"):
+        return 503, {**body, "access": core.public()["state"], "error": CORE_WAITING.get(core.state) or str(exc)}
+    if exc.code in ("not_implemented", "scope_denied"):
+        return 501, {**body, "missing": exc.details.get("capability") or exc.details.get("scope")}
+    if exc.code == "stale_cue":
+        return 409, {**body, "stale": True}
+    if exc.code == "anki_unavailable":
+        return 503, {**body, "anki_down": True}
+    if exc.status >= 500 or exc.code == "rate_limited":
+        return 502, body
+    return 422, body  # JuraCore's verdict on the request (a bad field, a template Anki lacks)
 
 
 def serve(address: str, port: int) -> None:
@@ -2707,7 +3072,7 @@ def service_address(value: str, default: tuple[str, int]) -> tuple[str, int]:
 
 
 def main(argv=None) -> int:
-    global SHISUKO_URL, YOMITAN_URL, ANKI_URL
+    global CORE_URL, YOMITAN_URL
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--mode", choices=("local", "lan", "tailscale"), default=os.environ.get("PORTAL_MODE") or "local",
                         help="who may use the portal: this machine only (default); devices on the local network "
@@ -2722,10 +3087,10 @@ def main(argv=None) -> int:
                              "this machine's host and Tailscale names are always allowed)")
     parser.add_argument("--forget-devices", action="store_true", help="revoke every paired device, then exit")
     parser.add_argument("--config", type=Path, default=CONFIG_PATH,
-                        help=f"card settings that override the page's (default {CONFIG_PATH}, optional)")
-    parser.add_argument("--server", default="127.0.0.1:8790", help="the Shisu-ko server (host:port)")
+                        help=f"mining settings that override the page's (default {CONFIG_PATH}, optional)")
+    parser.add_argument("--core", type=core_address, default=CORE_URL,
+                        help="JuraCore on this computer (host:port, default 127.0.0.1:8780)")
     parser.add_argument("--yomitan", default="127.0.0.1:19633", help="the Yomitan API (host:port)")
-    parser.add_argument("--anki", default="127.0.0.1:8765", help="AnkiConnect (host:port)")
     parser.add_argument("--watch-history", choices=("on", "off"), default="off",
                         help="report what you watch in the portal's own player to your YouTube history, "
                              "with the server's YouTube cookies (default off)")
@@ -2738,9 +3103,8 @@ def main(argv=None) -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
-    SHISUKO_URL = service_address(args.server, SHISUKO_URL)
+    CORE_URL = args.core
     YOMITAN_URL = service_address(args.yomitan, YOMITAN_URL)
-    ANKI_URL = service_address(args.anki, ANKI_URL)
 
     services = Services(args)
     if args.forget_devices:
@@ -2767,14 +3131,15 @@ def main(argv=None) -> int:
         log.error("%s", problem)
         return 2
     try:
-        services.card_file = read_card_file(args.config)
+        services.mining_file = read_mining_file(args.config)
     except (OSError, ValueError) as exc:
         log.error("%s: %s", args.config, exc)
         return 2
-    card = services.card()
-    log.info("card: %s", f"deck {card['deck']}, note type {card['note_model']}" if card else "not set up yet (the page asks)")
-    if services.card_file:
-        log.info("%s overrides: %s", args.config, ", ".join(sorted(services.card_file)))
+    template = services.mining().get("template")
+    log.info("card: %s", f"JuraCore's card template {template!r}" if template else "no card template yet (the page asks)")
+    if services.mining_file:
+        log.info("%s overrides: %s", args.config, ", ".join(sorted(services.mining_file)))
+    threading.Thread(target=services.core.run, daemon=True, name="juracore-access").start()
     watch_note = watch_history_state(args.watch_history)[1]
     if watch_note:
         (log.info if services.watch.mode == "on" else log.warning)("%s", watch_note)

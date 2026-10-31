@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Starts the phone portal (portal/portal.py) with the server's Python environment, which has
-# yt-dlp and PyAV. Arguments are passed through, e.g.
+# yt-dlp. The portal talks to JuraCore on 127.0.0.1:8780. Arguments are passed through, e.g.
 #   ./portal.sh                  this computer only (http://127.0.0.1:8791/)
 #   ./portal.sh --mode lan       phones and tablets on the local network, once paired
 #   ./portal.sh --mode tailscale your own devices on your tailnet
