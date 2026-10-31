@@ -21,6 +21,23 @@ const plain = (value) => JSON.parse(JSON.stringify(value));
 
 const NOW = 1_000_000;
 
+// The result every test cue belongs to, as JuraCore names a result.
+const R = "youtube_abcdef1234.0123456789abcdef";
+// Cues as a sync's `add` carries them: a bare literal gets the test result.
+const withResult = (list) => list.map((c) => (c && typeof c === "object" && !("result" in c) ? { result: R, ...c } : c));
+function merge(api, list) {
+  api.mergeCues(withResult(list));
+}
+// The cue JuraCore calls `rid` within R, or null; the page's own ids are its business.
+function byRid(api, rid, result = R) {
+  return api.state.cues.find((c) => c.rid === Number(rid) && c.result === result) || null;
+}
+// The transcript line of that cue.
+function lineOf(api, rid) {
+  const cue = byRid(api, rid);
+  return cue ? api.state.lineById.get(cue.id) : undefined;
+}
+
 // A paused viewer on a video the server has fully transcribed around the playhead.
 function idle(patch) {
   return Object.assign(
@@ -101,46 +118,46 @@ test("coveredEnd returns the end of the range holding the playhead, else null", 
 
 test("mergeCues indexes cues by id, ignores repeats and keeps them in order", () => {
   const { api } = loadContent();
-  api.mergeCues([
+  merge(api, [
     { id: 0, start: 0, end: 1, text: "いち" },
     { id: 1, start: 1, end: 2, text: "に" },
   ]);
-  api.mergeCues([
+  merge(api, [
     { id: 1, start: 1, end: 2, text: "に" }, // already known
     { id: 2, start: 2, end: 3, text: "さん" },
   ]);
-  assert.deepEqual(plain(api.state.cues.map((c) => c.id)), [0, 1, 2]);
-  assert.equal(api.cueById(2).text, "さん");
-  assert.equal(api.cueById(0).text, "いち"); // id 0 is a real cue, not "no cue"
-  assert.equal(api.cueById(99), null);
+  assert.deepEqual(plain(api.state.cues.map((c) => c.rid)), [0, 1, 2]);
+  assert.equal(byRid(api, 2).text, "さん");
+  assert.equal(byRid(api, 0).text, "いち"); // id 0 is a real cue, not "no cue"
+  assert.equal(byRid(api, 99), null);
 });
 
 test("mergeCues sorts a cue that arrives out of order", () => {
   const { api } = loadContent();
-  api.mergeCues([{ id: 0, start: 10, end: 11, text: "あと" }]);
-  api.mergeCues([{ id: 1, start: 2, end: 3, text: "さき" }]);
+  merge(api, [{ id: 0, start: 10, end: 11, text: "あと" }]);
+  merge(api, [{ id: 1, start: 2, end: 3, text: "さき" }]);
   assert.deepEqual(plain(api.state.cues.map((c) => c.start)), [2, 10]);
 });
 
 test("mergeCues drops a cue whose times are not finite, or run backwards", () => {
   const { api } = loadContent();
   // JSON.parse turns 1e999 into Infinity; only a broken or hostile server sends it.
-  api.mergeCues(JSON.parse('[{"id":0,"start":0,"end":1e999,"text":"ends never"},{"id":1,"start":1e999,"end":1e999,"text":"seeks nowhere"},{"id":2,"start":-1e999,"end":2,"text":"before time"},{"id":3,"start":5,"end":4,"text":"backwards"},{"id":4,"start":5,"end":6,"text":"fine"},{"id":5,"start":7,"end":7,"text":"empty span"}]'));
-  assert.deepEqual(plain(api.state.cues.map((c) => c.id)), [4, 5]);
+  merge(api, JSON.parse('[{"id":0,"start":0,"end":1e999,"text":"ends never"},{"id":1,"start":1e999,"end":1e999,"text":"seeks nowhere"},{"id":2,"start":-1e999,"end":2,"text":"before time"},{"id":3,"start":5,"end":4,"text":"backwards"},{"id":4,"start":5,"end":6,"text":"fine"},{"id":5,"start":7,"end":7,"text":"empty span"}]'));
+  assert.deepEqual(plain(api.state.cues.map((c) => c.rid)), [4, 5]);
   assert.equal(api.findActiveCue(1e6), null);
   assert.equal(api.jumpTarget(api.state.cues, 6, 1), 6.85);
 });
 
 test("findActiveCue picks the cue at the playhead and lingers past the last one", () => {
   const { api } = loadContent();
-  api.mergeCues([
+  merge(api, [
     { id: 0, start: 0, end: 2, text: "いち" },
     { id: 1, start: 5, end: 7, text: "に" },
   ]);
-  assert.equal(api.findActiveCue(1).id, 0);
-  assert.equal(api.findActiveCue(6).id, 1);
+  assert.equal(api.findActiveCue(1).rid, 0);
+  assert.equal(api.findActiveCue(6).rid, 1);
   assert.equal(api.findActiveCue(4), null); // the blank between them is long enough to be a blank
-  assert.equal(api.findActiveCue(7.2).id, 1); // lingerSeconds keeps the last cue up for a moment
+  assert.equal(api.findActiveCue(7.2).rid, 1); // lingerSeconds keeps the last cue up for a moment
   assert.equal(api.findActiveCue(9), null);
 });
 
@@ -288,7 +305,7 @@ function arrowKey(key) {
 
 test("the master switch also silences the arrow keys", () => {
   const { api } = loadContent();
-  api.mergeCues([{ id: 0, start: 0, end: 2, text: "いち" }, { id: 1, start: 5, end: 7, text: "に" }]);
+  merge(api, [{ id: 0, start: 0, end: 2, text: "いち" }, { id: 1, start: 5, end: 7, text: "に" }]);
   api.state.videoId = "abcdef1234";
   api.state.covered = [[0, 30]];
   api.state.video = { currentTime: 0, paused: true };
@@ -314,7 +331,7 @@ test("Left with no cues, or off a watch page, leaves YouTube's five second seek 
     assert.equal(api.state.video.currentTime, 300, status); // used to restart the video
   }
   // Cues far behind an untranscribed stretch: not the previous line either.
-  api.mergeCues([{ id: 0, start: 100, end: 102, text: "いち" }]);
+  merge(api, [{ id: 0, start: 100, end: 102, text: "いち" }]);
   api.state.covered = [[90, 130]];
   const far = arrowKey("ArrowLeft");
   api.onKeyDown(far);
@@ -355,118 +372,184 @@ test("modelForSync sends the trimmed model name and nothing for the server defau
   assert.equal(api.modelForSync(null), "");
 });
 
-// A sync round trip against a fake server answer; the sandbox has no player or overlay, so only
-// the request body and the state matter here.
+// A v1 SyncResponse (api/openapi.yaml), every field at a quiet default: `cues` is the cue set's
+// `add`, `full`, `cursor`, `drop` and `remove` the rest of it; anything else goes on the answer.
+function v1(patch = {}) {
+  const { cues, full = false, cursor = 1, drop = [], remove = [], ...rest } = patch;
+  return {
+    session: `s_${"1".repeat(32)}`, status: "ready", error: null, source: { title: null, duration: 3600, live: false },
+    language: { heard: null, paused: false }, busy: false, results: { [R]: { model: "large-v3", weights: "w1", revision: 1, language: "ja" } },
+    cues: { cursor, full, drop_results: drop, remove, add: withResult(cues || []) },
+    coverage: [], failed: [], speech: [], notices: [],
+    ...rest,
+  };
+}
+
+const syncsIn = (sent) => sent.filter((m) => m.type === "syncTab");
+
+// A sync round trip against a fake answer from the background; the sandbox has no player or
+// overlay, so only the request body and the state matter here. `answer` is the background's whole
+// reply when it has `ok`, else the SyncResponse it carries.
 async function syncWith(answer, model) {
   const loaded = loadContent();
   const { api, sandbox, sent } = loaded;
+  await settled(); // the settings loaded at start, so they do not land in the middle of this sync
   sandbox.browser.runtime.sendMessage = async (msg) => {
     sent.push(msg);
-    return msg.path === "/sync" ? { ok: true, data: answer } : { ok: true };
+    if (msg.type !== "syncTab") return { ok: true };
+    return answer && "ok" in answer ? answer : { ok: true, data: answer };
   };
   api.state.videoId = "abcdef1234";
   api.state.video = { currentTime: 12, paused: true };
   api.state.settings.model = model;
   await api.sync();
-  return { api, body: sent.find((m) => m.path === "/sync").body };
+  return { api, body: syncsIn(sent)[0].body };
 }
 
-test("sync asks the server for the model in the settings, trimmed, or for its default", async () => {
-  assert.equal((await syncWith({ status: "ready" }, " large-v3-turbo ")).body.model, "large-v3-turbo");
-  assert.equal((await syncWith({ status: "ready" }, "")).body.model, "");
+test("sync asks for the model in the settings, trimmed, or for JuraCore's default", async () => {
+  assert.equal((await syncWith(v1(), " large-v3-turbo ")).body.model, "large-v3-turbo");
+  assert.equal((await syncWith(v1(), "")).body.model, "");
 });
 
-test("sync remembers what the server is loading and what it refused, and forgets both again", async () => {
-  const loading = await syncWith({ status: "ready", session: "s1", model_loading: "medium", model_error: null }, "medium");
-  assert.equal(loading.api.state.modelLoading, "medium");
-  assert.equal(loading.api.state.modelError, null);
-  const refused = await syncWith({ status: "ready", session: "s1", model_loading: null, model_error: "not a model name" }, "../x");
-  assert.equal(refused.api.state.modelLoading, null);
-  assert.equal(refused.api.state.modelError, "not a model name");
-  const older = await syncWith({ status: "ready", session: "s1" }, ""); // a server from before the setting
-  assert.equal(older.api.state.modelLoading, null);
-  assert.equal(older.api.state.modelError, null);
+test("a sync body carries the video, the playhead, the cursor, the model and the registration, and nothing of the old protocol", async () => {
+  const { body } = await syncWith(v1(), "");
+  assert.deepEqual(Object.keys(body).sort(), ["anki", "cursor", "model", "paused", "playhead", "video_id"]);
+  assert.equal(body.video_id, "abcdef1234");
+  assert.equal(body.playhead, 12);
+  assert.equal(body.cursor, null);
+  assert.equal(body.paused, true);
 });
 
-// A sequence of /sync answers, each handed out once; the request bodies are kept for inspection.
-// Every other message still goes to the loader's stub, which records it in `sent`. An answer with
-// `ok: false` is one of the background's own refusals (a 4xx/5xx as apiRequest passes it on, or
-// unreachable) and goes out as it is; anything else is the server's data.
+test("sync takes the model's verdict from the background and from JuraCore's notices, and forgets it again", async () => {
+  const refused = await syncWith({ ok: false, modelError: "unknown model no-such", error: "unknown model no-such" }, "no-such");
+  assert.equal(refused.api.state.modelError, "unknown model no-such");
+  assert.equal(refused.api.state.offline, false);
+  assert.equal(refused.api.state.serverStatus, "error");
+  // None of the accepted models served: an error under the model's name.
+  const none = await syncWith(v1({ notices: [{ code: "capacity_conflict", requested: "large-v3", actual: null, message: "large-v3 cannot load beside the default" }] }), "large-v3");
+  assert.equal(none.api.state.modelError, "large-v3 cannot load beside the default");
+  assert.equal(none.api.state.modelNotice, null);
+  // Another accepted model served instead: a notice, not an error.
+  const other = await syncWith(v1({ notices: [{ code: "deadline", requested: "large-v3", actual: "large-v3-turbo", message: "large-v3-turbo served instead" }] }), "large-v3");
+  assert.equal(other.api.state.modelError, null);
+  assert.equal(other.api.state.modelNotice, "large-v3-turbo served instead");
+  // A notice about another model is not this one's.
+  const elsewhere = await syncWith(v1({ notices: [{ code: "deadline", requested: "small", actual: null, message: "x" }] }), "large-v3");
+  assert.equal(elsewhere.api.state.modelError, null);
+  const clean = await syncWith(v1(), "");
+  assert.equal(clean.api.state.modelError, null);
+  assert.equal(clean.api.state.modelNotice, null);
+});
+
+// A sequence of answers from the background to the tab's syncs, each handed out once; the request
+// bodies are kept for inspection. Every other message still goes to the loader's stub, which
+// records it in `sent`. An answer with `ok` is the background's whole reply (a refusal, standby,
+// or one with extras such as `ankiError`); anything else is the SyncResponse it carries.
 function serverAnswering(sandbox, answers) {
   const bodies = [];
   const other = sandbox.browser.runtime.sendMessage;
   sandbox.browser.runtime.sendMessage = async (msg) => {
-    if (msg.path !== "/sync") return other(msg);
+    if (msg.type !== "syncTab") return other(msg);
     bodies.push(msg.body);
-    if (!answers.length) throw new Error("the fake server ran out of answers");
+    if (!answers.length) throw new Error("the fake background ran out of answers");
     const answer = answers.shift();
-    return answer && answer.ok === false ? answer : { ok: true, data: answer };
+    return answer && "ok" in answer ? answer : { ok: true, data: answer };
   };
   return bodies;
 }
 
-const cue = (id, text) => ({ id, start: id * 2, end: id * 2 + 1.5, text, seg: id });
+const cue = (id, text) => ({ id, start: id * 2, end: id * 2 + 1.5, text });
+const span = (start, end) => ({ span: [start, end], result: R, model: "large-v3" });
 
 // content.js looks for the player once its settings have loaded, a few microtasks after loadContent();
 // a fake video installed before that is let go of again as not on the page. Wait that out first.
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 
-test("sync starts over on a new session token, so the new session's cue ids never meet the old ones", async () => {
-  const { api, sandbox, sent } = loadContent();
+test("sync sends the cursor of the last answer applied, and a full set replaces everything held", async () => {
+  const { api, sandbox } = loadContent();
   await settled();
   const bodies = serverAnswering(sandbox, [
-    { status: "ready", session: "a", cues: [cue(0, "旧一"), cue(1, "旧二"), cue(2, "旧三")], next: 3, covered: [[0, 30]] },
-    // The model switch: a fresh session whose ids begin at 0 again, answered for the old `since`.
-    { status: "pending", session: "b", model_loading: "large-v3", cues: [], next: 3 },
-    { status: "ready", session: "b", cues: [cue(0, "新一"), cue(1, "新二"), cue(2, "新三"), cue(3, "新四")], next: 4, covered: [[0, 40]] },
+    v1({ full: true, cursor: 3, cues: [cue(0, "旧一"), cue(1, "旧二"), cue(2, "旧三")], coverage: [span(0, 30)] }),
+    v1({ cursor: 4, cues: [cue(3, "旧四")], coverage: [span(0, 40)] }),
+    // A new session (a model switch, JuraCore lost the old one): the whole set again.
+    v1({ full: true, cursor: 1, cues: [cue(0, "新一"), cue(1, "新二")], coverage: [span(0, 20)] }),
   ]);
   api.state.videoId = "abcdef1234";
   api.state.video = { currentTime: 0.5, paused: true };
   await api.sync();
-  assert.equal(bodies[0].since, 0);
-  assert.equal(api.cueById(0).text, "旧一");
-  api.state.activeCueId = 2;
+  assert.equal(bodies[0].cursor, null);
+  assert.equal(byRid(api, 0).text, "旧一");
+  assert.equal(api.state.cursor, 3);
+  api.state.activeCueId = byRid(api, 2).id;
 
   await api.sync();
-  assert.equal(bodies[1].since, 3);
-  assert.equal(api.state.serverSession, "b");
-  assert.deepEqual(plain(api.state.cues), []);
-  assert.equal(api.cueById(0), null); // the old text is gone with the old ids
-  assert.equal(api.state.cueById.size, 0);
-  assert.equal(api.state.since, 0);
-  assert.deepEqual(plain(api.state.covered), []);
+  assert.equal(bodies[1].cursor, 3);
+  assert.deepEqual(plain(api.state.cues.map((c) => c.text)), ["旧一", "旧二", "旧三", "旧四"]);
+  assert.equal(api.state.cursor, 4);
+  const oldIds = api.state.cues.map((c) => c.id);
+
+  await api.sync();
+  assert.equal(bodies[2].cursor, 4);
+  assert.deepEqual(plain(api.state.cues.map((c) => c.text)), ["新一", "新二"]);
+  assert.equal(api.state.cueById.size, 2);
   assert.equal(api.state.activeCueId, null);
-  assert.equal(api.state.modelLoading, "large-v3");
-  assert.equal(api.state.serverStatus, "pending");
-
-  await api.sync();
-  assert.equal(bodies[2].since, 0);
-  assert.deepEqual(plain(api.state.cues.map((c) => c.text)), ["新一", "新二", "新三", "新四"]);
-  assert.equal(api.cueById(0).text, "新一");
+  // Never the same page id for a new cue: nothing keyed by an old one answers for it.
+  for (const c of api.state.cues) assert.ok(!oldIds.includes(c.id));
   assert.equal(api.findActiveCue(0.5).text, "新一");
-  assert.equal(api.findActiveCue(6.5).text, "新四");
-  assert.equal(api.state.since, 4);
+  assert.deepEqual(plain(api.state.covered), [[0, 20]]);
+  assert.equal(api.state.cursor, 1);
 });
 
-test("a changed model name drops the old name's verdict and asks the server at once", () => {
+test("a diff drops the results whose revision moved and removes the cues another result covers", async () => {
+  const { api, sandbox } = loadContent();
+  await settled();
+  const B = "youtube_abcdef1234.fedcba9876543210";
+  serverAnswering(sandbox, [
+    v1({ full: true, cursor: 1, cues: [cue(0, "一"), cue(1, "二"), cue(2, "三"), { result: B, id: 0, start: 20, end: 21, text: "別" }] }),
+    v1({ cursor: 2, remove: [{ result: R, id: 1 }] }),
+    v1({ cursor: 3, drop: [R], cues: [{ result: B, id: 1, start: 0, end: 1, text: "改" }] }),
+  ]);
+  api.state.videoId = "abcdef1234";
+  api.state.video = { currentTime: 0.5, paused: true };
+  await api.sync();
+  assert.equal(api.state.cues.length, 4);
+  // The same id in two results is two cues.
+  assert.equal(byRid(api, 0).text, "一");
+  assert.equal(byRid(api, 0, B).text, "別");
+  await api.sync();
+  assert.deepEqual(plain(api.state.cues.map((c) => c.text)), ["一", "三", "別"]);
+  await api.sync();
+  assert.deepEqual(plain(api.state.cues.map((c) => c.text)), ["改", "別"]);
+  assert.equal(api.state.cueKeys.size, 2);
+  assert.equal(api.state.cursor, 3);
+});
+
+test("coveredSpans joins spans that touch, whichever result serves them, and drops what is no span", () => {
+  const { api } = loadContent();
+  assert.deepEqual(plain(api.coveredSpans([span(40, 80), span(0, 40), { span: [100, 120], result: "x", model: "m" }, { span: [5, 1] }, { span: ["a", 2] }, null])), [[0, 80], [100, 120]]);
+  assert.deepEqual(plain(api.coveredSpans(undefined)), []);
+  assert.deepEqual(plain(api.coveredSpans([span(0, 10), span(10.03, 20)])), [[0, 20]]);
+});
+
+test("a changed model name drops the old name's verdict and asks at once", () => {
   const { api, sent, onSettingsChanged } = loadContent();
   api.state.videoId = "abcdef1234";
   api.state.video = { currentTime: 12, paused: true };
   api.state.settings.model = "nope/../x";
   api.state.modelError = "not a model name";
-  api.state.modelLoading = "medium";
-  const syncs = () => sent.filter((m) => m.path === "/sync");
+  api.state.modelNotice = "small served instead";
+  const syncs = () => syncsIn(sent);
 
   onSettingsChanged({ settings: { newValue: { model: "nope/../x", showStatus: false } } }, "local");
   assert.equal(api.state.modelError, "not a model name"); // another setting: the verdict stands
-  assert.equal(api.state.modelLoading, "medium");
+  assert.equal(api.state.modelNotice, "small served instead");
   assert.equal(api.state.settings.showStatus, false);
   assert.equal(syncs().length, 0);
 
   onSettingsChanged({ settings: { newValue: { model: " large-v3 " } } }, "local");
   assert.equal(api.state.settings.model, " large-v3 ");
   assert.equal(api.state.modelError, null);
-  assert.equal(api.state.modelLoading, null);
+  assert.equal(api.state.modelNotice, null);
   assert.equal(syncs().length, 1);
   assert.equal(syncs()[0].body.model, "large-v3");
 
@@ -480,45 +563,92 @@ test("a model changed while a request is out: that answer's verdict is left out 
   const bodies = [];
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
+  const refusal = { code: "capacity_conflict", requested: "x", actual: null, message: "cannot load x" };
   sandbox.browser.runtime.sendMessage = async (msg) => {
-    if (msg.path !== "/sync") return { ok: true };
+    if (msg.type !== "syncTab") return { ok: true };
     bodies.push(msg.body);
     if (bodies.length === 1) {
       await gate; // the first request stays out until the test lets it back
-      return { ok: true, data: { status: "ready", session: "s1", model_loading: null, model_error: "not a model name", next: 3 } };
+      return { ok: true, data: v1({ cursor: 3, notices: [refusal] }) };
     }
-    return { ok: true, data: { status: "ready", session: "s1", model_loading: "large-v3", model_error: null, next: 3 } };
+    return { ok: true, data: v1({ cursor: 4, notices: [{ ...refusal, requested: "large-v3", message: "cannot load large-v3" }] }) };
   };
   api.state.videoId = "abcdef1234";
   api.state.video = { currentTime: 12, paused: true };
-  api.state.settings.model = "../x";
+  api.state.settings.model = "x";
   const first = api.sync();
   assert.equal(bodies.length, 1);
-  assert.equal(bodies[0].model, "../x");
+  assert.equal(bodies[0].model, "x");
 
   onSettingsChanged({ settings: { newValue: { model: "large-v3" } } }, "local");
   assert.equal(bodies.length, 1); // in flight: nothing more went out
-  assert.equal(api.state.modelError, null);
   release();
   await first;
   assert.equal(api.state.modelError, null); // the old name's verdict, not put back
-  assert.equal(api.state.modelLoading, null);
-  assert.equal(api.state.since, 3); // the rest of the answer still counts
+  assert.equal(api.state.cursor, 3); // the rest of the answer still counts
   assert.equal(bodies.length, 2); // and the new name went out right after it
   assert.equal(bodies[1].model, "large-v3");
-  assert.equal(bodies[1].since, 3);
+  assert.equal(bodies[1].cursor, 3);
   await settled();
-  assert.equal(api.state.modelLoading, "large-v3");
+  assert.equal(api.state.modelError, "cannot load large-v3");
   assert.equal(bodies.length, 2);
+});
 
-  // Changed and changed back while a request is out: its answer is about the current name.
-  api.state.settings.model = "large-v3";
-  const third = api.sync();
-  onSettingsChanged({ settings: { newValue: { model: "small" } } }, "local");
-  onSettingsChanged({ settings: { newValue: { model: " large-v3 " } } }, "local");
-  await third;
-  assert.equal(api.state.modelLoading, "large-v3");
-  assert.equal(bodies.length, 3);
+test("a registration JuraCore refused is toasted once, and again only when the refusal changes", async () => {
+  const { api, sandbox } = loadContent();
+  await settled();
+  const toast = { textContent: "", className: "", classList: { add: () => {} } };
+  api.state.toastEl = toast;
+  const toasts = [];
+  Object.defineProperty(toast, "textContent", { set: (t) => toasts.push(t), get: () => toasts.at(-1) || "" });
+  serverAnswering(sandbox, [
+    { ok: true, data: v1(), ankiError: "fields.picture: not a field name" },
+    { ok: true, data: v1({ cursor: 2 }), ankiError: "fields.picture: not a field name" },
+    { ok: true, data: v1({ cursor: 3 }), ankiError: null },
+    { ok: true, data: v1({ cursor: 4 }), ankiError: "fields.picture: not a field name" },
+  ]);
+  api.state.videoId = "abcdef1234";
+  api.state.video = { currentTime: 1, paused: true };
+  for (let i = 0; i < 4; i++) await api.sync();
+  assert.deepEqual(toasts, ["JuraCore refused the Anki settings: fields.picture: not a field name", "JuraCore refused the Anki settings: fields.picture: not a field name"]);
+});
+
+test("a JuraCore without a transcription engine is said on the status line, even with progress messages off", async () => {
+  const { api } = await syncWith({ ok: true, data: v1(), noEngine: true }, "");
+  const el = statusElement();
+  api.state.statusEl = el;
+  api.state.settings.showStatus = false;
+  api.updateStatus();
+  assert.equal(el.textContent, "JuraCore has no transcription engine yet: no subtitles will come");
+  assert.ok(!el.classes.has("shisuko-status-error"));
+});
+
+test("what stands between the tab and JuraCore: waiting for access is no error, the rest are", async () => {
+  const pending = await syncWith({ ok: false, core: "access", access: { state: "pending" }, error: "JuraCore asks you to allow Shisu-ko" }, "");
+  assert.deepEqual(plain(pending.api.state.coreProblem), { text: "JuraCore asks you to allow Shisu-ko", error: false });
+  assert.equal(pending.api.state.offline, false);
+  const el = statusElement();
+  pending.api.state.statusEl = el;
+  pending.api.state.settings.showStatus = false;
+  pending.api.updateStatus();
+  assert.equal(el.textContent, "Shisu-ko: JuraCore asks you to allow Shisu-ko");
+  assert.ok(!el.classes.has("shisuko-status-error") && !el.classes.has("shisuko-hidden"));
+  for (const [core, access] of [["access", { state: "denied" }], ["incompatible", undefined], ["unsupported", undefined], ["scope", undefined]]) {
+    const { api } = await syncWith({ ok: false, core, access, error: `the ${core} line` }, "");
+    assert.deepEqual(plain(api.state.coreProblem), { text: `the ${core} line`, error: true }, core);
+    assert.deepEqual(plain(api.statusText({ enabled: true, videoId: "abcdef1234", coreProblem: api.state.coreProblem, showStatus: false })), { text: `Shisu-ko: the ${core} line`, isError: true });
+  }
+  // The next real answer clears it.
+  const { api, sandbox } = loadContent();
+  await settled();
+  serverAnswering(sandbox, [{ ok: false, core: "access", access: { state: "pending" }, error: "x" }, v1()]);
+  api.state.videoId = "abcdef1234";
+  api.state.video = { currentTime: 1, paused: true };
+  await api.sync();
+  assert.equal(api.state.serverStatus, "core");
+  await api.sync();
+  assert.equal(api.state.coreProblem, null);
+  assert.equal(api.state.serverStatus, "ready");
 });
 
 function statusElement() {
@@ -559,6 +689,8 @@ test("statusText and updateStatus show nothing with the status badge off, the re
     { modelError: "not a model name", model: "x" },
     { standby: true },
     { languagePaused: true, heard: "en" },
+    { coreProblem: { text: "JuraCore asks you to allow Shisu-ko", error: false } },
+    { noEngine: true },
     { status: "connecting" },
     { ahead: 105 },
   ]) {
@@ -571,7 +703,7 @@ test("statusText and updateStatus show nothing with the status badge off, the re
   api.state.videoId = "abcdef1234";
   api.state.offline = true;
   api.updateStatus();
-  assert.equal(el.textContent, "Shisu-ko server offline. Start it with server/run.cmd or docker/up.cmd");
+  assert.equal(el.textContent, "JuraCore is not running. Start it from the Shisu-ko popup, or install it");
   assert.ok(el.classes.has("shisuko-status-error") && !el.classes.has("shisuko-hidden"));
   api.state.settings.statusBadge = false;
   api.updateStatus();
@@ -581,7 +713,7 @@ test("statusText and updateStatus show nothing with the status badge off, the re
   assert.ok(!el.classes.has("shisuko-hidden"), "and back");
 });
 
-test("updateStatus shows a refused model even with progress messages off, and a load in progress", () => {
+test("updateStatus shows a refused model even with progress messages off; another model serving obeys the setting", () => {
   const { api } = loadContent();
   const el = statusElement();
   api.state.statusEl = el;
@@ -596,25 +728,25 @@ test("updateStatus shows a refused model even with progress messages off, and a 
   assert.ok(!el.classes.has("shisuko-hidden"));
 
   api.state.modelError = null;
-  api.state.modelLoading = "large-v3-turbo";
+  api.state.modelNotice = "large-v3-turbo served instead";
   api.updateStatus();
   assert.ok(el.classes.has("shisuko-hidden")); // a plain progress message obeys the setting
   api.state.settings.showStatus = true;
   api.updateStatus();
-  assert.equal(el.textContent, "Loading model large-v3-turbo… (a first use downloads it)");
+  assert.equal(el.textContent, "Shisu-ko: large-v3-turbo served instead");
   assert.ok(!el.classes.has("shisuko-status-error"));
 });
 
-// The audio fetch and the model load run on their own threads on the server: a members-only video
-// fails within seconds while a first large-v3 downloads for minutes, and both come in one answer.
-test("updateStatus keeps a failed session in front of a model load, even with progress messages off", () => {
+// The audio fetch fails within seconds while another model serves: the failure comes first.
+test("updateStatus keeps a failed session in front of a model notice and of a missing engine", () => {
   const { api } = loadContent();
   const el = statusElement();
   api.state.statusEl = el;
   api.state.videoId = "abcdef1234";
   api.state.serverStatus = "error";
   api.state.serverError = "This video is only available to members";
-  api.state.modelLoading = "large-v3";
+  api.state.modelNotice = "small served instead";
+  api.state.noEngine = true;
   api.state.settings.showStatus = false;
   api.updateStatus();
   assert.equal(el.textContent, "Shisu-ko: This video is only available to members");
@@ -625,13 +757,6 @@ test("updateStatus keeps a failed session in front of a model load, even with pr
   api.state.modelError = "no such model large-v3"; // the model's own verdict still comes first
   api.updateStatus();
   assert.equal(el.textContent, "Shisu-ko: model large-v3: no such model large-v3");
-
-  api.state.modelError = null;
-  api.state.serverStatus = "downloading"; // the retry: now the load is what transcription waits for
-  api.state.settings.showStatus = true;
-  api.updateStatus();
-  assert.equal(el.textContent, "Loading model large-v3… (a first use downloads it)");
-  assert.ok(!el.classes.has("shisuko-status-error"));
 });
 
 // ------------------------------------------------------------------ font family
@@ -827,20 +952,20 @@ test("renderText marks both with both colours on", () => {
 test("setSubtitle and transcriptLine draw their text through renderText", () => {
   const { api, sandbox } = withIndex({ cardStatus: true });
   subtitleBox(api, sandbox);
-  api.mergeCues([{ id: 0, start: 0, end: 2, text: LINE }]);
-  api.setSubtitle(api.cueById(0));
-  assert.equal(api.state.activeCueId, 0);
+  merge(api, [{ id: 0, start: 0, end: 2, text: LINE }]);
+  api.setSubtitle(byRid(api, 0));
+  assert.equal(api.state.activeCueId, byRid(api, 0).id);
   assert.ok(!api.state.subBox.classList.contains("shisuko-hidden"));
   assert.equal(nodes(api.state.subText)[1], "shisuko-word{status=learned}:日本語");
   assert.equal(api.state.subText.textContent, LINE);
 
-  const line = api.transcriptLine(api.cueById(0));
+  const line = api.transcriptLine(byRid(api, 0));
   assert.equal(line.className, "shisuko-line");
-  assert.equal(line.dataset.id, "0");
+  assert.equal(line.dataset.id, String(byRid(api, 0).id)); // the page's own id for the cue
   const text = line.childNodes[1];
   assert.equal(text.className, "shisuko-linetext");
   assert.deepEqual(nodes(text), ["これは", "shisuko-word{status=learned}:日本語", "の", "shisuko-word{status=new}:字幕", "です"]);
-  assert.equal(api.state.lineById.get(0), line);
+  assert.equal(lineOf(api, 0), line);
 
   api.setSubtitle(null);
   assert.equal(api.state.subText.textContent, "");
@@ -853,10 +978,10 @@ test("refreshWordMarks redraws the line on screen and, in a transcript that is u
   api.state.settings.showTranscript = true;
   const rebuilds = overlay(api, sandbox);
   const list = api.state.transcriptList;
-  api.mergeCues([{ id: 0, start: 0, end: 2, text: LINE }, { id: 1, start: 3, end: 4, text: "字幕" }, { id: 2, start: 5, end: 6, text: "はい" }]);
-  api.setSubtitle(api.cueById(0));
+  merge(api, [{ id: 0, start: 0, end: 2, text: LINE }, { id: 1, start: 3, end: 4, text: "字幕" }, { id: 2, start: 5, end: 6, text: "はい" }]);
+  api.setSubtitle(byRid(api, 0));
   assert.equal(rebuilds.count, 1);
-  const lines = [0, 1, 2].map((id) => api.state.lineById.get(id));
+  const lines = [0, 1, 2].map((id) => lineOf(api, id));
   const textOf = (i) => lines[i].childNodes[1];
   assert.deepEqual(nodes(api.state.subText), [LINE]); // no index yet
   assert.deepEqual(nodes(textOf(0)), [LINE]);
@@ -868,7 +993,7 @@ test("refreshWordMarks redraws the line on screen and, in a transcript that is u
   assert.equal(nodes(api.state.subText).length, 5);
   assert.equal(rebuilds.count, 1); // the lines stay: only their text is drawn again
   assert.equal(list.childNodes.length, 3);
-  for (const [i, line] of lines.entries()) assert.equal(api.state.lineById.get(i), line);
+  for (const [i, line] of lines.entries()) assert.equal(lineOf(api, i), line);
   assert.equal(api.state.activeLineEl, lines[0]);
   assert.equal(list.scrollTop, 123); // nothing re-centres the panel
   assert.equal(nodes(textOf(0)).length, 5);
@@ -893,22 +1018,22 @@ test("refreshWordMarks redraws the line on screen and, in a transcript that is u
   // Lines still pending (they came while the panel was hidden) go in first, drawn under the
   // index of now; the lines up keep their nodes: never a rebuild.
   api.state.settings.showTranscript = false;
-  api.mergeCues([{ id: 3, start: 7, end: 8, text: "字幕" }]);
+  merge(api, [{ id: 3, start: 7, end: 8, text: "字幕" }]);
   assert.equal(api.state.transcriptDirty, true);
   api.state.settings.showTranscript = true;
   api.refreshWordMarks();
   assert.equal(rebuilds.count, 1);
   assert.equal(api.state.transcriptDirty, false);
   assert.equal(list.childNodes.length, 4);
-  for (const [i, line] of lines.entries()) assert.equal(api.state.lineById.get(i), line);
-  assert.deepEqual(nodes(api.state.lineById.get(3).childNodes[1]), ["shisuko-word{status=learning}:字幕"]);
+  for (const [i, line] of lines.entries()) assert.equal(lineOf(api, i), line);
+  assert.deepEqual(nodes(lineOf(api, 3).childNodes[1]), ["shisuko-word{status=learning}:字幕"]);
   assert.equal(textOf(2).childNodes[0], drawn[2]);
 
   api.state.settings.showTranscript = false;
   setIndex(api, null);
   api.refreshWordMarks();
   assert.deepEqual(nodes(api.state.subText), [LINE]);
-  assert.equal(api.state.lineById.get(0), lines[0]); // a hidden transcript is left for applySettings()
+  assert.equal(lineOf(api, 0), lines[0]); // a hidden transcript is left for applySettings()
   assert.deepEqual(nodes(textOf(1)), ["shisuko-word{status=learning}:字幕"]); // as it was: nobody sees it
   assert.equal(api.state.transcriptDirty, false);
 });
@@ -919,9 +1044,9 @@ test("a panel shown again catches up in place on the index that changed while it
   watching(api);
   giveIndex(api, { cardStatus: true, showTranscript: true });
   const rebuilds = overlay(api, sandbox);
-  api.mergeCues([{ id: 0, start: 0, end: 2, text: LINE }, { id: 1, start: 3, end: 4, text: "字幕" }, { id: 2, start: 5, end: 6, text: "はい" }]);
-  api.setSubtitle(api.cueById(0));
-  const lines = [0, 1, 2].map((id) => api.state.lineById.get(id));
+  merge(api, [{ id: 0, start: 0, end: 2, text: LINE }, { id: 1, start: 3, end: 4, text: "字幕" }, { id: 2, start: 5, end: 6, text: "はい" }]);
+  api.setSubtitle(byRid(api, 0));
+  const lines = [0, 1, 2].map((id) => lineOf(api, id));
   const drawn = lines.map((line) => line.childNodes[1].childNodes[0]);
   const base = Object.assign({}, api.state.settings);
   onSettingsChanged({ settings: { newValue: Object.assign({}, base, { showTranscript: false }) } }, "local");
@@ -935,7 +1060,7 @@ test("a panel shown again catches up in place on the index that changed while it
 
   onSettingsChanged({ settings: { newValue: Object.assign({}, base) } }, "local");
   assert.equal(rebuilds.count, 1); // never a rebuild: the lines catch up where they are
-  for (const [i, line] of lines.entries()) assert.equal(api.state.lineById.get(i), line);
+  for (const [i, line] of lines.entries()) assert.equal(lineOf(api, i), line);
   assert.equal(nodes(lines[0].childNodes[1])[3], "shisuko-word{status=learning}:字幕");
   assert.deepEqual(nodes(lines[1].childNodes[1]), ["shisuko-word{status=learning}:字幕"]);
   assert.equal(lines[2].childNodes[1].childNodes[0], drawn[2]); // looks the same: its node stays
@@ -951,17 +1076,17 @@ test("a word setting change takes the colours off a shown transcript's lines in 
   watching(api);
   giveIndex(api, { cardStatus: true, showTranscript: true });
   const rebuilds = overlay(api, sandbox);
-  api.mergeCues([{ id: 0, start: 0, end: 2, text: LINE }, { id: 1, start: 3, end: 4, text: "字幕" }, { id: 2, start: 5, end: 6, text: "はい" }]);
-  api.setSubtitle(api.cueById(0));
+  merge(api, [{ id: 0, start: 0, end: 2, text: LINE }, { id: 1, start: 3, end: 4, text: "字幕" }, { id: 2, start: 5, end: 6, text: "はい" }]);
+  api.setSubtitle(byRid(api, 0));
   assert.equal(rebuilds.count, 1);
   assert.equal(nodes(api.state.subText).length, 5);
-  const lines = [0, 1, 2].map((id) => api.state.lineById.get(id));
+  const lines = [0, 1, 2].map((id) => lineOf(api, id));
   const plainNode = lines[2].childNodes[1].childNodes[0];
   backgroundAnswering(sandbox, [{ ok: true, unchanged: true }]);
 
   onSettingsChanged({ settings: { newValue: { cardStatus: true, showTranscript: true, cardStatusDeck: "Vocab" } } }, "local");
   assert.equal(rebuilds.count, 1); // nothing is built again: the lines that had a colour lose it where they are
-  for (const [i, line] of lines.entries()) assert.equal(api.state.lineById.get(i), line);
+  for (const [i, line] of lines.entries()) assert.equal(lineOf(api, i), line);
   assert.deepEqual(nodes(api.state.subText), [LINE]);
   assert.deepEqual(nodes(lines[0].childNodes[1]), [LINE]);
   assert.deepEqual(nodes(lines[1].childNodes[1]), ["字幕"]);
@@ -977,10 +1102,10 @@ test("a style setting written leaves a shown transcript's lines and the line on 
   const rebuilds = overlay(api, sandbox);
   const styled = [];
   api.state.root.style.setProperty = (name, value) => styled.push([name, value]);
-  api.mergeCues([{ id: 0, start: 0, end: 2, text: LINE }, { id: 1, start: 3, end: 4, text: "はい" }]);
-  api.setSubtitle(api.cueById(0));
+  merge(api, [{ id: 0, start: 0, end: 2, text: LINE }, { id: 1, start: 3, end: 4, text: "はい" }]);
+  api.setSubtitle(byRid(api, 0));
   assert.equal(rebuilds.count, 1);
-  const lines = [0, 1].map((id) => api.state.lineById.get(id));
+  const lines = [0, 1].map((id) => lineOf(api, id));
   const drawn = lines.map((line) => line.childNodes[1].childNodes[0]);
   const shown = api.state.subText.childNodes[0];
   const counts = countingWords(sandbox);
@@ -991,7 +1116,7 @@ test("a style setting written leaves a shown transcript's lines and the line on 
     onSettingsChanged({ settings: { newValue: Object.assign({}, base, { subBackgroundOpacity: opacity }) } }, "local");
   }
   assert.equal(rebuilds.count, 1);
-  for (const [i, line] of lines.entries()) assert.equal(api.state.lineById.get(i), line);
+  for (const [i, line] of lines.entries()) assert.equal(lineOf(api, i), line);
   assert.deepEqual(lines.map((line) => line.childNodes[1].childNodes[0]), drawn);
   assert.equal(api.state.subText.childNodes[0], shown);
   assert.deepEqual(counts, { matched: 0, segmented: 0 });
@@ -1004,7 +1129,7 @@ test("a style setting written leaves a shown transcript's lines and the line on 
   onSettingsChanged({ settings: { newValue: Object.assign({}, base, { enabled: false }) } }, "local");
   assert.equal(rebuilds.count, 1);
   assert.ok(api.state.root.classList.contains("shisuko-hidden"));
-  for (const [i, line] of lines.entries()) assert.equal(api.state.lineById.get(i), line);
+  for (const [i, line] of lines.entries()) assert.equal(lineOf(api, i), line);
   assert.deepEqual(lines.map((line) => line.childNodes[1].childNodes[0]), drawn); // not rewritten
   assert.equal(nodes(lines[0].childNodes[1]).length, 5);
   onSettingsChanged({ settings: { newValue: Object.assign({}, base) } }, "local");
@@ -1028,12 +1153,12 @@ test("a transcript built anew and the line on screen draw the runs of the last d
   const { api, sandbox } = withIndex({ cardStatus: true, showTranscript: true });
   const rebuilds = overlay(api, sandbox);
   const counts = countingWords(sandbox);
-  api.mergeCues([{ id: 0, start: 0, end: 2, text: LINE }, { id: 1, start: 3, end: 4, text: "字幕" }, { id: 2, start: 5, end: 6, text: "はい" }]);
+  merge(api, [{ id: 0, start: 0, end: 2, text: LINE }, { id: 1, start: 3, end: 4, text: "字幕" }, { id: 2, start: 5, end: 6, text: "はい" }]);
   assert.equal(rebuilds.count, 1);
   assert.deepEqual(counts, { matched: 3, segmented: 3 });
   const look = ["これは", "shisuko-word{status=learned}:日本語", "の", "shisuko-word{status=new}:字幕", "です"];
-  assert.deepEqual(nodes(api.state.lineById.get(0).childNodes[1]), look);
-  api.setSubtitle(api.cueById(0)); // the cue of a line already drawn
+  assert.deepEqual(nodes(lineOf(api, 0).childNodes[1]), look);
+  api.setSubtitle(byRid(api, 0)); // the cue of a line already drawn
   assert.deepEqual(nodes(api.state.subText), look);
   assert.deepEqual(counts, { matched: 3, segmented: 3 });
 
@@ -1043,14 +1168,14 @@ test("a transcript built anew and the line on screen draw the runs of the last d
   api.state.transcriptDirty = true;
   api.refreshWordMarks();
   assert.equal(rebuilds.count, 2);
-  assert.deepEqual(nodes(api.state.lineById.get(0).childNodes[1]), look);
+  assert.deepEqual(nodes(lineOf(api, 0).childNodes[1]), look);
   assert.deepEqual(counts, { matched: 3, segmented: 3 });
 
   // Another colour on: the runs differ, the word boundaries do not.
   api.state.settings.pitchAccent = true;
   api.refreshWordMarks();
   assert.equal(rebuilds.count, 2);
-  assert.equal(nodes(api.state.lineById.get(0).childNodes[1])[3], "shisuko-word{status=new,pitch=heiban}:字幕");
+  assert.equal(nodes(lineOf(api, 0).childNodes[1])[3], "shisuko-word{status=new,pitch=heiban}:字幕");
   assert.deepEqual(counts, { matched: 6, segmented: 3 });
 
   // A new index: the lines holding a word the two indexes differ on are matched again (the third,
@@ -1058,7 +1183,7 @@ test("a transcript built anew and the line on screen draw the runs of the last d
   setIndex(api, words.buildIndex([["字幕", "learning", null]]));
   api.refreshWordMarks();
   assert.equal(rebuilds.count, 2);
-  assert.deepEqual(nodes(api.state.lineById.get(0).childNodes[1]), ["これは日本語の", "shisuko-word{status=learning}:字幕", "です"]);
+  assert.deepEqual(nodes(lineOf(api, 0).childNodes[1]), ["これは日本語の", "shisuko-word{status=learning}:字幕", "です"]);
   assert.deepEqual(nodes(api.state.subText), ["これは日本語の", "shisuko-word{status=learning}:字幕", "です"]);
   assert.deepEqual(counts, { matched: 8, segmented: 3 });
 });
@@ -1070,11 +1195,11 @@ test("one card reviewed: only the lines holding that word, or a form of it, are 
   const rebuilds = overlay(api, sandbox);
   const deck = [["日本語", "learned", null], ["字幕", "new", "heiban"], ["食べる", "new", null]];
   const texts = [LINE, "字幕", "はい", "昨日食べた", "食事です"];
-  api.mergeCues(texts.map((text, id) => ({ id, start: id * 2, end: id * 2 + 1, text })));
-  api.setSubtitle(api.cueById(2));
+  merge(api, texts.map((text, id) => ({ id, start: id * 2, end: id * 2 + 1, text })));
+  api.setSubtitle(byRid(api, 2));
   setIndex(api, words.buildIndex(deck));
   api.refreshWordMarks();
-  const textOf = (id) => api.state.lineById.get(id).childNodes[1];
+  const textOf = (id) => lineOf(api, id).childNodes[1];
   assert.deepEqual(nodes(textOf(3)), ["昨日", "shisuko-word{status=new}:食べた"]); // found by its stem
   assert.deepEqual(nodes(textOf(4)), ["食事です"]);
   const drawn = texts.map((text, id) => textOf(id).childNodes[0]);
@@ -1127,7 +1252,7 @@ test("a cue drawn while the transcript is hidden keeps nothing of the index it w
   Object.assign(api.state.settings, WORDS_ALONE, { cardStatus: true });
   subtitleBox(api, sandbox);
   const texts = ["字幕です", "日本語です", "はい", "昨日食べた", "食事"];
-  api.mergeCues(texts.map((text, id) => ({ id, start: id * 2, end: id * 2 + 1, text })));
+  merge(api, texts.map((text, id) => ({ id, start: id * 2, end: id * 2 + 1, text })));
   const indexes = [];
   for (const [i] of texts.entries()) {
     // One review per index, and one cue shown under each.
@@ -1135,7 +1260,7 @@ test("a cue drawn while the transcript is hidden keeps nothing of the index it w
     setIndex(api, words.buildIndex([["字幕", status, null], ["日本語", "learned", null], [`語${i}`, "new", null]]));
     indexes.push(api.state.wordIndex);
     api.refreshWordMarks();
-    api.setSubtitle(api.cueById(i));
+    api.setSubtitle(byRid(api, i));
   }
   const stale = indexes.slice(0, -1);
   for (const cue of api.state.cues) {
@@ -1148,10 +1273,10 @@ test("a cue drawn while the transcript is hidden keeps nothing of the index it w
   // A look from an index of before is not taken for the look of now: the cue shown again is
   // matched against the index of now, and the look it gets is good until the next index.
   const counts = countingWords(sandbox);
-  api.setSubtitle(api.cueById(0));
+  api.setSubtitle(byRid(api, 0));
   assert.deepEqual(nodes(api.state.subText), ["shisuko-word{status=new}:字幕", "です"]);
   assert.deepEqual(counts, { matched: 1, segmented: 0 });
-  api.setSubtitle(api.cueById(0));
+  api.setSubtitle(byRid(api, 0));
   assert.deepEqual(counts, { matched: 1, segmented: 0 });
   setIndex(api, words.buildIndex([["字幕", "learned", null]]));
   api.refreshWordMarks(); // the line on screen holds 字幕: drawn again under the index of now
@@ -1229,8 +1354,8 @@ test("pollWordIndex keeps an unchanged index, moves the stamp for the same words
   watching(api);
   Object.assign(api.state.settings, WORDS_ALONE, { cardStatus: true });
   subtitleBox(api, sandbox);
-  api.mergeCues([{ id: 0, start: 0, end: 2, text: LINE }]);
-  api.setSubtitle(api.cueById(0));
+  merge(api, [{ id: 0, start: 0, end: 2, text: LINE }]);
+  api.setSubtitle(byRid(api, 0));
   const asks = backgroundAnswering(sandbox, [
     { ok: true, deck: "Mining", automatic: true, at: 1000, entries: DECK },
     { ok: true, unchanged: true, at: 1000, deck: "Mining" },
@@ -1272,8 +1397,8 @@ test("pollWordIndex drops the index when the background says off, and logs other
   giveIndex(api, { cardStatus: true });
   subtitleBox(api, sandbox);
   api.state.toastEl = sandbox.document.createElement("div");
-  api.mergeCues([{ id: 0, start: 0, end: 2, text: LINE }]);
-  api.setSubtitle(api.cueById(0));
+  merge(api, [{ id: 0, start: 0, end: 2, text: LINE }]);
+  api.setSubtitle(byRid(api, 0));
   assert.equal(nodes(api.state.subText).length, 5);
   const logs = [];
   sandbox.console = { debug: (...args) => logs.push(args.join(" ")), log: () => {}, warn: () => {}, error: () => {} };
@@ -1326,8 +1451,8 @@ test("with no deck to colour by, the known words, the particles and the katakana
     Object.assign(api.state.settings, { cardStatus: true, knownWords: "猫", katakanaKnown: true, particlesKnown: true });
     subtitleBox(api, sandbox);
     sandbox.console = { debug: () => {}, log: () => {}, warn: () => {}, error: () => {} };
-    api.mergeCues([{ id: 0, start: 0, end: 2, text: NO_DECK_LINE }]);
-    api.setSubtitle(api.cueById(0));
+    merge(api, [{ id: 0, start: 0, end: 2, text: NO_DECK_LINE }]);
+    api.setSubtitle(byRid(api, 0));
     assert.deepEqual(nodes(api.state.subText), [NO_DECK_LINE]); // no answer yet
     backgroundAnswering(sandbox, [failure]);
     await api.pollWordIndex();
@@ -1346,8 +1471,8 @@ test("a known word changed with no deck in hand colours in place and asks nothin
   Object.assign(api.state.settings, { cardStatus: true, katakanaKnown: true, particlesKnown: true });
   subtitleBox(api, sandbox);
   sandbox.console = { debug: () => {}, log: () => {}, warn: () => {}, error: () => {} };
-  api.mergeCues([{ id: 0, start: 0, end: 2, text: NO_DECK_LINE }]);
-  api.setSubtitle(api.cueById(0));
+  merge(api, [{ id: 0, start: 0, end: 2, text: NO_DECK_LINE }]);
+  api.setSubtitle(byRid(api, 0));
   const asks = backgroundAnswering(sandbox, [
     { ok: false, reason: "noDeck", error: "No card mined yet; pick a deck in the popup" },
     { ok: false, reason: "noDeck", error: "No card mined yet; pick a deck in the popup" },
@@ -1385,8 +1510,8 @@ test("a changed deck or colour starts the index over and asks for the new one at
   watching(api);
   giveIndex(api, { cardStatus: true });
   subtitleBox(api, sandbox);
-  api.mergeCues([{ id: 0, start: 0, end: 2, text: LINE }]);
-  api.setSubtitle(api.cueById(0));
+  merge(api, [{ id: 0, start: 0, end: 2, text: LINE }]);
+  api.setSubtitle(byRid(api, 0));
   api.state.wordIndexAskedAt = Date.now();
   const asks = backgroundAnswering(sandbox, [{ ok: true, unchanged: true }, { ok: true, unchanged: true }, { ok: true, unchanged: true }]);
 
@@ -1434,8 +1559,8 @@ test("an answer to an ask from before a deck change is thrown away, and the new 
   watching(api);
   api.state.settings.cardStatus = true;
   subtitleBox(api, sandbox);
-  api.mergeCues([{ id: 0, start: 0, end: 2, text: LINE }]);
-  api.setSubtitle(api.cueById(0));
+  merge(api, [{ id: 0, start: 0, end: 2, text: LINE }]);
+  api.setSubtitle(byRid(api, 0));
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
   const asks = [];
@@ -1462,23 +1587,6 @@ test("an answer to an ask from before a deck change is thrown away, and the new 
   assert.equal(asks[1].since, 0);
 });
 
-test("a note the server mined tells the background nothing: the server reads its deck", async () => {
-  const { api, sandbox } = loadContent();
-  await settled();
-  api.state.settings.cardStatus = true;
-  const sent = [];
-  sandbox.browser.runtime.sendMessage = async (msg) => {
-    sent.push(msg.type);
-    return { ok: true };
-  };
-  const before = api.state.wordIndexAskedAt;
-  api.takeMined({ mined: [{ seq: 0, nonce: null, ok: true, status: "attached", message: "Added Picture to the new Anki card", note: 17 }], mined_next: 1 });
-  await settled();
-  assert.deepEqual(sent, [], "no minedNote: the background reads no Anki");
-  assert.equal(api.state.wordIndexAskedAt, before, "the next ask keeps its two-second interval");
-  assert.equal(api.state.minedSince, 1);
-});
-
 test("the master switch off: syncTick sends nothing, the deck index included", async () => {
   const { api, sent } = loadContent();
   await settled();
@@ -1491,7 +1599,7 @@ test("the master switch off: syncTick sends nothing, the deck index included", a
   assert.equal(sent.length, before);
   api.state.settings.enabled = true;
   api.syncTick();
-  assert.deepEqual(plain(sent.slice(before).map((m) => m.type)), ["cardStatus", "api"]);
+  assert.deepEqual(plain(sent.slice(before).map((m) => m.type)), ["cardStatus", "syncTab"]);
   assert.equal(sent[before].since, 0);
 });
 
@@ -1550,8 +1658,8 @@ test("the deck index is built with the known list, and the katakana and particle
   subtitleBox(api, sandbox);
   const calls = recordingWords(sandbox);
   backgroundAnswering(sandbox, [{ ok: true, deck: "Mining", automatic: true, at: 1000, entries: DECK }]);
-  api.mergeCues([{ id: 0, start: 0, end: 2, text: LINE }]);
-  api.setSubtitle(api.cueById(0));
+  merge(api, [{ id: 0, start: 0, end: 2, text: LINE }]);
+  api.setSubtitle(byRid(api, 0));
   await api.pollWordIndex();
   assert.deepEqual(calls.built, [{ entries: DECK, known: ["テスト", "はい"] }]);
   assert.deepEqual(plain(api.state.wordEntries), DECK); // kept, for a list that changes
@@ -1569,7 +1677,7 @@ test("the deck index is built with the known list, and the katakana and particle
   assert.deepEqual(calls.marked.slice(2), [{ text: LINE, opts: { katakana: true, particles: false, names: false } }]);
   api.refreshWordMarks();
   assert.equal(calls.marked.length, 3);
-  api.renderText(sandbox.document.createElement("span"), api.cueById(0));
+  api.renderText(sandbox.document.createElement("span"), byRid(api, 0));
   assert.equal(calls.marked.length, 3); // the look under the switches of now is on record
 });
 
@@ -1580,10 +1688,10 @@ test("a known list that changed builds the index again from the deck in hand, as
   giveIndex(api, { cardStatus: true, showTranscript: true });
   api.state.wordEntries = plain(DECK);
   const rebuilds = overlay(api, sandbox);
-  api.mergeCues([{ id: 0, start: 0, end: 2, text: LINE }, { id: 1, start: 3, end: 4, text: "はい" }, { id: 2, start: 5, end: 6, text: "字幕" }]);
-  api.setSubtitle(api.cueById(1));
+  merge(api, [{ id: 0, start: 0, end: 2, text: LINE }, { id: 1, start: 3, end: 4, text: "はい" }, { id: 2, start: 5, end: 6, text: "字幕" }]);
+  api.setSubtitle(byRid(api, 1));
   api.refreshWordMarks(); // the index on record as drawn, so the next refresh looks for what changed
-  const lines = [0, 1, 2].map((id) => api.state.lineById.get(id).childNodes[1]);
+  const lines = [0, 1, 2].map((id) => lineOf(api, id).childNodes[1]);
   const drawn = lines.map((text) => text.childNodes[0]);
   assert.deepEqual(nodes(lines[1]), ["はい"]);
   const asks = backgroundAnswering(sandbox, []);
@@ -1672,10 +1780,10 @@ test("the particle switch redraws in place: no ask, the index kept, new nodes on
   giveIndex(api, { cardStatus: true, showTranscript: true, particlesKnown: true });
   api.state.wordEntries = plain(DECK);
   const rebuilds = overlay(api, sandbox);
-  api.mergeCues([{ id: 0, start: 0, end: 2, text: LINE }, { id: 1, start: 3, end: 4, text: "はい" }, { id: 2, start: 5, end: 6, text: "字幕" }]);
-  api.setSubtitle(api.cueById(0));
+  merge(api, [{ id: 0, start: 0, end: 2, text: LINE }, { id: 1, start: 3, end: 4, text: "はい" }, { id: 2, start: 5, end: 6, text: "字幕" }]);
+  api.setSubtitle(byRid(api, 0));
   api.refreshWordMarks(); // the index on record as drawn
-  const lines = [0, 1, 2].map((id) => api.state.lineById.get(id).childNodes[1]);
+  const lines = [0, 1, 2].map((id) => lineOf(api, id).childNodes[1]);
   const drawn = lines.map((text) => text.childNodes[0]);
   assert.deepEqual(nodes(api.state.subText), PARTICLES_KNOWN);
   assert.deepEqual(nodes(lines[0]), PARTICLES_KNOWN);
@@ -1729,10 +1837,10 @@ test("the name switch: names plain by default, blue once switched on, redrawn in
   giveIndex(api, { cardStatus: true, showTranscript: true });
   api.state.wordEntries = plain(DECK);
   const rebuilds = overlay(api, sandbox);
-  api.mergeCues([{ id: 0, start: 0, end: 2, text: NAME_LINE }, { id: 1, start: 3, end: 4, text: LINE }]);
-  api.setSubtitle(api.cueById(0));
+  merge(api, [{ id: 0, start: 0, end: 2, text: NAME_LINE }, { id: 1, start: 3, end: 4, text: LINE }]);
+  api.setSubtitle(byRid(api, 0));
   api.refreshWordMarks(); // the index on record as drawn
-  const lines = [0, 1].map((id) => api.state.lineById.get(id).childNodes[1]);
+  const lines = [0, 1].map((id) => lineOf(api, id).childNodes[1]);
   const drawn = lines.map((text) => text.childNodes[0]);
   assert.deepEqual(nodes(api.state.subText), [NAME_LINE]);
   assert.deepEqual(nodes(lines[0]), [NAME_LINE]);
@@ -1759,7 +1867,7 @@ test("the name switch: names plain by default, blue once switched on, redrawn in
   // Blue needs the card colours: with the pitch alone a name is text like the rest.
   const el = sandbox.document.createElement("span");
   Object.assign(api.state.settings, { cardStatus: false, pitchAccent: true });
-  api.renderText(el, api.cueById(0));
+  api.renderText(el, byRid(api, 0));
   assert.deepEqual(nodes(el), [NAME_LINE]);
   Object.assign(api.state.settings, { cardStatus: true, pitchAccent: false });
 
@@ -1782,15 +1890,15 @@ test("the known list and the switches changed while off redraw nothing until the
   giveIndex(api, { cardStatus: true, showTranscript: true });
   api.state.wordEntries = plain(DECK);
   overlay(api, sandbox);
-  api.mergeCues([
+  merge(api, [
     { id: 0, start: 0, end: 2, text: LINE },
     { id: 1, start: 3, end: 4, text: "はい" },
     { id: 2, start: 5, end: 6, text: "字幕" },
     { id: 3, start: 7, end: 8, text: "コーヒー" },
   ]);
-  api.setSubtitle(api.cueById(2));
+  api.setSubtitle(byRid(api, 2));
   api.refreshWordMarks(); // the index on record as drawn
-  const lines = [0, 1, 2, 3].map((id) => api.state.lineById.get(id).childNodes[1]);
+  const lines = [0, 1, 2, 3].map((id) => lineOf(api, id).childNodes[1]);
   const before = lines.map((text) => [...text.childNodes]);
   const looks = lines.map((text) => nodes(text));
   assert.deepEqual(looks[0], WORDS_ONLY);
@@ -1826,8 +1934,8 @@ function pointing(loaded, text, settings) {
   api.state.subText = sandbox.document.createElement("span");
   api.state.subText.className = "shisuko-subtext";
   api.state.subBox.appendChild(api.state.subText);
-  api.mergeCues([{ id: 0, start: 0, end: 2, text }]);
-  api.setSubtitle(api.cueById(0));
+  merge(api, [{ id: 0, start: 0, end: 2, text }]);
+  api.setSubtitle(byRid(api, 0));
   api.onPlayerMouseMove({ clientX: 100, clientY: 200, target: api.state.subText }); // over the player
   const caret = (node, offset) => {
     sandbox.document.caretPositionFromPoint = (x, y) => {
@@ -1912,8 +2020,8 @@ test("Alt+Shift+K marks the word under the pointer as known: a word span, plain 
   assert.deepEqual(saves()[3], { knownWords: "日本語" });
   // A conjugated form found by its stem goes on the list as the deck's word.
   setIndex(api, words.buildIndex([["食べる", "new", null]]));
-  api.mergeCues([{ id: 1, start: 3, end: 5, text: "昨日食べた" }]);
-  api.setSubtitle(api.cueById(1));
+  merge(api, [{ id: 1, start: 3, end: 5, text: "昨日食べた" }]);
+  api.setSubtitle(byRid(api, 1));
   assert.deepEqual(nodes(api.state.subText), ["昨日", "shisuko-word{status=new}:食べた"]);
   caret(api.state.subText.childNodes[1].childNodes[0], 2);
   onCommand({ type: "command", name: "mark-known" });
@@ -1921,8 +2029,8 @@ test("Alt+Shift+K marks the word under the pointer as known: a word span, plain 
   assert.equal(toast(), "食べる marked as known");
   // Plain text after a kanji ICU cut off its okurigana: the hiragana segments after it are joined
   // (走|っ|た), and the deck's word is used when it knows the form.
-  api.mergeCues([{ id: 2, start: 6, end: 8, text: "今日は走った" }]);
-  api.setSubtitle(api.cueById(2));
+  merge(api, [{ id: 2, start: 6, end: 8, text: "今日は走った" }]);
+  api.setSubtitle(byRid(api, 2));
   assert.deepEqual(nodes(api.state.subText), ["今日は走った"]);
   caret(api.state.subText.childNodes[0], 3);
   onCommand({ type: "command", name: "mark-known" });
@@ -1956,8 +2064,8 @@ test("Alt+Shift+K on a one-kanji word in plain text marks the kanji, not the par
     ["聞いてね", "聞いて"],
   ];
   lines.forEach(([text, word], i) => {
-    api.mergeCues([{ id: i + 1, start: 3 * (i + 1), end: 3 * (i + 1) + 2, text }]);
-    api.setSubtitle(api.cueById(i + 1));
+    merge(api, [{ id: i + 1, start: 3 * (i + 1), end: 3 * (i + 1) + 2, text }]);
+    api.setSubtitle(byRid(api, i + 1));
     caret(api.state.subText.childNodes[0], 0);
     onCommand({ type: "command", name: "mark-known" });
     assert.deepEqual(saves()[i + 1], { knownWords: word }, text);
@@ -1998,8 +2106,8 @@ test("Alt+Shift+K reads the character the pointer is on: its right half is not t
 
   // The gap at a span's end, answered in the span's node (Chrome may answer either node) for the
   // left half of the plain character after it: that character, not the span.
-  api.mergeCues([{ id: 1, start: 3, end: 5, text: "今日走った" }]);
-  api.setSubtitle(api.cueById(1));
+  merge(api, [{ id: 1, start: 3, end: 5, text: "今日走った" }]);
+  api.setSubtitle(byRid(api, 1));
   assert.deepEqual(nodes(api.state.subText), ["shisuko-word{status=learned}:今日", "走った"]);
   boxes(2);
   caret(nodeOf("今日").childNodes[0], 2);
@@ -2007,8 +2115,8 @@ test("Alt+Shift+K reads the character the pointer is on: its right half is not t
   assert.deepEqual(saves()[4], { knownWords: "走った" }); // was 今日
   // The right half of a plain word before a particle's span: the word, not the particle.
   api.state.settings.particlesKnown = true;
-  api.mergeCues([{ id: 2, start: 6, end: 8, text: "猫が好き" }]);
-  api.setSubtitle(api.cueById(2));
+  merge(api, [{ id: 2, start: 6, end: 8, text: "猫が好き" }]);
+  api.setSubtitle(byRid(api, 2));
   assert.deepEqual(nodes(api.state.subText), ["猫", "shisuko-word{status=learned}:が", "shisuko-word{status=learned}:好き"]);
   boxes(0);
   caret(nodeOf("猫"), 1);
@@ -2042,8 +2150,8 @@ test("Alt+Shift+K on an honorific prefix marks the word it fronts, and a particl
   // A particle counted as known, drawn green: nothing saved, and the toast says why.
   api.state.settings.particlesKnown = true;
   setIndex(api, words.buildIndex([["今日", "learned", null]]));
-  api.mergeCues([{ id: 1, start: 3, end: 5, text: "今日は晴れ" }]);
-  api.setSubtitle(api.cueById(1));
+  merge(api, [{ id: 1, start: 3, end: 5, text: "今日は晴れ" }]);
+  api.setSubtitle(byRid(api, 1));
   assert.deepEqual(nodes(api.state.subText), ["shisuko-word{status=learned}:今日", "shisuko-word{status=learned}:は", "晴れ"]);
   caret(nodeOf("は").childNodes[0], 0);
   onCommand({ type: "command", name: "mark-known" });
@@ -2105,7 +2213,7 @@ test("Alt+Shift+K takes a word selected in the subtitle or the transcript first,
   select("日本語", sandbox.document.createElement("div"));
   onCommand({ type: "command", name: "mark-known" });
   assert.deepEqual(saves()[1], { knownWords: "東京駅\n字幕\n日本語" });
-  const line = api.transcriptLine(api.cueById(0));
+  const line = api.transcriptLine(byRid(api, 0));
   api.state.transcriptList.appendChild(line);
   select("日本語\n字幕", line.childNodes[1]);
   onCommand({ type: "command", name: "mark-known" });
@@ -2130,8 +2238,8 @@ test("Alt+Shift+K takes a word selected in the subtitle or the transcript first,
   // deck's word for it goes on the list, which colours every form (食べた alone would colour
   // only 食べた), and a word on the list selected comes off it.
   setIndex(api, words.buildIndex([["食べる", "new", null], ["字幕", "new", null]]));
-  api.mergeCues([{ id: 1, start: 3, end: 5, text: "昨日食べた" }]);
-  api.setSubtitle(api.cueById(1));
+  merge(api, [{ id: 1, start: 3, end: 5, text: "昨日食べた" }]);
+  api.setSubtitle(byRid(api, 1));
   select("食べた", api.state.subText);
   onCommand({ type: "command", name: "mark-known" });
   assert.deepEqual(saves()[7], { knownWords: "東京駅\n字幕\n食べる" });
@@ -2157,7 +2265,7 @@ test("Alt+Shift+K with nothing under the pointer says so, and a switched-off add
   assert.deepEqual(saves(), []);
   assert.equal(toast(), "No word under the pointer");
   assert.equal(api.state.toastEl.className, "shisuko-toast shisuko-toast-warn");
-  const line = api.transcriptLine(api.cueById(0));
+  const line = api.transcriptLine(byRid(api, 0));
   caret(line.childNodes[0].childNodes[0], 0); // the time stamp
   onCommand({ type: "command", name: "mark-known" });
   assert.deepEqual(saves(), []);
@@ -2180,7 +2288,7 @@ test("Alt+Shift+K with nothing under the pointer says so, and a switched-off add
   // The master switch: the command returns before anything is looked at. The line is drawn anew
   // (new nodes), and the same pointer saves once the switch is back on, so it is the switch
   // that stopped it.
-  api.setSubtitle(api.cueById(0));
+  api.setSubtitle(byRid(api, 0));
   sandbox.document.caretRangeFromPoint = () => ({ startContainer: nodeOf("字幕").childNodes[0], startOffset: 0 });
   api.state.toastEl.textContent = "";
   api.state.settings.enabled = false;
@@ -2249,7 +2357,9 @@ function view(patch) {
       standby: false,
       languagePaused: false,
       heard: null,
-      modelLoading: null,
+      coreProblem: null,
+      noEngine: false,
+      modelNotice: null,
       modelError: null,
       duration: 1200,
       t: 100,
@@ -2291,7 +2401,8 @@ test("statusText explains a standby tab, even with progress messages off, and ca
   assert.deepEqual(says(api, { standby: true, showStatus: false }), standby);
   // It is the answer to "why is nothing appearing?", so it outranks every progress message.
   assert.deepEqual(says(api, { standby: true, status: "connecting" }), standby);
-  assert.deepEqual(says(api, { standby: true, modelLoading: "large-v3" }), standby);
+  assert.deepEqual(says(api, { standby: true, modelNotice: "small served instead" }), standby);
+  assert.deepEqual(says(api, { standby: true, noEngine: true }), standby);
 });
 
 test("statusText explains a video the server stopped transcribing, with the language it hears", () => {
@@ -2309,7 +2420,7 @@ test("statusText explains a video the server stopped transcribing, with the lang
 
 test("statusText ranks the verdicts about the server above the local ones", () => {
   const { api } = loadContent();
-  const offline = "Shisu-ko server offline. Start it with server/run.cmd or docker/up.cmd";
+  const offline = "JuraCore is not running. Start it from the Shisu-ko popup, or install it";
   // A tab that cannot see the server has worse news than a tab waiting for its turn, and the
   // model it asked for being unusable is a verdict about the server it did reach.
   assert.deepEqual(says(api, { offline: true, standby: true, languagePaused: true }), { text: offline, isError: true });
@@ -2318,12 +2429,18 @@ test("statusText ranks the verdicts about the server above the local ones", () =
     text: "Shisu-ko: model tiny: no such model",
     isError: true,
   });
+  // What stands between the tab and JuraCore outranks the model and the standby, never "offline".
+  const access = { text: "JuraCore asks you to allow Shisu-ko", error: false };
+  assert.deepEqual(says(api, { coreProblem: access, modelError: "x", standby: true }), { text: "Shisu-ko: JuraCore asks you to allow Shisu-ko", isError: false });
+  assert.deepEqual(says(api, { coreProblem: access, offline: true }), { text: offline, isError: true });
   // Standby over the language pause: this tab never asked the server about this video at all.
   assert.equal(says(api, { standby: true, languagePaused: true, heard: "en" }).text,
     "Shisu-ko: subtitles are running in another tab");
-  // And the language pause over a model load and over "Transcribing…".
-  assert.equal(says(api, { languagePaused: true, modelLoading: "large-v3" }).text,
+  // And the language pause over a missing engine, a model notice and over "Transcribing…".
+  assert.equal(says(api, { languagePaused: true, noEngine: true, modelNotice: "x" }).text,
     "Shisu-ko paused: the speech is not in the subtitle language");
+  // A missing engine over a model notice.
+  assert.equal(says(api, { noEngine: true, modelNotice: "x" }).text, "JuraCore has no transcription engine yet: no subtitles will come");
 });
 
 // A session that is done with nothing to show used to look exactly like a broken one: the line
@@ -2349,8 +2466,7 @@ test("statusText says when nothing was heard in a video covered to its end", () 
   assert.deepEqual(says(api, { ...done, showStatus: false }), nothing);
   // And below every verdict that outranks the status switch.
   assert.equal(says(api, { ...done, standby: true }).text, "Shisu-ko: subtitles are running in another tab");
-  assert.equal(says(api, { ...done, modelLoading: "large-v3" }).text,
-    "Loading model large-v3… (a first use downloads it)");
+  assert.equal(says(api, { ...done, modelNotice: "small served instead" }).text, "Shisu-ko: small served instead");
 });
 
 // Covered "to the end" is the end of the range the playhead sits in, which need not start at the
@@ -2400,7 +2516,7 @@ test("updateStatus reads the cue count and the live flag off the state", () => {
 });
 
 // The player's own API says live only in Firefox (wrappedJSObject) and not through an ad; the
-// server says it in every /sync answer, everywhere.
+// JuraCore says it in every sync answer (`source.live`), everywhere.
 test("sync takes the server's live flag for the status line, and a new video forgets it", async () => {
   const { api, sandbox } = loadContent();
   await settled(); // the load's own discovery, which finds no player in this document
@@ -2408,8 +2524,8 @@ test("sync takes the server's live flag for the status line, and a new video for
   api.state.statusEl = el;
   api.state.videoId = "abcdef1234";
   api.state.video = { currentTime: 1150, paused: true };
-  const answer = (patch) => Object.assign({ status: "ready", session: "s1", duration: 1200, covered: [[0, 1200]], cues: [] }, patch);
-  serverAnswering(sandbox, [answer({ live: true }), answer({ live: false }), answer({ live: true }), answer({ session: "s2" })]);
+  const answer = (live) => v1({ source: { title: null, duration: 1200, live }, coverage: [span(0, 1200)] });
+  serverAnswering(sandbox, [answer(true), answer(false), answer(true), answer(false)]);
   // A stream's waiting screen: covered to the buffer's end with no cue yet, on a browser whose
   // player never says live (Chrome), or before the first sync outside a pre-roll ad (Firefox).
   await api.sync();
@@ -2420,8 +2536,7 @@ test("sync takes the server's live flag for the status line, and a new video for
   assert.ok(!el.classes.has("shisuko-hidden"));
   await api.sync();
   assert.ok(el.classes.has("shisuko-hidden"));
-  // The next video is asked about anew: an answer without the key (an older server) leaves the
-  // flag where the new video put it, off.
+  // The next video is asked about anew: the flag starts off with it.
   sandbox.location.href = "https://www.youtube.com/watch?v=zyxwvu9876";
   api.onVideoChanged("zyxwvu9876");
   await settled();
@@ -2433,8 +2548,8 @@ test("sync sends whether the video is paused and remembers what it sent", async 
   const { api, sandbox } = loadContent();
   await settled();
   const bodies = serverAnswering(sandbox, [
-    { status: "ready", session: "a", cues: [], next: 0, covered: [[0, 30]], duration: 1200 },
-    { status: "ready", session: "a", cues: [], next: 0, covered: [[0, 30]], duration: 1200 },
+    v1({ coverage: [span(0, 30)] }),
+    v1({ coverage: [span(0, 30)] }),
   ]);
   api.state.videoId = "abcdef1234";
   api.state.video = { currentTime: 10, paused: false };
@@ -2455,9 +2570,9 @@ test("a standby answer teaches the tab nothing about the server", async () => {
   const { api, sandbox } = loadContent();
   await settled();
   const bodies = serverAnswering(sandbox, [
-    { status: "ready", session: "a", cues: [cue(0, "一"), cue(1, "二")], next: 2, covered: [[0, 30]], duration: 1200 },
-    { status: "standby" }, // the background refused this tab: it never left the browser
-    { status: "ready", session: "a", cues: [cue(2, "三")], next: 3, covered: [[0, 45]], duration: 1200 },
+    v1({ full: true, cursor: 2, cues: [cue(0, "一"), cue(1, "二")], coverage: [span(0, 30)], source: { title: null, duration: 1200, live: false } }),
+    { ok: true, data: { status: "standby" } }, // the background refused this tab: it never left the browser
+    v1({ cursor: 3, cues: [cue(2, "三")], coverage: [span(0, 45)], source: { title: null, duration: 1200, live: false } }),
   ]);
   api.state.videoId = "abcdef1234";
   api.state.video = { currentTime: 10, paused: false };
@@ -2467,25 +2582,25 @@ test("a standby answer teaches the tab nothing about the server", async () => {
   assert.equal(api.state.standby, false);
   const before = {
     cues: plain(api.state.cues),
-    since: api.state.since,
+    cursor: api.state.cursor,
     covered: plain(api.state.covered),
     duration: api.state.duration,
     session: api.state.serverSession,
     status: api.state.serverStatus,
   };
-  assert.equal(before.since, 2);
+  assert.equal(before.cursor, 2);
 
   await api.sync();
   assert.equal(api.state.standby, true);
   assert.deepEqual(plain(api.state.cues), before.cues);
-  assert.equal(api.state.since, before.since);
+  assert.equal(api.state.cursor, before.cursor);
   assert.deepEqual(plain(api.state.covered), before.covered);
   assert.equal(api.state.duration, before.duration);
   assert.equal(api.state.serverSession, before.session); // not a new session, not a restart
   assert.equal(api.state.serverStatus, before.status);   // "standby" is not a server status
   assert.equal(api.state.offline, false, "nothing was learned about the server either way");
   assert.equal(api.state.serverError, null);
-  // A tab that may not sync must not fetch clips or poll Anki against a server it never reached.
+  // A tab that may not sync must not keep asking for a JuraCore it never reached.
   // Paused, it falls back to the idle heartbeat instead of asking every tick; playing, it keeps
   // asking, which is what makes taking the right back immediate.
   const st = { paused: true, sentPaused: true, t: 10, status: api.state.serverStatus, covered: api.state.covered, duration: 1200, lastSyncAt: NOW, standby: true };
@@ -2494,24 +2609,24 @@ test("a standby answer teaches the tab nothing about the server", async () => {
   assert.equal(api.shouldSync(Object.assign({}, st, { paused: false }), NOW + 1000), true);
 
   await api.sync();
-  assert.equal(bodies[2].since, 2, "the tab asks on from where it was, not from the start");
+  assert.equal(bodies[2].cursor, 2, "the tab asks on from where it was, not from the start");
   assert.equal(api.state.standby, false);
-  assert.equal(api.cueById(2).text, "三");
-  assert.equal(api.state.since, 3);
+  assert.equal(byRid(api, 2).text, "三");
+  assert.equal(api.state.cursor, 3);
 });
 
 test("a request refused after standby clears the flag: the tab holds the right again, and the error shows", async () => {
-  const refused = (error) => ({ ok: false, error, data: { ok: false, error } }); // a 4xx/5xx, as apiRequest passes it on
+  const refused = (error) => ({ ok: false, code: "internal", error, data: { error: { code: "internal", message: error } } }); // JuraCore refused
   const { api, sandbox } = loadContent();
   await settled();
   serverAnswering(sandbox, [
-    { status: "ready", session: "a", cues: [cue(0, "一")], next: 1, covered: [[0, 30]], duration: 1200 },
-    { status: "standby" },
+    v1({ full: true, cues: [cue(0, "一")], coverage: [span(0, 30)] }),
+    { ok: true, data: { status: "standby" } },
     refused("cache is broken"), // the viewer clicked into the tab: the election let this one through
     refused("cache is broken"),
-    { status: "ready", session: "a", cues: [], next: 1, covered: [[0, 30]], duration: 1200 },
-    { status: "standby" },
-    { ok: false, offline: true, error: "Server unreachable" },
+    v1({ cursor: 2, coverage: [span(0, 30)] }),
+    { ok: true, data: { status: "standby" } },
+    { ok: false, offline: true, error: "JuraCore is not running" },
   ]);
   const el = statusElement();
   api.state.statusEl = el;
@@ -2554,10 +2669,10 @@ test("sync keeps the server's language verdict and drops it with the cues", asyn
   const { api, sandbox } = loadContent();
   await settled();
   serverAnswering(sandbox, [
-    { status: "ready", session: "a", language_paused: true, heard: "en", cues: [], next: 0 },
-    { status: "standby" },
-    { status: "ready", session: "a", cues: [], next: 0 },
-    { status: "pending", session: "b", cues: [], next: 0 }, // the server restarted: nothing heard yet
+    v1({ language: { heard: "en", paused: true } }),
+    { ok: true, data: { status: "standby" } },
+    v1(),
+    v1({ status: "pending", full: true }), // a new session: nothing heard yet
   ]);
   api.state.videoId = "abcdef1234";
   api.state.video = { currentTime: 10, paused: false };
@@ -2583,12 +2698,12 @@ test("a request refused by the server drops the language pause, so its error sho
   const { api, sandbox } = loadContent();
   await settled();
   serverAnswering(sandbox, [
-    { status: "ready", session: "a", language_paused: true, heard: "en", cues: [], next: 0 },
-    { ok: false, error: "division by zero", data: { ok: false, error: "division by zero" } }, // a 500
-    { status: "ready", session: "a", language_paused: true, heard: "en", cues: [], next: 0 },
-    { ok: false, error: "invalid t/since", data: { ok: false, error: "invalid t/since" } }, // a 400
-    { status: "ready", session: "a", language_paused: true, heard: "en", cues: [], next: 0 },
-    { ok: false, offline: true, error: "Server unreachable" },
+    v1({ language: { heard: "en", paused: true } }),
+    { ok: false, code: "internal", error: "division by zero", data: { error: { code: "internal", message: "division by zero" } } }, // a 500
+    v1({ language: { heard: "en", paused: true } }),
+    { ok: false, code: "bad_request", error: "invalid playhead", data: { error: { code: "bad_request", message: "invalid playhead" } } }, // a 400
+    v1({ language: { heard: "en", paused: true } }),
+    { ok: false, offline: true, error: "JuraCore is not running" },
   ]);
   const el = statusElement();
   api.state.statusEl = el;
@@ -2598,7 +2713,7 @@ test("a request refused by the server drops the language pause, so its error sho
 
   await api.sync();
   assert.equal(el.textContent, paused);
-  for (const error of ["division by zero", "invalid t/since"]) {
+  for (const error of ["division by zero", "invalid playhead"]) {
     await api.sync();
     // statusText() ranks the pause above the status switch, so the verdict of the last good answer
     // used to sit in front of the server's words, unstyled, for as long as the server refused.
@@ -2614,7 +2729,7 @@ test("a request refused by the server drops the language pause, so its error sho
   await api.sync();
   assert.equal(api.state.languagePaused, false, "unreachable says as little about the session");
   assert.equal(api.state.heard, null);
-  assert.equal(el.textContent, "Shisu-ko server offline. Start it with server/run.cmd or docker/up.cmd");
+  assert.equal(el.textContent, "JuraCore is not running. Start it from the Shisu-ko popup, or install it");
 });
 
 // ------------------------------------------------------------------ keyboard commands
@@ -2622,10 +2737,11 @@ test("a request refused by the server drops the language pause, so its error sho
 test("the master switch stops the mine, transcript and known-word commands, and only the switch itself works", () => {
   const { api, sandbox, sent, onCommand } = loadContent();
   subtitleBox(api, sandbox);
-  api.mergeCues([{ id: 0, start: 4, end: 7, text: "これはテスト字幕です" }]);
+  merge(api, [{ id: 0, start: 4, end: 7, text: "これはテスト字幕です" }]);
+  api.state.results = { [R]: 1 };
   api.state.videoId = "abcdef1234";
   api.state.video = { currentTime: 5, paused: false };
-  const mines = () => sent.filter((m) => m.type === "api" && m.body && m.body.mine);
+  const mines = () => sent.filter((m) => m.type === "mine");
   const saves = () => sent.filter((m) => m.type === "saveSettings").map((m) => plain(m.settings));
 
   api.state.settings.enabled = false; // the cues outlive the switch, as they do in the page
@@ -2642,7 +2758,7 @@ test("the master switch stops the mine, transcript and known-word commands, and 
   api.state.settings.enabled = true;
   onCommand({ type: "command", name: "mine-current" });
   assert.equal(mines().length, 1);
-  assert.equal(mines()[0].body.mine.cue_id, 0);
+  assert.equal(mines()[0].body.selection.cue.id, 0);
   onCommand({ type: "command", name: "toggle-transcript" });
   assert.deepEqual(saves()[1], { showTranscript: true });
   onCommand({ type: "command", name: "mark-known" });
@@ -2673,66 +2789,66 @@ test("Alt+Shift+H switches the status badge off and on, says so, and does nothin
 
 // ------------------------------------------------------------------ sync answers
 
-test("a /sync answer from before a detour to another video is not applied to this one", async () => {
+test("a sync answer from before a detour to another video is not applied to this one", async () => {
   const { api, sandbox } = loadContent();
   await settled();
   const bodies = [];
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
   sandbox.browser.runtime.sendMessage = async (msg) => {
-    if (msg.path !== "/sync") return { ok: true };
+    if (msg.type !== "syncTab") return { ok: true };
     bodies.push(msg.body);
     if (bodies.length === 1) {
-      await gate; // A's request hangs (the server stalled) while the viewer clicks B and comes back
-      return { ok: true, data: { status: "ready", session: "sA", cues: [cue(500, "遅い")], next: 501, covered: [[0, 1010]] } };
+      await gate; // A's request hangs (JuraCore stalled) while the viewer clicks B and comes back
+      return { ok: true, data: v1({ cursor: 501, cues: [cue(500, "遅い")], coverage: [span(0, 1010)] }) };
     }
-    return { ok: true, data: { status: "ready", session: "sA", cues: [], next: 0 } };
+    return { ok: true, data: v1({ full: true, cursor: 1 }) };
   };
   api.state.videoId = "A";
   api.state.video = { currentTime: 1000, paused: false };
-  api.state.since = 500;
+  api.state.cursor = 500;
   api.state.serverSession = "sA";
   const first = api.sync();
-  assert.equal(bodies[0].since, 500);
+  assert.equal(bodies[0].cursor, 500);
   api.onVideoChanged("B");
   api.onVideoChanged("A"); // both syncs are dropped: A's request is still out
   assert.equal(bodies.length, 1);
   release();
   await first;
-  // The stale answer used to set `since` to 501, so cues 0..499 were never fetched again.
-  assert.equal(api.state.since, 0);
+  // A stale answer taken here would apply a diff against a set no longer held.
+  assert.equal(api.state.cursor, null);
   assert.deepEqual(plain(api.state.cues), []);
   assert.deepEqual(plain(api.state.covered), []);
   assert.equal(api.state.serverSession, null);
   assert.equal(api.state.serverStatus, "connecting");
   await api.sync();
-  assert.equal(bodies[1].since, 0);
+  assert.equal(bodies[1].cursor, null);
 });
 
-test("an error answered by a running server is not 'offline', and keeps the server's words", async () => {
-  for (const error of ["invalid video_id", "division by zero", "origin not allowed"]) {
+test("an error answered by a running JuraCore is not 'offline', and keeps its words", async () => {
+  for (const [code, error] of [["bad_request", "invalid playhead"], ["internal", "division by zero"], ["origin_denied", "origin not allowed"]]) {
     const { api, sandbox, sent } = loadContent();
     await settled();
     sandbox.browser.runtime.sendMessage = async (msg) => {
       sent.push(msg);
-      return msg.path === "/sync" ? { ok: false, error, data: { ok: false, error } } : { ok: true }; // a 4xx/5xx, as apiRequest passes it on
+      return msg.type === "syncTab" ? { ok: false, code, error, data: { error: { code, message: error } } } : { ok: true }; // JuraCore refused
     };
     const el = statusElement();
     api.state.statusEl = el;
     api.state.videoId = "abcdef1234";
     api.state.video = { currentTime: 12, paused: false };
-    api.mergeCues([{ id: 0, start: 10, end: 13, text: "いち" }]);
+    merge(api, [{ id: 0, start: 10, end: 13, text: "いち" }]);
     await api.sync();
     assert.equal(api.state.offline, false, error);
     assert.equal(api.state.serverStatus, "error", error);
     assert.equal(api.state.serverError, error);
-    assert.equal(el.textContent, `Shisu-ko: ${error}`); // used to say the server was offline
+    assert.equal(el.textContent, `Shisu-ko: ${error}`); // not "JuraCore is not running"
     assert.ok(el.classes.has("shisuko-status-error"));
   }
   // Unreachable is still offline, with the fixed hint.
   const { api, sandbox } = loadContent();
   await settled();
-  sandbox.browser.runtime.sendMessage = async (msg) => (msg.path === "/sync" ? { ok: false, offline: true, error: "Server unreachable" } : { ok: true });
+  sandbox.browser.runtime.sendMessage = async (msg) => (msg.type === "syncTab" ? { ok: false, offline: true, error: "JuraCore is not running" } : { ok: true });
   const el = statusElement();
   api.state.statusEl = el;
   api.state.videoId = "abcdef1234";
@@ -2740,35 +2856,34 @@ test("an error answered by a running server is not 'offline', and keeps the serv
   await api.sync();
   assert.equal(api.state.offline, true);
   assert.equal(api.state.serverStatus, "offline");
-  assert.equal(el.textContent, "Shisu-ko server offline. Start it with server/run.cmd or docker/up.cmd");
+  assert.equal(el.textContent, "JuraCore is not running. Start it from the Shisu-ko popup, or install it");
 });
 
-test("the background gone, or something not ours on the port, is 'offline', not a refusal by the server", async () => {
+test("the background gone is 'offline', not a refusal by JuraCore; something not JuraCore on the port is an error", async () => {
   const cases = [
     // sendMessage's own {ok, error} during a reload or a worker restart, in both of its shapes.
     ["rejects", () => Promise.reject(new Error("Could not establish connection. Receiving end does not exist."))],
     ["throws", () => { throw new Error("Extension context invalidated."); }],
-    ["non-JSON", async () => ({ ok: false, error: "Server returned a non-JSON response" })],
   ];
   for (const [name, answer] of cases) {
     const { api, sandbox } = loadContent();
     await settled();
-    sandbox.browser.runtime.sendMessage = (msg) => (msg.path === "/sync" ? answer(msg) : Promise.resolve({ ok: true }));
+    sandbox.browser.runtime.sendMessage = (msg) => (msg.type === "syncTab" ? answer(msg) : Promise.resolve({ ok: true }));
     const el = statusElement();
     api.state.statusEl = el;
     api.state.videoId = "abcdef1234";
     api.state.video = { currentTime: 12, paused: false };
-    api.mergeCues([{ id: 0, start: 10, end: 13, text: "いち" }]);
+    merge(api, [{ id: 0, start: 10, end: 13, text: "いち" }]);
     await api.sync();
     assert.equal(api.state.offline, true, name); // used to show the exception's text as the server's verdict
     assert.equal(api.state.serverStatus, "offline", name);
-    assert.equal(el.textContent, "Shisu-ko server offline. Start it with server/run.cmd or docker/up.cmd", name);
+    assert.equal(el.textContent, "JuraCore is not running. Start it from the Shisu-ko popup, or install it", name);
   }
-  // An HTTP error with an empty body (a bare 502 from a proxy) is still an answer from the port:
-  // `data` null, not missing.
+  // Something that answers on the port without JuraCore's envelope (the background's
+  // "not_juracore", a bare 502 from a proxy) is an answer: an error, not offline.
   const { api, sandbox } = loadContent();
   await settled();
-  sandbox.browser.runtime.sendMessage = async (msg) => (msg.path === "/sync" ? { ok: false, error: "HTTP 502", data: null } : { ok: true });
+  sandbox.browser.runtime.sendMessage = async (msg) => (msg.type === "syncTab" ? { ok: false, code: "http_502", error: "HTTP 502", data: { error: { code: "http_502", message: "HTTP 502" } } } : { ok: true });
   const el = statusElement();
   api.state.statusEl = el;
   api.state.videoId = "abcdef1234";
@@ -2799,20 +2914,21 @@ function panel(loaded) {
   };
   Object.assign(api.state, { root: stubElement("div"), transcriptEl: stubElement("div"), transcriptList: list, subBox: stubElement("div"), subText: stubElement("span") });
   api.state.settings.showTranscript = true;
-  return { list, counts, ids: () => list.children.map((line) => Number(line.dataset.id)), reset: () => { counts.created = 0; counts.replaced = 0; } };
+  // The JuraCore ids of the lines, in their order (dataset.id is the page's own id).
+  return { list, counts, ids: () => list.children.map((line) => api.state.cueById.get(Number(line.dataset.id)).rid), reset: () => { counts.created = 0; counts.replaced = 0; } };
 }
 
-const at = (id, start) => ({ id, start, end: start + 1, text: `c${id}`, seg: id });
+const at = (id, start) => ({ id, start, end: start + 1, text: `c${id}` });
 
 test("a settings change leaves the transcript panel alone; a panel shown again only renders what is pending", () => {
   const loaded = loadContent();
   const { api, onSettingsChanged } = loaded;
   const { list, counts, ids, reset } = panel(loaded);
-  api.mergeCues([at(0, 0), at(1, 10), at(2, 20)]);
+  merge(api, [at(0, 0), at(1, 10), at(2, 20)]);
   assert.deepEqual(ids(), [0, 1, 2]);
   assert.equal(counts.replaced, 1); // the first cues replace the placeholder
   reset();
-  api.setSubtitle(api.cueById(1));
+  api.setSubtitle(byRid(api, 1));
   assert.ok(list.children[1].classList.contains("shisuko-active"));
   list.scrollTop = 4321; // the reader scrolled away
   // What the popup saves on every slider tick: the whole settings object, here with one value changed.
@@ -2828,8 +2944,8 @@ test("a settings change leaves the transcript panel alone; a panel shown again o
   // Hidden, two lines arrive in order and the active line moves on; shown again, only those two
   // are built and the highlight catches up.
   onSettingsChanged({ settings: { newValue: Object.assign({}, plain(api.state.settings), { showTranscript: false }) } }, "local");
-  api.mergeCues([at(3, 30), at(4, 40)]);
-  api.setSubtitle(api.cueById(3));
+  merge(api, [at(3, 30), at(4, 40)]);
+  api.setSubtitle(byRid(api, 3));
   assert.equal(counts.created, 0);
   assert.equal(list.children.length, 3);
   onSettingsChanged({ settings: { newValue: Object.assign({}, plain(api.state.settings), { showTranscript: true }) } }, "local");
@@ -2845,19 +2961,19 @@ test("cues transcribed behind the rendered lines are inserted in place, never re
   const loaded = loadContent();
   const { api } = loaded;
   const { list, counts, ids, reset } = panel(loaded);
-  const order = () => plain(api.state.cues.map((c) => c.id));
-  api.mergeCues([at(0, 0), at(1, 10), at(2, 20), at(3, 5400), at(4, 5410)]); // watched the start, jumped to 1:30:00
+  const order = () => plain(api.state.cues.map((c) => c.rid));
+  merge(api, [at(0, 0), at(1, 10), at(2, 20), at(3, 5400), at(4, 5410)]); // watched the start, jumped to 1:30:00
   reset();
-  api.setSubtitle(api.cueById(4));
+  api.setSubtitle(byRid(api, 4));
   // Seeked back to 0:45:00: every window the server finishes there sorts in behind the last lines.
-  api.mergeCues([at(5, 2700), at(6, 2704), at(7, 2708)]);
+  merge(api, [at(5, 2700), at(6, 2704), at(7, 2708)]);
   assert.equal(counts.created, 12);
   assert.equal(counts.replaced, 0); // used to rebuild all eight lines
   assert.deepEqual(ids(), order());
   assert.deepEqual(ids(), [0, 1, 2, 5, 6, 7, 3, 4]);
   reset();
   // A batch spread over the whole array: before the first line, between existing ones, after the last.
-  api.mergeCues([at(8, -1), at(9, 15), at(10, 2702), at(11, 6000), at(12, 5405)]);
+  merge(api, [at(8, -1), at(9, 15), at(10, 2702), at(11, 6000), at(12, 5405)]);
   assert.equal(counts.created, 20);
   assert.equal(counts.replaced, 0);
   assert.deepEqual(ids(), order());
@@ -2865,24 +2981,24 @@ test("cues transcribed behind the rendered lines are inserted in place, never re
   assert.ok(list.children[11].classList.contains("shisuko-active")); // still the line being read
   reset();
   // The same start as the last line, with an earlier end: sorted in front of it.
-  api.mergeCues([{ id: 13, start: 6000, end: 6000.5, text: "c13", seg: 13 }]);
+  merge(api, [{ id: 13, start: 6000, end: 6000.5, text: "c13", seg: 13 }]);
   assert.deepEqual(ids(), order());
   assert.deepEqual(ids().slice(-2), [13, 11]);
   assert.equal(counts.replaced, 0);
   reset();
   // Still in order after all that: the append path.
-  api.mergeCues([at(14, 7000)]);
+  merge(api, [at(14, 7000)]);
   assert.equal(counts.created, 4);
   assert.equal(counts.replaced, 0);
   assert.deepEqual(ids(), order());
-  for (const cue of api.state.cues) assert.equal(api.state.lineById.get(cue.id), list.children[order().indexOf(cue.id)]);
+  for (const cue of api.state.cues) assert.equal(api.state.lineById.get(cue.id), list.children[order().indexOf(cue.rid)]);
   reset();
   // Dropped cues (another video, a new session) still rebuild: the placeholder, then the first lines.
   api.onVideoChanged("zyxwvu9876");
   assert.equal(counts.replaced, 1);
   assert.equal(list.children.length, 1);
   assert.equal(list.children[0].textContent, "No transcript yet.");
-  api.mergeCues([at(0, 0)]);
+  merge(api, [at(0, 0)]);
   assert.equal(counts.replaced, 2);
   assert.deepEqual(ids(), [0]);
 });
@@ -2891,11 +3007,11 @@ test("out-of-order cues that arrived while the panel was hidden are inserted onc
   const loaded = loadContent();
   const { api, onSettingsChanged } = loaded;
   const { counts, ids, reset } = panel(loaded);
-  api.mergeCues([at(0, 0), at(1, 100), at(2, 200)]);
+  merge(api, [at(0, 0), at(1, 100), at(2, 200)]);
   onSettingsChanged({ settings: { newValue: Object.assign({}, plain(api.state.settings), { showTranscript: false }) } }, "local");
   reset();
-  api.mergeCues([at(3, 50)]); // behind
-  api.mergeCues([at(4, 300)]); // in order again
+  merge(api, [at(3, 50)]); // behind
+  merge(api, [at(4, 300)]); // in order again
   assert.equal(counts.created, 0);
   onSettingsChanged({ settings: { newValue: Object.assign({}, plain(api.state.settings), { showTranscript: true }) } }, "local");
   assert.equal(counts.created, 8);
@@ -2907,23 +3023,24 @@ test("out-of-order cues that arrived while the panel was hidden are inserted onc
 
 test("a click or hover the viewer did not make (isTrusted false) mines, seeks and pauses nothing", () => {
   const { api, sent } = loadContent();
-  api.mergeCues([{ id: 0, start: 4, end: 7, text: "これはテスト字幕です" }]);
+  merge(api, [{ id: 0, start: 4, end: 7, text: "これはテスト字幕です" }]);
   api.state.videoId = "abcdef1234";
-  api.state.activeCueId = 0;
+  api.state.activeCueId = byRid(api, 0).id;
   let paused = 0;
   api.state.video = { currentTime: 5, paused: false, ended: false, pause: () => { paused++; }, play: async () => {} };
-  // A mine is a request the next /sync carries: state.mining holds it until the server answers.
-  const mines = () => sent.filter((m) => m.type === "api" && m.body && m.body.mine);
+  // A mine is a JuraCore operation: state.mining holds it until JuraCore gives it a final state.
+  api.state.results = { [R]: 1 };
+  const mines = () => sent.filter((m) => m.type === "mine");
   const click = (isTrusted, target) => ({ isTrusted, target, preventDefault: () => {}, stopPropagation: () => {} });
 
   api.onMineClick(click(false)); // document.querySelector(".shisuko-mine").click() from a page script
   assert.equal(api.state.mining, null);
   assert.equal(mines().length, 0);
   api.onMineClick(click(true));
-  assert.equal(api.state.mining.cue_id, 0);
+  assert.equal(api.state.mining.body.selection.cue.id, 0);
   assert.equal(mines().length, 1);
 
-  const line = { dataset: { id: "0", start: "4" } };
+  const line = { dataset: { id: String(byRid(api, 0).id), start: "4" } };
   const mineButton = { closest: (sel) => (sel === ".shisuko-line" ? line : null) };
   const target = { closest: (sel) => (sel === ".shisuko-line-mine" ? mineButton : sel === ".shisuko-time" ? { closest: () => line } : null) };
   api.state.mining = null;
@@ -2931,7 +3048,7 @@ test("a click or hover the viewer did not make (isTrusted false) mines, seeks an
   assert.equal(api.state.mining, null);
   assert.equal(api.state.video.currentTime, 5);
   api.onTranscriptClick(click(true, target));
-  assert.equal(api.state.mining.cue_id, 0);
+  assert.equal(api.state.mining.body.selection.cue.id, 0);
 
   api.onSubtitleEnter({ isTrusted: false });
   assert.equal(paused, 0);
@@ -2972,10 +3089,10 @@ test("a Short reached from a watch page is followed on the Shorts player, not th
   const byQuery = { "#movie_player": movie.player, ".html5-video-player": movie.player, "#shorts-player": shorts.player, "video.html5-main-video": movie.video };
   sandbox.document.querySelector = (sel) => byQuery[sel] || null;
   await settled(); // the boot's discover(): the watch page
-  const syncs = () => sent.filter((m) => m.path === "/sync").map((m) => m.body);
+  const syncs = () => syncsIn(sent).map((m) => m.body);
   assert.equal(api.state.player, movie.player);
   assert.equal(syncs()[0].video_id, "WATCHID1234");
-  assert.equal(syncs()[0].t, 123.4);
+  assert.equal(syncs()[0].playhead, 123.4);
   sent.length = 0;
 
   sandbox.location.href = "https://www.youtube.com/shorts/SHORTID1234";
@@ -2987,7 +3104,7 @@ test("a Short reached from a watch page is followed on the Shorts player, not th
   assert.equal(api.state.videoId, "SHORTID1234");
   // The Short's own clock, not the hidden video's: the server used to be asked for the Short at
   // 123.4 s of a paused video it then fetched and transcribed whole, for cues nobody could see.
-  assert.deepEqual(plain(syncs().map((b) => [b.video_id, b.t, b.paused])), [["SHORTID1234", 2.5, false]]);
+  assert.deepEqual(plain(syncs().map((b) => [b.video_id, b.playhead, b.paused])), [["SHORTID1234", 2.5, false]]);
 
   // Back on a watch page, #movie_player is the one again.
   sandbox.location.href = "https://www.youtube.com/watch?v=WATCHID1234";
@@ -3053,7 +3170,7 @@ test("an ad no longer holds up /sync: the request carries the video's own positi
   const classes = new Set(["ad-showing"]);
   api.state.player = { classList: { contains: (c) => classes.has(c) }, removeEventListener: () => {} };
   api.state.video = { currentTime: 3.2, paused: false }; // the pre-roll ad, on its own clock
-  const bodies = () => sent.filter((m) => m.path === "/sync").map((m) => [m.body.t, m.body.paused]);
+  const bodies = () => syncsIn(sent).map((m) => [m.body.playhead, m.body.paused]);
   api.onVideoChanged("abcdef1234");
   await settled();
   // Used to send nothing until the ad was over, so the server fetched and transcribed nothing
@@ -3097,12 +3214,12 @@ test("findActiveCue holds a line over a gap whose blank, after the linger, would
   // The server leaves gaps of 0.5 s and more open, so this is the commonest gap there is. With
   // the default linger of 0.3 s and the next line up 0.05 s early, only 0.15 s of it would be
   // blank: a render tick of empty box, judged on the whole gap until now.
-  api.mergeCues([{ id: 0, start: 0, end: 10, text: "A" }, { id: 1, start: 10.5, end: 20, text: "B" }]);
+  merge(api, [{ id: 0, start: 0, end: 10, text: "A" }, { id: 1, start: 10.5, end: 20, text: "B" }]);
   for (const t of [10.2, 10.3, 10.35, 10.4]) assert.equal(api.findActiveCue(t).text, "A", String(t));
   assert.equal(api.findActiveCue(10.45).text, "B");
   // A gap whose blank is a real pause stays one.
   const wide = loadContent().api;
-  wide.mergeCues([{ id: 0, start: 0, end: 10, text: "A" }, { id: 1, start: 10.7, end: 20, text: "B" }]);
+  merge(wide, [{ id: 0, start: 0, end: 10, text: "A" }, { id: 1, start: 10.7, end: 20, text: "B" }]);
   assert.equal(wide.findActiveCue(10.3).text, "A");
   assert.equal(wide.findActiveCue(10.35), null);
   assert.equal(wide.findActiveCue(10.6), null);
@@ -3110,7 +3227,7 @@ test("findActiveCue holds a line over a gap whose blank, after the linger, would
   // Without a linger the same 0.5 s gap is 0.45 s of blank: a pause.
   const bare = loadContent().api;
   bare.state.settings.lingerSeconds = 0;
-  bare.mergeCues([{ id: 0, start: 0, end: 10, text: "A" }, { id: 1, start: 10.5, end: 20, text: "B" }]);
+  merge(bare, [{ id: 0, start: 0, end: 10, text: "A" }, { id: 1, start: 10.5, end: 20, text: "B" }]);
   assert.equal(bare.findActiveCue(10.05).text, "A");
   assert.equal(bare.findActiveCue(10.2), null);
 });
@@ -3168,7 +3285,7 @@ test("the arrow keys leave YouTube's focused sliders, menus and dialog controls 
 
   const jumps = (target) => {
     const { api } = loadContent();
-    api.mergeCues([{ id: 0, start: 0, end: 2, text: "いち" }, { id: 1, start: 5, end: 7, text: "に" }]);
+    merge(api, [{ id: 0, start: 0, end: 2, text: "いち" }, { id: 1, start: 5, end: 7, text: "に" }]);
     api.state.videoId = "abcdef1234";
     api.state.covered = [[0, 30]];
     api.state.video = { currentTime: 3, paused: true };
@@ -3200,25 +3317,25 @@ test("updateStatus shows a session error only as text, capped like the model err
   api.state.serverError = "e".repeat(161);
   api.updateStatus();
   assert.equal(el.textContent, `Shisu-ko: ${"e".repeat(159)}…`); // used to run the whole way
-  // Not a string is not the server's words: neither "[object Object]" nor "a,b".
-  const object = await syncWith({ status: "error", error: { code: 5 } });
+  // An error object's message is JuraCore's words; anything that is not a string is not shown:
+  // neither "[object Object]" nor "a,b".
+  const object = await syncWith(v1({ status: "error", error: { code: "internal", message: { x: 5 } } }));
   assert.equal(object.api.state.serverError, null);
-  const list = await syncWith({ status: "error", error: ["a", "b"] });
+  const list = await syncWith(v1({ status: "error", error: ["a", "b"] }));
   assert.equal(list.api.state.serverError, null);
-  const words = await syncWith({ status: "error", error: "This video is only available to members" });
+  const words = await syncWith(v1({ status: "error", error: { code: "internal", message: "This video is only available to members" } }));
   assert.equal(words.api.state.serverError, "This video is only available to members");
-  // The 500 path, where the raw exception comes as the error (with the body as `data`, the way
-  // apiRequest passes an HTTP error on), is capped the same way.
+  // A request JuraCore refused, its raw message as the error, is capped the same way.
   const { api: five, sandbox } = loadContent();
   await settled();
-  const http = (error) => ({ ok: false, error, data: { ok: false, error } });
-  sandbox.browser.runtime.sendMessage = async (msg) => (msg.path === "/sync" ? http("x".repeat(400)) : { ok: true });
+  const http = (error) => ({ ok: false, code: "internal", error, data: { error: { code: "internal", message: error } } });
+  sandbox.browser.runtime.sendMessage = async (msg) => (msg.type === "syncTab" ? http("x".repeat(400)) : { ok: true });
   five.state.statusEl = statusElement();
   five.state.videoId = "abcdef1234";
   five.state.video = { currentTime: 12, paused: false };
   await five.sync();
   assert.equal(five.state.statusEl.textContent, `Shisu-ko: ${"x".repeat(159)}…`);
-  sandbox.browser.runtime.sendMessage = async (msg) => (msg.path === "/sync" ? http({ code: 5 }) : { ok: true });
+  sandbox.browser.runtime.sendMessage = async (msg) => (msg.type === "syncTab" ? http({ code: 5 }) : { ok: true });
   await five.sync();
   assert.equal(five.state.statusEl.textContent, "Shisu-ko: error");
 });
@@ -3420,183 +3537,269 @@ test("leaving a box outside the player for the page resumes; for a dictionary po
   assert.equal(plays, 1);
 });
 
-// ------------------------------------------------------------------ mining through the server
+// ------------------------------------------------------------------ mining through JuraCore
 
-// The server mines (Miner in server.py). The tab sends the popup's Anki settings with every /sync,
-// the viewer's own mine with the next ones until the answer's `mined` log reports it, and toasts
-// what the log says.
+// JuraCore mines. The tab hands the popup's Anki settings to the background with every sync (the
+// session's enrichment registration), sends the viewer's own mine as one operation (POST /v1/mine),
+// asks again with the same body while JuraCore has no final answer, and toasts the outcome.
 
-test("ankiForSync sends the popup's field names and clip settings, trimmed and clamped", () => {
+test("ankiForSync builds the enrichment registration from the popup's fields and clip settings, trimmed and clamped", () => {
   const { api } = loadContent();
   assert.deepEqual(plain(api.ankiForSync(api.state.settings)), {
-    auto: true, picture: "Picture", audio: "SentenceAudio", sentence: "", word: "", pad_ms: 200, format: "mp3",
+    auto: true, fields: { word: "", sentence: "", sentence_audio: "SentenceAudio", picture: "Picture" }, audio: { format: "mp3", pad_ms: 200 },
   });
   const custom = { autoMine: false, ankiImageField: " picture ", ankiAudioField: "sentenceAudio", ankiSentenceField: "Sentence",
     ankiWordField: "Expression", clipPaddingMs: 99999, clipFormat: "wav" };
   assert.deepEqual(plain(api.ankiForSync(custom)), {
-    auto: false, picture: "picture", audio: "sentenceAudio", sentence: "Sentence", word: "Expression", pad_ms: 2000, format: "wav",
+    auto: false, fields: { word: "Expression", sentence: "Sentence", sentence_audio: "sentenceAudio", picture: "picture" }, audio: { format: "wav", pad_ms: 2000 },
   });
-  assert.equal(api.ankiForSync({ clipPaddingMs: "junk", clipFormat: "ogg" }).pad_ms, 0);
-  assert.equal(api.ankiForSync({ clipFormat: "ogg" }).format, "mp3");
+  assert.equal(api.ankiForSync({ clipPaddingMs: "junk", clipFormat: "ogg" }).audio.pad_ms, 0);
+  assert.equal(api.ankiForSync({ clipFormat: "ogg" }).audio.format, "mp3");
 });
 
-test("a mine rides /sync until the log answers it, and the answer is toasted", async () => {
-  const { api, sandbox } = loadContent();
+test("an operation id is 128 random bits as hex, new for every mine", () => {
+  const { api } = loadContent();
+  const a = api.newOperationId();
+  assert.match(a, /^[0-9a-f]{32}$/); // within the contract's ^[A-Za-z0-9_-]{16,64}$, and nothing fixed up front
+  assert.notEqual(api.newOperationId(), a);
+});
+
+// A tab with one line on screen, the background answering each mine from `answers` (the last one
+// again once they run out) and every save with its message; `clock` moves the page's Date.
+async function mining(answers, settings) {
+  const loaded = loadContent();
+  const { api, sandbox } = loaded;
   await settled();
   api.state.toastEl = sandbox.document.createElement("div");
-  const bodies = serverAnswering(sandbox, [
-    { status: "ready", session: "s1", cues: [cue(0, "これはテスト字幕です")], next: 1, covered: [[0, 30]], mined: [], mined_next: 4 },
-    { status: "ready", session: "s1", cues: [], next: 1, covered: [[0, 30]], mined: [], mined_next: 4 },
-    { status: "ready", session: "s1", cues: [], next: 1, covered: [[0, 30]], mined: [], mined_next: 4 },
-  ]);
+  const clock = { now: 1_000_000 };
+  sandbox.Date = { now: () => clock.now };
+  const sent = [];
+  sandbox.browser.runtime.sendMessage = async (msg) => {
+    sent.push(JSON.parse(JSON.stringify(msg)));
+    if (msg.type === "mine") return answers.length > 1 ? answers.shift() : answers[0];
+    if (msg.type === "saveMine") return { ok: true, message: "No Anki to mine into: saved the picture and the audio to Downloads/shisu-ko-mining" };
+    return { ok: true };
+  };
+  Object.assign(api.state.settings, settings || {});
+  merge(api, [{ id: 7, start: 4, end: 7, text: "これはテスト字幕です" }]);
+  api.state.results = { [R]: 3 };
   api.state.videoId = "abcdef1234";
-  api.state.video = { currentTime: 0.5, paused: true };
-  await api.sync();
-  assert.equal(bodies[0].mined_since, null, "a fresh page asks where the log stands");
-  assert.deepEqual(plain(bodies[0].anki), plain(api.ankiForSync(api.state.settings)));
-  assert.equal("mine" in bodies[0], false);
-  assert.equal(api.state.minedSince, 4);
+  api.state.video = { currentTime: 5, paused: true, videoWidth: 1920, videoHeight: 1080 };
+  api.state.activeCueId = byRid(api, 7).id;
+  const mines = () => sent.filter((m) => m.type === "mine").map((m) => m.body);
+  const saves = () => sent.filter((m) => m.type === "saveMine");
+  return { ...loaded, clock, sent, mines, saves };
+}
 
-  api.state.activeCueId = 0;
-  api.mineCurrent(); // Alt+Shift+M: the next /sync goes out at once
+const op = (state, patch) => ({ operation_id: "x".repeat(32), kind: "attach", state, outcome: null, note_id: null, fields: [], media: [], error: null, repeat: false, ...patch });
+const done = (patch) => ({ ok: true, status: 200, data: op("done", { outcome: "attached", note_id: 9, fields: ["Picture", "SentenceAudio"], ...patch }) });
+const pending = (state = "pending") => ({ ok: true, status: 202, data: op(state) });
+
+test("a mine is one JuraCore operation: the newest card, explicitly, and the line at the revision held", async () => {
+  const { api, mines } = await mining([done()]);
+  api.mineCurrent(); // Alt+Shift+M
   await settled();
-  const nonce = api.state.mining.nonce;
-  assert.deepEqual(plain(bodies[1].mine), { cue_id: 0, nonce, session: "s1" });
-  assert.equal(bodies[1].mined_since, 4);
-  assert.equal(api.shouldSync(idle(), NOW), false);
-  assert.equal(api.shouldSync(idle({ mining: true, standby: true }), NOW), true, "a pending mine asks every tick");
-  await api.sync(); // no answer for it yet: sent again, under the same nonce
-  assert.equal(bodies[2].mine.nonce, nonce);
-
-  api.takeMined({ mined: [{ seq: 4, nonce, ok: true, status: "attached", message: "Added Picture + SentenceAudio to the newest Anki card", note: 9 }], mined_next: 5 });
+  const [body] = mines();
+  assert.match(body.operation_id, /^[0-9a-f]{32}$/);
+  assert.deepEqual(plain({ ...body, operation_id: null }), {
+    operation_id: null, kind: "attach",
+    selection: { source: "youtube:abcdef1234", range: [4, 7], text: "これはテスト字幕です", cue: { result: R, id: 7, revision: 3 } },
+    attach: { newest: true },
+  });
   assert.equal(api.state.mining, null);
-  assert.equal(api.state.minedSince, 5);
   assert.equal(api.state.toastEl.textContent, "Added Picture + SentenceAudio to the newest Anki card");
   assert.equal(api.state.toastEl.className, "shisuko-toast shisuko-toast-ok");
-
-  // The viewer's mine that attached nothing says why; another mine's answer is not ours.
+  // A result this tab holds no revision for: the line goes as what the viewer saw, without a cue.
+  api.state.results = {};
   api.mineCurrent();
-  const second = api.state.mining.nonce;
-  api.takeMined({ mined: [{ seq: 5, nonce: "someone-else", ok: false, status: "no_note", message: "elsewhere", note: null }], mined_next: 6 });
-  assert.equal(api.state.mining.nonce, second);
-  api.takeMined({ mined: [{ seq: 6, nonce: second, ok: false, status: "no_note", message: "No card was added today.", note: null }], mined_next: 7 });
+  await settled();
+  assert.equal("cue" in mines()[1].selection, false);
+});
+
+test("a pending or uncertain mine is asked again with the same body, only every MINE_RETRY_MS", async () => {
+  const { api, clock, mines } = await mining([pending(), pending("uncertain"), { ok: false, timedOut: true, error: "JuraCore timed out" }, done()]);
+  const retry = constant("content.js", "MINE_RETRY_MS");
+  api.mineCurrent();
+  await settled();
+  assert.equal(mines().length, 1);
+  assert.ok(api.state.mining, "a 202 leaves the mine open");
+  assert.equal(api.shouldSync(idle({ mining: true }), NOW), true, "an open mine syncs every tick");
+  api.pumpMine(); // the next tick, too soon
+  await settled();
+  assert.equal(mines().length, 1);
+  for (let i = 2; i <= 4; i++) {
+    clock.now += retry;
+    api.pumpMine();
+    await settled();
+    assert.equal(mines().length, i);
+  }
+  assert.equal(new Set(mines().map((b) => JSON.stringify(b))).size, 1, "every ask is the same operation");
   assert.equal(api.state.mining, null);
-  assert.equal(api.state.toastEl.textContent, "No card was added today.");
+  assert.equal(api.state.toastEl.textContent, "Added Picture + SentenceAudio to the newest Anki card");
+});
+
+test("a second mine while one is open says so and sends nothing", async () => {
+  const { api, mines } = await mining([pending()]);
+  api.mineCurrent();
+  await settled();
+  api.mineCurrent();
+  assert.equal(api.state.toastEl.textContent, "Still mining the last line…");
+  assert.equal(mines().length, 1);
+});
+
+test("what a finished mine did, in its toast", () => {
+  const { api } = loadContent();
+  assert.deepEqual(plain(api.mineDoneText({ outcome: "attached", fields: ["Picture"] })), { text: "Added Picture to the newest Anki card", kind: "ok" });
+  assert.deepEqual(plain(api.mineDoneText({ outcome: "attached", fields: [] })), { text: "Mined", kind: "ok" });
+  assert.deepEqual(plain(api.mineDoneText({ outcome: "created" })), { text: "Created a card in Anki", kind: "ok" });
+  assert.equal(api.mineDoneText({ outcome: "duplicate" }).kind, "warn");
+  assert.deepEqual(plain(api.mineDoneText({ outcome: "nothing_to_fill" })), { text: "The newest Anki card already has its audio and picture", kind: "warn" });
 });
 
 test("with no Anki to mine into, the line goes to Downloads with the frame taken at the mine", async () => {
-  const { api, sandbox } = loadContent();
-  await settled();
-  api.state.toastEl = sandbox.document.createElement("div");
-  const sent = [];
-  sandbox.browser.runtime.sendMessage = async (msg) => {
-    sent.push(msg);
-    return msg.type === "saveMine" ? { ok: true, message: "No Anki to mine into: saved the picture and the audio to Downloads/shisu-ko-mining" } : { ok: true };
-  };
-  api.mergeCues([{ id: 0, start: 4, end: 7, text: "これはテスト字幕です" }]);
-  api.state.videoId = "abcdef1234";
-  api.state.video = { currentTime: 5, paused: true, videoWidth: 1920, videoHeight: 1080 };
-  api.state.activeCueId = 0;
-  api.state.syncInFlight = true; // the answer is handed in below
-  for (const status of ["unreachable", "off"]) {
-    sent.length = 0;
+  const noAnki = { ok: true, status: 200, data: op("failed", { error: { code: "anki_unavailable", message: "AnkiConnect did not answer" } }) };
+  const noMining = { ok: false, code: "not_implemented", error: "JuraCore cannot mine into an existing card yet", fallback: true };
+  const { api, saves } = await mining([noAnki, noMining, { ok: false, core: "scope", error: "JuraCore did not allow Shisu-ko to mine into Anki", fallback: true }]);
+  for (let i = 1; i <= 3; i++) {
     api.mineCurrent();
-    const { nonce } = api.state.mining;
     assert.equal(api.state.mining.frame, "data:image/jpeg;base64,RlJBTUU=", "drawn while the video shows the line");
-    api.takeMined({ mined: [{ seq: 0, nonce, ok: false, status, message: "Anki is not running or AnkiConnect is not installed", note: null }], mined_next: 1 });
-    assert.equal(api.state.mining, null);
     await settled();
-    assert.deepEqual(plain(sent.filter((m) => m.type === "saveMine")), [{ type: "saveMine", videoId: "abcdef1234", cue: { start: 4, end: 7 }, frame: "data:image/jpeg;base64,RlJBTUU=" }], status);
+    await settled();
+    assert.equal(api.state.mining, null);
+    assert.equal(saves().length, i);
+    assert.deepEqual(plain(saves()[i - 1]), { type: "saveMine", videoId: "abcdef1234", cue: { start: 4, end: 7 }, frame: "data:image/jpeg;base64,RlJBTUU=" });
     assert.equal(api.state.toastEl.textContent, "No Anki to mine into: saved the picture and the audio to Downloads/shisu-ko-mining");
   }
-  // Anki there but the mine refused (no card today, an AnkiConnect error): nothing is saved.
-  sent.length = 0;
-  for (const status of ["no_note", "error"]) {
-    api.mineCurrent();
-    api.takeMined({ mined: [{ seq: 1, nonce: api.state.mining.nonce, ok: false, status, message: "why", note: null }], mined_next: 2 });
-  }
-  await settled();
-  assert.equal(sent.filter((m) => m.type === "saveMine").length, 0);
-  // The switch turned off while the answer was on its way: the answer ends the mine, nothing is saved.
-  api.mineCurrent();
-  api.state.settings.enabled = false;
-  api.takeMined({ mined: [{ seq: 2, nonce: api.state.mining.nonce, ok: false, status: "unreachable", message: "why", note: null }], mined_next: 3 });
-  assert.equal(api.state.mining, null);
-  await settled();
-  assert.equal(sent.filter((m) => m.type === "saveMine").length, 0);
-  api.state.settings.enabled = true;
   // A video that cannot be drawn (DRM, or no frame yet) still saves the audio: the frame is null.
   api.state.video = { currentTime: 5, paused: true, videoWidth: 0, videoHeight: 0 };
   api.mineCurrent();
   assert.equal(api.state.mining.frame, null);
 });
 
-test("a mine is given up when the cues change, the server is gone or it never answers", async () => {
-  const { api, sandbox } = loadContent();
+test("a mine Anki refused for another reason is said, and nothing is saved", async () => {
+  const refused = { ok: true, status: 200, data: op("failed", { error: { code: "internal", message: "the newest card is not a note this template fills" } }) };
+  const { api, saves } = await mining([refused, { ok: false, code: "operation_conflict", error: "operation reused with another request" }]);
+  api.mineCurrent();
   await settled();
-  api.state.toastEl = sandbox.document.createElement("div");
-  let clock = Date.now();
-  sandbox.Date = { now: () => clock };
-  api.mergeCues([{ id: 0, start: 4, end: 7, text: "これはテスト字幕です" }]);
-  api.state.videoId = "abcdef1234";
-  api.state.video = { currentTime: 5, paused: true };
-  api.state.activeCueId = 0;
-  api.state.syncInFlight = true; // keep the mine pending: nothing goes out in this test
+  assert.equal(api.state.toastEl.textContent, "Mining failed: the newest card is not a note this template fills");
   api.mineCurrent();
-  api.state.cueGeneration++;
-  assert.equal(api.pendingMine(), null);
-  assert.equal(api.state.toastEl.textContent, "Nothing mined: the subtitles changed");
-
-  api.mineCurrent();
-  clock += 91000;
-  assert.equal(api.pendingMine(), null);
-  assert.match(api.state.toastEl.textContent, /no answer from the server/);
-
-  api.mineCurrent();
-  api.state.syncInFlight = false;
-  serverAnswering(sandbox, [{ ok: false, offline: true, error: "Server unreachable" }]);
-  await api.sync();
+  await settled();
+  assert.equal(api.state.toastEl.textContent, "Mining failed: operation reused with another request");
+  assert.equal(saves().length, 0);
   assert.equal(api.state.mining, null);
-  assert.equal(api.state.toastEl.textContent, "Mining failed: Server unreachable");
+});
+
+test("a stale cue mines nothing, says so, and has the next sync fetch the whole set", async () => {
+  const { api } = await mining([{ ok: false, status: 409, code: "stale_cue", error: "cue 7 is no longer in its result" }]);
+  api.state.cursor = 12;
+  api.mineCurrent();
+  await settled();
+  assert.equal(api.state.mining, null);
+  assert.equal(api.state.cursor, null);
+  assert.equal(api.state.toastEl.textContent, "Nothing mined: the subtitles changed. Mine the line again once it is back");
+});
+
+test("a mine is given up when JuraCore is gone or never gives a final answer", async () => {
+  const offline = await mining([{ ok: false, offline: true, error: "JuraCore is not running" }]);
+  offline.api.mineCurrent();
+  await settled();
+  assert.equal(offline.api.state.mining, null);
+  assert.equal(offline.api.state.toastEl.textContent, "Mining failed: JuraCore is not running");
+
+  const slow = await mining([pending()]);
+  slow.api.mineCurrent();
+  await settled();
+  slow.clock.now += constant("content.js", "MINE_TIMEOUT_MS") + 1;
+  slow.api.pumpMine();
+  assert.equal(slow.api.state.mining, null);
+  assert.match(slow.api.state.toastEl.textContent, /JuraCore gave no final answer/);
+  assert.equal(slow.mines().length, 1, "given up, not asked again");
+});
+
+test("the switch turned off ends an open mine: nothing more is sent, nothing saved", async () => {
+  // Off while the answer is on its way: the answer ends the mine and saves nothing.
+  let release;
+  const { api, sandbox, saves } = await mining([]);
+  sandbox.browser.runtime.sendMessage = async (msg) => {
+    if (msg.type === "mine") return new Promise((resolve) => { release = resolve; });
+    return { ok: true };
+  };
+  api.mineCurrent();
+  api.state.settings.enabled = false;
+  release({ ok: true, status: 200, data: op("failed", { error: { code: "anki_unavailable", message: "x" } }) });
+  await settled();
+  assert.equal(api.state.mining, null);
+  assert.equal(saves().length, 0);
+  // Off with the mine still open: the next tick drops it.
+  const open = await mining([pending()]);
+  open.api.mineCurrent();
+  await settled();
+  open.api.state.settings.enabled = false;
+  open.clock.now += 5000;
+  open.api.pumpMine();
+  assert.equal(open.api.state.mining, null);
+  assert.equal(open.mines().length, 1);
+});
+
+test("with a card template set, a mine creates a card from it, the selected word as its word; a bad name sends nothing", async () => {
+  const created = { ok: true, status: 200, data: op("done", { kind: "create", outcome: "created", note_id: 5, fields: ["Sentence"] }) };
+  const { api, sandbox, mines } = await mining([created], { mineTemplate: " default " });
+  sandbox.document.getSelection = () => ({ isCollapsed: false, rangeCount: 1, getRangeAt: () => ({ commonAncestorContainer: api.state.subBox }), toString: () => "字幕" });
+  api.state.subBox = sandbox.document.createElement("div");
+  api.state.subBox.contains = () => true;
+  api.mineCurrent();
+  await settled();
+  const [body] = mines();
+  assert.equal(body.kind, "create");
+  assert.equal("attach" in body, false);
+  assert.deepEqual(plain(body.create), { template: "default", word: "字幕" });
+  assert.equal(api.state.toastEl.textContent, "Created a card in Anki");
+  // A selected word the line does not hold is not the card's word.
+  sandbox.document.getSelection = () => null;
+  api.mineCurrent();
+  await settled();
+  assert.deepEqual(plain(mines()[1].create), { template: "default" });
+
+  const bad = await mining([created], { mineTemplate: "My Template" });
+  bad.api.mineCurrent();
+  await settled();
+  assert.equal(bad.mines().length, 0);
+  assert.equal(bad.api.state.mining, null);
+  assert.match(bad.api.state.toastEl.textContent, /is not a template name/);
 });
 
 test("a mine with the master switch off, or nothing on screen, asks nothing", () => {
   const { api } = loadContent();
-  api.mergeCues([{ id: 0, start: 4, end: 7, text: "これはテスト字幕です" }]);
+  merge(api, [{ id: 0, start: 4, end: 7, text: "これはテスト字幕です" }]);
   api.state.videoId = "abcdef1234";
   api.state.video = { currentTime: 100, paused: true };
   api.mineCurrent(); // no line near the playhead
   assert.equal(api.state.mining, null);
-  api.state.activeCueId = 0;
+  api.state.activeCueId = byRid(api, 0).id;
   api.state.settings.enabled = false;
   api.mineCurrent();
   assert.equal(api.state.mining, null);
 });
 
-test("the server's automatic attaches are toasted when they worked, its refusal of the settings once", () => {
-  const { api, sandbox } = loadContent();
-  api.state.toastEl = sandbox.document.createElement("div");
-  api.takeMined({ mined: [{ seq: 0, nonce: null, ok: false, status: "error", message: "quiet", note: 3 }], mined_next: 1 });
-  assert.equal(api.state.toastEl.textContent, "", "a failed automatic attach is the server log's business");
-  api.takeMined({ mined: [{ seq: 1, nonce: null, ok: true, status: "attached", message: "Added SentenceAudio to the new Anki card", note: 3 }], mined_next: 2 });
-  assert.equal(api.state.toastEl.textContent, "Added SentenceAudio to the new Anki card");
-  api.takeMined({ mined: [], mined_next: 2, anki_error: "anki.picture is not a field name" });
-  assert.equal(api.state.toastEl.textContent, "The server refused the Anki settings: anki.picture is not a field name");
-  api.state.toastEl.textContent = "";
-  api.takeMined({ mined: [], mined_next: 2, anki_error: "anki.picture is not a field name" });
-  assert.equal(api.state.toastEl.textContent, "", "the same refusal is not toasted every second");
-  api.takeMined({ cues: [] }); // an older server: no log at all
-  assert.equal(api.state.minedSince, 2);
+test("a tab leaving its video for no video closes its session; another video needs no word", () => {
+  const { api, sent } = loadContent();
+  api.state.videoId = "abcdef1234";
+  api.onVideoChanged("zyxwvu9876");
+  assert.equal(sent.filter((m) => m.type === "closeSession").length, 0);
+  api.onVideoChanged(null);
+  assert.equal(sent.filter((m) => m.type === "closeSession").length, 1);
+  api.onVideoChanged(null);
+  assert.equal(sent.filter((m) => m.type === "closeSession").length, 1);
 });
 
 test("a paused tab asks every tick until its line is covered, then only beats", async () => {
   const { api, sandbox } = loadContent();
   await settled();
   serverAnswering(sandbox, [
-    { status: "decoding", session: "a", cues: [], next: 0, duration: 1200 },
-    { status: "ready", session: "a", cues: [], next: 0, covered: [], duration: 1200 },
-    { status: "ready", session: "a", cues: [], next: 0, covered: [[0, 30]], duration: 1200 },
-    { status: "ready", session: "a", cues: [], next: 0, covered: [[0, 60]], duration: 1200 },
+    v1({ status: "decoding" }),
+    v1({ coverage: [] }),
+    v1({ coverage: [span(0, 30)] }),
+    v1({ coverage: [span(0, 60)] }),
   ]);
   api.state.videoId = "abcdef1234";
   api.state.video = { currentTime: 10, paused: true };
