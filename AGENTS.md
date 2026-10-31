@@ -8,9 +8,9 @@ The detail behind every section lives in `docs/dev/` (index: `docs/dev/README.md
 
 Shisu-ko shows live Japanese subtitles on YouTube in Firefox and Chrome. The extension is a client of
 JuraCore, a local daemon on `127.0.0.1:8780` that speaks API v1 (contract in the JuraCore repository,
-`api/openapi.yaml`; the switch is `docs/juracore-migration.md`). This repository still holds the old
-Python server and the portal until their replacements are proven; the extension no longer talks to
-them. The old server transcribes
+`api/openapi.yaml`; the switch is `docs/juracore-migration.md`). The phone portal is a JuraCore v1
+client too. This repository still holds the old Python server until JuraCore replaces it; neither
+the extension nor the portal talks to it any more. The old server transcribes
 the video's audio with Whisper (faster-whisper / CTranslate2, or MLX on the Apple GPU), or with a
 Kitsune-Transcribe student (PyTorch, `server/kitsune_engine.py`), a little ahead of the playhead; the
 extension renders the cues as real DOM text so Yomitan can scan them, and can mine a screenshot
@@ -31,9 +31,10 @@ server/       server.py (single file) + setup/run scripts + update.py; runtime d
               kitsune_engine.py: the Kitsune-Transcribe models on PyTorch (loaded by path, torch
               imported lazily); kitsune_setup.py installs PyTorch + requirements-kitsune.txt
               (stdlib only; setup runs it for a Kitsune pick, before the download)
-portal/       the phone portal: portal.py (stdlib server; yt-dlp and PyAV imported lazily), qr.py
-              (the pairing QR code), static/ (the page; lib.js holds its pure helpers and every UI
-              string), tests/; started by server/portal.cmd / portal.sh or `nix run .#portal`
+portal/       the phone portal, a JuraCore v1 client: portal.py (stdlib server; yt-dlp imported
+              lazily), qr.py (the pairing QR code), static/ (the page; lib.js holds its pure helpers
+              and every UI string), tests/ (fake_core.py: a fake JuraCore; ui_check.mjs: the page in
+              headless Chromium); started by server/portal.cmd / portal.sh or `nix run .#portal`
 docker/       Windows wrappers for docker compose, WSL Docker Engine installer
 docs/dev/     developer docs: the full design of each subsystem, its reasons and measurements
 docs/cws/     Chrome Web Store setup: the service account and publisher id cws-listing.yml needs
@@ -242,8 +243,9 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   `engine`, whose `"rocm"` only a passed `server.py --probe-gpu` writes), `server-<port>.lock`,
   `server.log`, `update-check.json` (`UpdateChecker`), the AMD engine's `rocm/` (with its marker `shisuko-rocm.json`), `rocm-starts` and
   `next-model`, `anki-deck.json` (the word colours' automatic deck, `DeckIndexes.save_seen()`),
-  the portal's `portal-state.json` (positions, the card setup, paired devices'
-  token hashes), `portal.json` (an optional card override) and `portal-thumbs/`, and, on Windows,
+  the portal's `portal-state.json` (positions, the mining choice, paired devices'
+  token hashes), `portal-juracore.json` (its JuraCore token or pending request, 0600),
+  `portal.json` (an optional mining override) and `portal-thumbs/`, and, on Windows,
   `native-messaging/shisuko.json` (Firefox's host manifest) and
   `native-messaging/shisuko-chrome.json` (Chrome's). Detail: `docs/dev/cue-building.md`, "Runtime
   data and the cue cache", and `docs/dev/server-runtime.md` for the AMD engine.
@@ -284,11 +286,24 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   beyond yt-dlp's are the watch-history pings (`WatchReporter`), sent only with `--watch-history on`
   and a cookie browser (never in the container), and built from a signed-in player response's own
   tracking URLs, never from yt-dlp's `mark_watched`; what they carry is listed in README.md,
-  `docs/dev/portal.md` and `docs/amo/privacy-policy.md`, which change with them. It talks to the server only through `/sync`, `/clip`
-  and `/health`, using `/sync`'s opt-in `words` and `deck` and its `retrying` / `retry_in` fields,
-  and works without them. The page's word colours run the extension's own `addon/words.js`, which
-  `portal.py` serves from the checkout (`WORDS_JS`), never a copy. It has no built-in card setup: a deck, note type and fields come from the
-  page (or `portal.json`) or nothing is mined. Detail: `docs/dev/portal.md`.
+  `docs/dev/portal.md` and `docs/amo/privacy-policy.md`, which change with them. It talks to
+  JuraCore's API v1 on loopback and to no other Anki path: never AnkiConnect
+  (`test_the_portal_talks_to_no_ankiconnect`), never the old server. It is a native client (`Core`):
+  it asks for `transcribe`, `anki.read` and `anki.write` as `Shisu-ko portal`, keeps the token in
+  `portal-juracore.json` (0600, `write_private_json()`), sends no `Origin`, drops the token on a 401
+  and asks again, and says "waiting for JuraCore access" in its log and on the page until allowed.
+  `--core` is loopback only (`core_address()`). The phone never sees the token, the request's
+  secret, a JuraCore session id or JuraCore's address, and the core is never exposed through the
+  portal. A feature runs only on an advertised capability and a granted scope (`Core.require()`);
+  a missing one is said. Request bodies carry the contract's keys only (JuraCore refuses unknown
+  fields; `fake_core.py` too). One JuraCore session per page and video (`ViewerSession`), with
+  page ids never reused within it and the page's own cursor passed on unchanged. A mine is one
+  `POST /v1/mine` create whose body is built once per job id and resent as it is while JuraCore
+  answers 202; the selection names the cue's `{result, id, revision}`, and a line the session no
+  longer holds is `stale_cue` before anything is written. The page's word colours run the
+  extension's own `addon/words.js`, which `portal.py` serves from the checkout (`WORDS_JS`), never
+  a copy. It has no built-in card layout: a JuraCore card template, chosen or set up in the page (or
+  named in `portal.json`), or nothing is mined. Detail: `docs/dev/portal.md`.
 - No absolute personal paths, no secrets and no `.env` in tracked files. `.env.example` documents it.
 - Line endings: LF everywhere, CRLF only for `*.cmd` (`.gitattributes` enforces this).
 
@@ -372,12 +387,14 @@ code any more); the workflows under
 `.github/workflows/`, the Chrome Web Store's `cws-listing.yml` and `cws-schedule.yml` among them,
 and `scripts/cws.mjs`.
 
-**Phone portal** (`docs/dev/portal.md`). `portal/portal.py`: `Services` (`authorize()`, `pair()`,
-`card()`, `mine()`, `media()`, `health()`), `PortalState` (positions, card, devices), `HlsProxy`
-(`rewrite_master()`, `rewrite_media()`, segments, `frame()` with PyAV), `guess_fields()`,
-`validate_card()`, `add_note_once()`. `portal/static/app.js` drives the page; `lib.js` holds the
-pure parts (link parsing, the timing estimate and `unitTimes()`, `segmentWords()`, retries, the
-resume rule, `STRINGS`).
+**Phone portal** (`docs/dev/portal.md`). `portal/portal.py`: `Core` (JuraCore's access flow,
+`call()`, `require()`, `public()`), `ViewerSession` and `page_sync()` (a JuraCore session as the
+page sees it), `Services` (`authorize()`, `pair()`, `sync()`, `deck_for()`, `in_deck()`,
+`templates()`, `mine()` / `mine_request()`, `save_card()`, `media()`, `health()`), `core_failure()`,
+`PortalState` (positions, the mining choice, devices), `HlsProxy` (`rewrite_master()`,
+`rewrite_media()`, segments), `validate_mining()`, `template_body()`. `portal/static/app.js` drives
+the page; `lib.js` holds the pure parts (link parsing, the timing estimate and `unitTimes()`,
+`segmentWords()`, `cueDiff()`, retries, the resume rule, `STRINGS`).
 
 **Build and tests** (`docs/dev/build-and-test.md`). `scripts/build.mjs` derives Chrome from the
 Firefox source; `_serverlib.py`, `_loadBackground.js` and `_loadContent.js` load the code under test.
@@ -420,8 +437,10 @@ hand, with the venv's Python: `server/kitsune_setup.py` (`--cpu`, `--force`, `--
 `kitsune-0.6b` / `-0.3b` / `-0.1b` (bf16), plus `-fp16`, `-int8`, `-fp8`, `-nvfp4`, `-mxfp4`.
 
 Phone portal: `server\portal.cmd [--mode local|lan|tailscale]` (Windows), `server/portal.sh`, or
-`nix run .#portal`, with the server's venv; `--forget-devices` revokes every paired device. See
-`docs/dev/portal.md`.
+`nix run .#portal`, with the server's venv; `--core host:port` names JuraCore (default
+`127.0.0.1:8780`); `--forget-devices` revokes every paired device. See `docs/dev/portal.md`. The
+page in headless Chromium against a fake JuraCore: `portal/tests/ui_check.mjs` (how to run it is at
+its top; never on ports 8780, 8790 or 8791).
 
 Docker: `docker\up.cmd`, `docker\logs.cmd`, `docker\down.cmd` (or `docker compose up -d` etc.).
 `up.cmd` keeps a minimized "Shisu-ko WSL keep-alive" window open when Docker Engine runs inside
