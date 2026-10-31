@@ -2,23 +2,35 @@
 
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { loadBackground } = require("./_loadBackground");
+const { loadBackground: load, makeMemoryStorage } = require("./_loadBackground");
+const { fakeCore } = require("./_fakeCore");
 
 const plain = (value) => JSON.parse(JSON.stringify(value));
+const TOKEN = `jct_${"b".repeat(64)}`;
 
-// Records every request that actually reached the server, and answers like /sync does. A tab told
-// to stand by never gets here, so `calls` is the honest measure of what the election let through.
+// Records every sync that actually reached JuraCore (a fake one, which let this profile in). A tab
+// told to stand by never gets there, so `calls` is the honest measure of what the election let
+// through.
 function recorder(calls) {
-  return async (url, init) => {
-    calls.push({ url, body: init && init.body ? JSON.parse(init.body) : null });
-    return { ok: true, status: 200, text: async () => JSON.stringify({ status: "ready", cues: [] }) };
+  const core = fakeCore();
+  core.tokens.add(TOKEN);
+  const fetch = async (url, init) => {
+    if (String(url).endsWith("/sync")) calls.push({ url, body: init && init.body ? JSON.parse(init.body) : null });
+    return core.fetch(url, init);
   };
+  fetch.core = core;
+  return fetch;
+}
+
+// The background, with an approved token in storage.
+function loadBackground(opts = {}) {
+  const storage = makeMemoryStorage({ juracoreAccess: { state: "approved", token: TOKEN, scopes: ["transcribe", "media", "anki.read", "anki.write", "models"] } });
+  return load({ storage, ...opts });
 }
 
 const syncMsg = (paused = false) => ({
-  type: "api",
-  path: "/sync",
-  body: { video_id: "abcdef1234", url: "https://www.youtube.com/watch?v=abcdef1234", t: 0, paused, since: 0 },
+  type: "syncTab",
+  body: { video_id: "abcdef1234", playhead: 0, paused, cursor: null, model: "", anki: null },
 });
 
 const status = (answer) => plain(answer).data.status;
@@ -91,7 +103,7 @@ test("the election never names a tab that is not asking", () => {
 
 // ------------------------------------------------------------------ the listener
 
-test("only the first syncing tab reaches the server", async () => {
+test("only the first syncing tab reaches JuraCore", async () => {
   const calls = [];
   const { dispatch } = loadBackground({ fetch: recorder(calls) });
   assert.equal(status(await dispatch(syncMsg(), 1)), "ready");
@@ -229,13 +241,16 @@ test("closing the holding tab frees the right and forgets it was a window's acti
   assert.equal(calls.length, 2);
 });
 
-test("the popup and other paths are never held back", async () => {
+test("the popup and other paths are never held back, and a sync from no tab is refused", async () => {
   const calls = [];
-  const { dispatch, sandbox } = loadBackground({ fetch: recorder(calls) });
+  const fetch = recorder(calls);
+  const { dispatch, sandbox } = loadBackground({ fetch });
   await dispatch(syncMsg(), 1);
-  await dispatch({ type: "api", path: "/health" }, 2); // a second tab asking something else
-  await dispatch({ type: "api", path: "/sync", body: { video_id: "abcdef1234" } }); // the popup: no tab
-  assert.equal(calls.length, 3);
+  const infos = fetch.core.of("/v1/info").length;
+  assert.equal(plain(await dispatch({ type: "coreStatus", fresh: true }, 2)).reachable, true); // a second tab asking something else
+  assert.equal(fetch.core.of("/v1/info").length, infos + 1);
+  assert.equal(plain(await dispatch(syncMsg())).ok, false); // the popup: no tab, no session
+  assert.equal(calls.length, 1);
   assert.equal(sandbox.syncers.has(-1), false, "the popup is no tab and stands in no election");
   assert.equal(status(await dispatch(syncMsg(), 2)), "standby"); // and it did not take the right
 });
@@ -319,7 +334,7 @@ test("the startup seed names the focused window when nothing else has", async ()
 });
 
 test("a playing holder that stops syncing releases the right after the focus window too", () => {
-  const { sandbox } = loadBackground();
+  const { sandbox } = load();
   const { electSyncTab, FOCUS_STALE_MS, HOLD_TIMEOUT_MS } = sandbox;
   const now = 100000;
   // The holder is tab 2, focused, playing, and last heard from between the two timeouts.

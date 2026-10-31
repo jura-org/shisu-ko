@@ -2,49 +2,28 @@
 
 /*
  * Background (event page). Jobs:
- *  1. Proxy API calls from content scripts to the local Whisper server.
- *  2. Own the settings object in browser.storage.local.
- *  3. Sentence mining is the server's (Miner in server.py): it attaches the audio and the picture
- *     to the note Yomitan made, and takes the viewer's own mine through /sync. With no Anki to
- *     write to, the viewer's mine saves the line's audio and a frame to Downloads (saveMine).
- *  4. Start the server for the popup: an extension cannot spawn a process, so the request goes
- *     to the "shisuko" native host (server/native_host.py), which runs the project's launcher.
- *  5. Updates: read the newest release from the server's /health (the server asks GitHub once a
- *     day; the extension makes no request beyond the viewer's machine), tell the viewer (toolbar
- *     badge, one system notification, the popup's banner) and, on request, ask the server to
- *     update itself: POST /update makes it exit so that run.cmd / run.sh run update.py and start
- *     it again. The extension never installs itself; its updates come from addons.mozilla.org
- *     (a Chrome Web Store install, from the store; an unpacked Chrome build, only from the viewer).
- *  6. Word colours: the server reads the Anki deck; the rows it sends with /sync are kept here
- *     and handed to the content script as [word, status, pitch] entries, which colours the words
- *     of every line by them. The extension makes no AnkiConnect call.
+ *  1. Speak JuraCore's API v1 for the content scripts and the popup: the local daemon on
+ *     127.0.0.1:8780 transcribes, mines and reads Anki (docs/juracore-migration.md). Every call
+ *     but /v1/info and the access request carries this extension's token.
+ *  2. Ask JuraCore for access once (POST /v1/clients/request), poll the request until the viewer
+ *     answers it in JuraCore, and keep the token in storage.local. A token JuraCore no longer
+ *     takes (401: revoked, or an "Allow once" that ran out) is dropped and asked for again.
+ *  3. Own the settings object in browser.storage.local.
+ *  4. One tab at a time: the elected tab's syncs open a session on its video, sync its playhead
+ *     and register the session for Anki enrichment; every other tab stands by, its session closed.
+ *  5. Mining is JuraCore's: the viewer's own mine is POST /v1/mine. With no Anki to write to, it
+ *     saves the line's audio and a frame to Downloads instead (saveMine).
+ *  6. Word colours: JuraCore reads the Anki deck; the rows of GET /v1/deck are kept here and
+ *     handed to the content script as [word, status, pitch] entries. No AnkiConnect call.
+ *  7. Start JuraCore for the popup through the "juracore" native host, which JuraCore's installer
+ *     registers. An extension cannot spawn a process.
+ * The extension never installs or updates anything: its own updates come from its store, and
+ * JuraCore's from JuraCore.
  */
 
 const DEFAULT_SETTINGS = SHISUKO_DEFAULT_SETTINGS; // from settings.js
 
 const REQUEST_TIMEOUT_MS = 10000;
-
-// The native host answers at once (it only spawns run.cmd / run.sh and reports), but
-// sendNativeMessage has no timeout and no AbortSignal: a host that hangs, or a Python that takes
-// its time on a cold disk, would leave the popup on "Starting…" for good. 15 s is well past a
-// Python start-up and well short of the popup's own 90 s patience.
-const NATIVE_TIMEOUT_MS = 15000;
-const NATIVE_HOST = "shisuko";
-// A launch is remembered for as long as the popup waits for the server. The popup document dies
-// with every click outside it, and a reopened one must not offer a second start while the first
-// is still loading its model, which is the whole time /health stays silent (server.py binds the
-// port after load_model()): a second run.cmd would load a second model onto the same GPU. 90 s is
-// past any healthy start (10-40 s on a GPU after the launcher's venv check, longer on a CPU);
-// after it the popup shows the log hint and the button again, since a launch that failed has to
-// be retried somehow. The record goes to storage.session as well as memory: Firefox ends an idle
-// event page after 30 s, and a model load takes longer than that.
-const START_WINDOW_MS = 90000;
-const START_KEY = "startServer";
-const LAUNCHER_HINT = "Run server\\setup.cmd (Windows) or bash server/setup.sh once, or start the server by hand once: run.cmd / run.sh register the launcher";
-const NATIVE_PERMISSION_HINT = "Allow Shisu-ko to talk to its launcher when the browser asks";
-const UPDATE_RUNNING_HINT = "The launcher restarts the server itself once update.py is done";
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Every message from a content script used to re-read storage; at one sync tick and one Anki poll
 // per second per tab that is two cross-process reads a second for a value that changes when the
@@ -83,19 +62,10 @@ function saveSettings(patch) {
   return save;
 }
 
-browser.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && changes && changes.settings) settingsCache = null;
-});
-
-function normalizeBase(url, fallback) {
-  const value = String(url || fallback).trim().replace(/\/+$/, "");
-  return /^https?:\/\//i.test(value) ? value : fallback;
-}
-
 // ------------------------------------------------------------------ one tab at a time
 
-// The server transcribes one video per session and a second tab would fight the first for GPU,
-// bandwidth and disk. So only one tab's /sync reaches it. The right belongs to the tab the viewer
+// JuraCore transcribes each session's video, and a second tab would fight the first for GPU,
+// bandwidth and disk. So only one tab's sync reaches it. The right belongs to the tab the viewer
 // is watching -- the active tab of the focused window -- and otherwise stays where it is; the
 // other tabs are told to stand by and take over the moment they are looked at.
 const HOLD_TIMEOUT_MS = 12000; // two missed 5 s heartbeats: the tab left the video, was turned off or died
@@ -111,7 +81,7 @@ const FOCUS_STALE_MS = 7000;
 const activeTabs = new Map(); // windowId -> the tab active in it
 const syncers = new Map();    // tabId -> { at, paused }: every tab that recently asked to sync
 let focusedWindowId = null;
-let holder = null;            // the tab allowed to talk to the server, or null
+let holder = null;            // the tab allowed to talk to JuraCore, or null
 
 function focusedTabId() {
   if (focusedWindowId === null) return null;
@@ -184,51 +154,915 @@ browser.tabs
   })
   .catch(() => {});
 
-// ------------------------------------------------------------------ Whisper server proxy
+// The settings cache goes with every write; the master switch turned off also ends every session,
+// and with them their enrichment registrations: off means JuraCore watches nothing for this
+// browser, and a session left open would keep its video transcribing for ten minutes.
+browser.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !changes || !changes.settings) return;
+  settingsCache = null;
+  const before = changes.settings.oldValue || {};
+  const after = changes.settings.newValue || {};
+  if (before.enabled !== false && after.enabled === false) closeAllSessions();
+});
 
-async function apiRequest(path, body) {
-  if (typeof path !== "string" || !path.startsWith("/")) {
-    return { ok: false, error: "Invalid API path" };
-  }
+// ------------------------------------------------------------------ the core's address
+
+// JuraCore listens on loopback only, and the token goes with every request: an address that is not
+// this machine is never used, whatever the setting says. The host permissions cover 127.0.0.1 and
+// localhost on every port, so a port of the viewer's choosing is fine.
+const CORE_URL_RE = /^http:\/\/(127\.0\.0\.1|localhost)(:\d{1,5})?$/i;
+
+function coreBase(settings) {
+  const value = String((settings && settings.coreUrl) || "").trim().replace(/\/+$/, "");
+  return CORE_URL_RE.test(value) ? value : DEFAULT_SETTINGS.coreUrl;
+}
+
+// One request to JuraCore. Resolves {ok, status, data} or {ok: false, status, error: {code,
+// message, details, retry_after}}, plus `offline` when nothing answered (and `timedOut` when the
+// wait ran out); never rejects. `binary` reads the body as bytes ({bytes, mime}) on success.
+async function coreRequest(method, path, opts = {}) {
   const settings = await getSettings();
-  const base = normalizeBase(settings.serverUrl, DEFAULT_SETTINGS.serverUrl);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), opts.timeout || REQUEST_TIMEOUT_MS);
+  const headers = {};
+  if (opts.bearer) headers.Authorization = `Bearer ${opts.bearer}`;
+  const init = { method, headers, signal: controller.signal };
+  if (opts.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(opts.body);
+  }
   try {
-    const init = { method: body === undefined ? "GET" : "POST", signal: controller.signal, headers: {} };
-    if (body !== undefined) {
-      init.headers["Content-Type"] = "application/json";
-      init.body = JSON.stringify(body);
+    const res = await fetch(coreBase(settings) + path, init);
+    if (opts.binary && res.ok) {
+      const mime = String((res.headers && res.headers.get("Content-Type")) || "").split(";")[0].trim();
+      return { ok: true, status: res.status, bytes: new Uint8Array(await res.arrayBuffer()), mime };
     }
-    const res = await fetch(base + path, init);
-    const text = await res.text();
+    const text = res.status === 204 ? "" : await res.text();
     let data = null;
     try {
       data = text ? JSON.parse(text) : null;
     } catch (err) {
-      return { ok: false, error: "Server returned a non-JSON response" };
+      return { ok: false, status: res.status, error: { code: "not_juracore", message: "Something that is not JuraCore answers on its address" } };
     }
-    if (!res.ok) {
-      return { ok: false, error: (data && data.error) || `HTTP ${res.status}`, data };
-    }
-    if (path === "/health") {
-      forgetStart(); // the popup's poll: the server the launch waited for is up
-      await noteHealth(data);
-    }
-    return { ok: true, data };
+    if (res.ok) return { ok: true, status: res.status, data };
+    // Every JuraCore error is one envelope (api-v1.md, "Errors"); an unknown code reads as its
+    // HTTP status, which `status` still carries.
+    const body = data && typeof data.error === "object" && data.error ? data.error : {};
+    return {
+      ok: false,
+      status: res.status,
+      error: {
+        code: typeof body.code === "string" ? body.code : `http_${res.status}`,
+        message: typeof body.message === "string" && body.message ? body.message : `HTTP ${res.status}`,
+        details: body.details && typeof body.details === "object" ? body.details : null,
+        retry_after: Number.isFinite(body.retry_after) ? body.retry_after : null,
+      },
+    };
   } catch (err) {
-    const timedOut = err && err.name === "AbortError";
-    if (path === "/health") await noteHealth(null);
-    return { ok: false, offline: true, error: timedOut ? "Server timed out" : "Server unreachable" };
+    const timedOut = !!err && err.name === "AbortError";
+    infoCache = null; // nothing answered: the next question asks /v1/info again
+    return { ok: false, offline: true, timedOut, error: { code: "offline", message: timedOut ? "JuraCore timed out" : "JuraCore is not running" } };
   } finally {
     clearTimeout(timer);
   }
 }
 
-// ------------------------------------------------------------------ starting the server
+// ------------------------------------------------------------------ the contract
+
+// The path pins the major version; /v1/info's `contract` names the minor, and `capabilities` what
+// this daemon has wired. The release version is never compared (api-v1.md, "Versions").
+const CONTRACT_RE = /^1\.\d+$/;
+const INFO_TTL_MS = 30000;
+// What the subtitles cannot do without. The rest is per feature: a missing one switches that
+// feature off with a line saying so, never the whole extension.
+const SUBTITLE_CAPABILITIES = ["sessions", "sources.youtube"];
+const CAPABILITY_WORDS = {
+  sessions: "open sessions",
+  "sources.youtube": "read YouTube videos",
+  transcription: "transcribe (it has no transcription engine)",
+  deck: "read the Anki deck",
+  "anki.enrichment": "add audio and pictures to Yomitan's cards",
+  "mining.attach": "mine into an existing card",
+  "mining.create": "create cards",
+  "media.clip": "cut audio clips",
+  "media.frame": "take pictures",
+  models: "list its models",
+};
+
+let infoCache = null; // {at, info} of the last /v1/info that answered
+
+async function coreInfo(maxAge = INFO_TTL_MS) {
+  if (infoCache && Date.now() - infoCache.at < maxAge) return { ok: true, info: infoCache.info };
+  const res = await coreRequest("GET", "/v1/info");
+  if (!res.ok) return res.offline ? res : { ok: false, error: res.error };
+  const raw = res.data && typeof res.data === "object" ? res.data : {};
+  const info = {
+    service: raw.service === "juracore" ? "juracore" : null,
+    version: typeof raw.version === "string" ? raw.version.slice(0, 40) : null,
+    contract: typeof raw.contract === "string" ? raw.contract.slice(0, 20) : null,
+    capabilities: Array.isArray(raw.capabilities) ? raw.capabilities.filter((c) => typeof c === "string") : [],
+  };
+  infoCache = { at: Date.now(), info };
+  forgetStart(); // the core the launch waited for is up
+  return { ok: true, info };
+}
+
+function compatible(info) {
+  return !!info && info.service === "juracore" && typeof info.contract === "string" && CONTRACT_RE.test(info.contract);
+}
+
+function capable(info, capability) {
+  return !!info && Array.isArray(info.capabilities) && info.capabilities.includes(capability);
+}
+
+function missingText(missing) {
+  return `JuraCore cannot ${missing.map((c) => CAPABILITY_WORDS[c] || c).join(" or ")} yet`;
+}
+
+// ------------------------------------------------------------------ access
+
+// JuraCore answers nothing without a token, and only the viewer hands one out: the request shows
+// up in JuraCore (its tray, its settings page or `juracore clients approve`), named as Shisu-ko
+// claims to be and next to what JuraCore saw, the extension's own origin (trust.md).
+const ACCESS_KEY = "juracoreAccess"; // storage.local: the access record below
+const CLIENT_NAME = "Shisu-ko";
+const CLIENT_DESCRIPTION = "Live Japanese subtitles on YouTube, mined into Anki";
+const SCOPES = ["transcribe", "media", "anki.read", "anki.write", "models"];
+const ACCESS_POLL_MS = 2000;
+const ACCESS_NOTIFICATION = "shisuko-access";
+const ACCESS_HINT = "JuraCore asks you to allow Shisu-ko: approve it in JuraCore's tray, its settings page or with `juracore clients approve`";
+const SCOPE_WORDS = {
+  transcribe: "transcribe videos",
+  media: "cut audio and pictures",
+  "anki.read": "read the Anki deck",
+  "anki.write": "mine into Anki",
+  models: "list the models",
+};
+const TOKEN_RE = /^jct_[0-9a-f]{64}$/;
+const REQUEST_ID_RE = /^r_[0-9a-f]{32}$/;
+const REQUEST_SECRET_RE = /^jcr_[0-9a-f]{64}$/;
+
+// The record: {state, token, scopes, grant, request: {id, secret, expiresAt}, retryAt, error}.
+// state: none (never asked, or the token went), pending, approved, denied, expired, limited (429:
+// asked too soon after a deny), error (JuraCore refused the request itself).
+let accessCache = null;
+let accessInFlight = null;
+let accessPolledAt = 0;
+
+async function loadAccess() {
+  if (accessCache) return accessCache;
+  let stored = null;
+  try {
+    stored = (await browser.storage.local.get(ACCESS_KEY))[ACCESS_KEY];
+  } catch (err) {
+    /* nothing stored */
+  }
+  accessCache = stored && typeof stored === "object" && typeof stored.state === "string" ? stored : { state: "none" };
+  return accessCache;
+}
+
+async function saveAccess(record) {
+  accessCache = record;
+  try {
+    await browser.storage.local.set({ [ACCESS_KEY]: record });
+  } catch (err) {
+    /* memory keeps it for as long as this background lives */
+  }
+  await setBadge(["pending", "denied", "expired", "limited", "error"].includes(record.state));
+  if (record.state !== "pending") await clearNotification(ACCESS_NOTIFICATION);
+  return record;
+}
+
+function hasScope(access, scope) {
+  return !!access && Array.isArray(access.scopes) && (access.scopes.includes(scope) || access.scopes.includes("admin"));
+}
+
+// What the popup and the content script may know: the state and the scopes, never the token or
+// the request's secret.
+function publicAccess(access) {
+  const now = Date.now();
+  const a = access || { state: "none" };
+  return {
+    state: a.state,
+    scopes: Array.isArray(a.scopes) ? a.scopes.slice() : [],
+    kind: a.grant && typeof a.grant.kind === "string" ? a.grant.kind : null,
+    expiresIn: a.request && Number.isFinite(a.request.expiresAt) ? Math.max(0, Math.round((a.request.expiresAt - now) / 1000)) : null,
+    retryIn: Number.isFinite(a.retryAt) ? Math.max(0, Math.round((a.retryAt - now) / 1000)) : null,
+    error: typeof a.error === "string" ? a.error : null,
+  };
+}
+
+function accessText(access) {
+  switch (access && access.state) {
+    case "pending":
+      return ACCESS_HINT;
+    case "denied":
+      return "JuraCore was told not to allow Shisu-ko; ask again from the popup";
+    case "expired":
+      return "Nobody answered JuraCore's question in time; ask again from the popup";
+    case "limited":
+      return "JuraCore asks to wait before Shisu-ko asks again";
+    case "error":
+      return `JuraCore refused the access request: ${access.error || "no reason given"}`;
+    default:
+      return "Shisu-ko has not asked JuraCore for access yet";
+  }
+}
+
+// The access record as it stands now, moved forward where it can be: a first ask for a profile
+// that never asked (or whose token went), a poll of a pending request (every ACCESS_POLL_MS at
+// most: every tab's sync and the popup's poll come through here), the local end of a request
+// nobody answered. `force` is the popup's "Ask again", which asks whatever the state, unless
+// JuraCore said to wait. Never rejects.
+function ensureAccess(opts = {}) {
+  if (!accessInFlight) {
+    accessInFlight = moveAccess(opts).finally(() => {
+      accessInFlight = null;
+    });
+  }
+  return accessInFlight;
+}
+
+async function moveAccess(opts) {
+  const access = await loadAccess();
+  const now = Date.now();
+  if (access.state === "approved" && access.token) return access;
+  if (access.state === "limited" && Number.isFinite(access.retryAt) && now < access.retryAt) return access;
+  if (opts.force) return requestAccess();
+  if (access.state === "pending") {
+    if (!access.request || now >= access.request.expiresAt) return saveAccess({ state: "expired" });
+    if (now - accessPolledAt < ACCESS_POLL_MS) return access;
+    return pollAccess(access);
+  }
+  // Only a profile that has never been answered asks by itself. A deny or a question nobody
+  // answered is the viewer's to take up again, from the popup: asking every ten minutes would put
+  // the same prompt in front of someone who already said no, or is not there.
+  if (opts.ask && access.state === "none") return requestAccess();
+  return access;
+}
+
+function addonId() {
+  try {
+    const firefox = /^moz-extension:/.test(String(browser.runtime.getURL("")));
+    const id = String(browser.runtime.id || "");
+    return firefox && /^[A-Za-z0-9@._{}-]{1,80}$/.test(id) ? id : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+async function requestAccess() {
+  const body = { name: CLIENT_NAME, description: CLIENT_DESCRIPTION, scopes: SCOPES };
+  // Firefox's origin names one installation, not the add-on; the add-on's id goes with the request
+  // as a claim, which JuraCore shows as one (trust.md, "What a grant binds to").
+  const id = addonId();
+  if (id) body.addon_id = id;
+  const res = await coreRequest("POST", "/v1/clients/request", { body });
+  if (res.offline) return loadAccess();
+  if (!res.ok) {
+    if (res.error.code === "rate_limited") {
+      return saveAccess({ state: "limited", retryAt: Date.now() + 1000 * (res.error.retry_after || 60) });
+    }
+    return saveAccess({ state: "error", error: res.error.message });
+  }
+  const data = res.data || {};
+  if (!REQUEST_ID_RE.test(String(data.id)) || !REQUEST_SECRET_RE.test(String(data.secret))) {
+    return saveAccess({ state: "error", error: "JuraCore's answer to the access request is not one this Shisu-ko reads" });
+  }
+  const expiresIn = Number.isFinite(data.expires_in) && data.expires_in > 0 ? data.expires_in : 600;
+  accessPolledAt = Date.now();
+  const record = await saveAccess({ state: "pending", request: { id: data.id, secret: data.secret, expiresAt: Date.now() + expiresIn * 1000 } });
+  await notify(ACCESS_NOTIFICATION, "JuraCore asks you to allow Shisu-ko", "Approve Shisu-ko in JuraCore (its tray, its settings page, or juracore clients approve) for subtitles and mining.");
+  return record;
+}
+
+async function pollAccess(access) {
+  accessPolledAt = Date.now();
+  const { id, secret } = access.request;
+  const res = await coreRequest("GET", `/v1/clients/request/${id}`, { bearer: secret });
+  if (res.offline) return access;
+  // A request JuraCore no longer knows (a restart forgets pending requests) went the way of one
+  // nobody answered.
+  if (!res.ok) return res.status === 404 ? saveAccess({ state: "expired" }) : access;
+  const data = res.data || {};
+  switch (data.status) {
+    case "pending":
+      if (Number.isFinite(data.expires_in)) access.request.expiresAt = Date.now() + data.expires_in * 1000;
+      return access;
+    case "approved": {
+      // The token is in exactly one answer. An approval without it is one whose answer this
+      // background lost: nothing to use, so the next need asks again.
+      if (typeof data.token !== "string" || !TOKEN_RE.test(data.token)) return saveAccess({ state: "none" });
+      const grant = data.grant && typeof data.grant === "object" ? data.grant : {};
+      const scopes = Array.isArray(grant.scopes) ? grant.scopes.filter((s) => typeof s === "string") : SCOPES.slice();
+      return saveAccess({ state: "approved", token: data.token, scopes, grant: { id: String(grant.id || ""), kind: String(grant.kind || "") } });
+    }
+    case "denied":
+      return saveAccess({ state: "denied" });
+    case "expired":
+      return saveAccess({ state: "expired" });
+    default:
+      return access; // an unknown status reads as "not yet"
+  }
+}
+
+// A token JuraCore turned down (401: revoked, expired, a daemon reset) is dropped; the next need
+// asks for a new one. The sessions it opened are gone with it.
+async function forgetToken() {
+  for (const id of tabSessions.keys()) tabSessions.delete(id);
+  await saveSessions();
+  await saveAccess({ state: "none" });
+}
+
+// A request with the token. 401 drops the token (above) and says so with `access`.
+async function authedRequest(method, path, opts = {}) {
+  const access = await loadAccess();
+  if (!access.token) return { ok: false, access: true, error: { code: "unauthorized", message: accessText(access) } };
+  const res = await coreRequest(method, path, { ...opts, bearer: access.token });
+  if (!res.ok && res.status === 401) {
+    await forgetToken();
+    return { ...res, access: true };
+  }
+  return res;
+}
+
+// Everything a feature needs before its first request, in order: a JuraCore that answers, speaks
+// contract 1.x and has the capabilities, a token, and the scope. {ok: true, info, access} or
+// {ok: false, error, offline | core: "incompatible" | "unsupported" | "access" | "scope", ...}.
+async function gate({ caps = [], scope = null, ask = true } = {}) {
+  const res = await coreInfo();
+  if (!res.ok) return { ok: false, offline: !!res.offline, error: res.offline ? res.error.message : `JuraCore answered /v1/info with ${res.error.message}` };
+  const info = res.info;
+  if (!compatible(info)) {
+    return { ok: false, core: "incompatible", error: `JuraCore speaks contract ${info.contract || "unknown"}; this Shisu-ko speaks 1.x` };
+  }
+  const missing = caps.filter((c) => !capable(info, c));
+  if (missing.length) return { ok: false, core: "unsupported", missing, error: missingText(missing) };
+  const access = await ensureAccess({ ask });
+  if (access.state !== "approved" || !access.token) return { ok: false, core: "access", access: publicAccess(access), error: accessText(access) };
+  if (scope && !hasScope(access, scope)) {
+    return { ok: false, core: "scope", scope, error: `JuraCore did not allow Shisu-ko to ${SCOPE_WORDS[scope] || scope}` };
+  }
+  return { ok: true, info, access };
+}
+
+// ------------------------------------------------------------------ badge and notification
+
+// A nudge, not an alarm: the popup's accent, dulled, while JuraCore waits for the viewer's answer
+// or has refused. The notification says the same once per request, for a viewer who is on
+// YouTube and not in the popup. Both are guarded: a browser without the API loses nothing.
+const BADGE_COLOR = "#5b6fb8";
+let badgeOn = null;
+
+async function setBadge(on) {
+  const api = browser.action;
+  if (!api || typeof api.setBadgeText !== "function" || on === badgeOn) return;
+  badgeOn = on;
+  try {
+    if (on && typeof api.setBadgeBackgroundColor === "function") await api.setBadgeBackgroundColor({ color: BADGE_COLOR });
+    await api.setBadgeText({ text: on ? "!" : "" });
+  } catch (err) {
+    /* no badge on this browser */
+  }
+}
+
+async function notify(id, title, message) {
+  if (!browser.notifications || typeof browser.notifications.create !== "function") return false;
+  try {
+    await browser.notifications.create(id, { type: "basic", iconUrl: browser.runtime.getURL("icons/icon-128.png"), title, message });
+    return true;
+  } catch (err) {
+    console.debug("Shisu-ko: notification failed:", err);
+    return false;
+  }
+}
+
+async function clearNotification(id) {
+  if (!browser.notifications || typeof browser.notifications.clear !== "function") return;
+  try {
+    await browser.notifications.clear(id);
+  } catch (err) {
+    /* already gone */
+  }
+}
+
+// The popup's question: is JuraCore there, does it speak this contract, has it let Shisu-ko in,
+// and what can it not do yet. Asking is what starts the first access request, as a sync does.
+async function coreStatus(msg) {
+  const res = await coreInfo(msg && msg.fresh ? 0 : 1500);
+  if (!res.ok) return { reachable: false, error: res.error.message };
+  const info = res.info;
+  const shown = { version: info.version, contract: info.contract, capabilities: info.capabilities.slice() };
+  if (!compatible(info)) {
+    await setBadge(true);
+    return { reachable: true, compatible: false, info: shown, error: `JuraCore speaks contract ${info.contract || "unknown"}; this Shisu-ko speaks 1.x` };
+  }
+  const access = await ensureAccess({ ask: true });
+  const missing = [...SUBTITLE_CAPABILITIES, "transcription"].filter((c) => !capable(info, c));
+  return { reachable: true, compatible: true, info: shown, access: publicAccess(access), accessText: accessText(access), missing, missingText: missing.length ? missingText(missing) : null };
+}
+
+// ------------------------------------------------------------------ sessions
+
+// One session per elected tab, on its video and model (POST /v1/sessions). The tab keeps the
+// cursor of the cues it holds and sends it with each sync; a session opened during the call
+// syncs from null, which JuraCore answers with the full set. Sessions outlive an event page in
+// storage.session, so a restarted background goes on with the same one.
+const SESSIONS_KEY = "juracoreSessions";
+const VIDEO_ID_RE = /^[A-Za-z0-9_-]{6,20}$/;
+const SESSION_ID_RE = /^s_[0-9a-f]{32}$/;
+// The contract's ModelName (api/openapi.yaml), plus its ban on "..". popup.js keeps a copy for
+// its early hint (addon/tests/popup-copies.test.js keeps the two equal).
+const MODEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}(\/[A-Za-z0-9][A-Za-z0-9._-]{0,95})?$/;
+const MODEL_NAME_HINT = "Not a model name: use one JuraCore lists, such as large-v3, or a Hugging Face repo id such as owner/name";
+const FIELD_NAME_RE = /^[^\x00-\x1f\x7f"{}:<>]{0,64}$/;
+
+const tabSessions = new Map(); // tabId -> {id, videoId, model, anki: the registration sent (JSON) or null}
+let sessionsLoaded = null;
+
+function loadSessions() {
+  sessionsLoaded = sessionsLoaded || (async () => {
+    const stored = await sessionGet(SESSIONS_KEY);
+    for (const entry of Array.isArray(stored) ? stored : []) {
+      if (entry && Number.isInteger(entry.tab) && SESSION_ID_RE.test(String(entry.id)) && !tabSessions.has(entry.tab)) {
+        tabSessions.set(entry.tab, { id: entry.id, videoId: entry.videoId, model: entry.model, anki: entry.anki || null });
+      }
+    }
+  })();
+  return sessionsLoaded;
+}
+
+function saveSessions() {
+  return sessionSet(SESSIONS_KEY, [...tabSessions].map(([tab, s]) => ({ tab, id: s.id, videoId: s.videoId, model: s.model, anki: s.anki })));
+}
+
+// The session's model request: the setting's name exactly, or JuraCore's default for none. null
+// for a name the contract refuses, which never leaves the browser.
+function modelRequest(name) {
+  const value = typeof name === "string" ? name.trim() : "";
+  if (!value) return "default";
+  return MODEL_NAME_RE.test(value) && !value.includes("..") ? value : null;
+}
+
+async function openSession(tabId, videoId, model) {
+  const res = await authedRequest("POST", "/v1/sessions", { body: { source: `youtube:${videoId}`, model } });
+  if (!res.ok) return res;
+  const id = res.data && res.data.id;
+  if (!SESSION_ID_RE.test(String(id))) return { ok: false, error: { code: "internal", message: "JuraCore opened a session without a usable id" } };
+  const session = { id, videoId, model, anki: null };
+  tabSessions.set(tabId, session);
+  await saveSessions();
+  return { ok: true, session };
+}
+
+async function closeTabSession(tabId) {
+  await loadSessions();
+  const session = tabSessions.get(tabId);
+  if (!session) return;
+  tabSessions.delete(tabId);
+  await saveSessions();
+  // Its enrichment registration ends with it (api-v1.md). A session JuraCore already closed
+  // answers 404, which changes nothing.
+  await authedRequest("DELETE", `/v1/sessions/${session.id}`);
+}
+
+function closeAllSessions() {
+  return loadSessions().then(() => Promise.all([...tabSessions.keys()].map((id) => closeTabSession(id))));
+}
+
+// The content script's ankiForSync() as JuraCore's registration body, rebuilt from the known keys
+// alone: JuraCore refuses a body with a field it does not know. null for none.
+function enrichmentBody(anki) {
+  if (!anki || typeof anki !== "object") return null;
+  const fields = {};
+  for (const role of ["word", "sentence", "sentence_audio", "picture"]) {
+    const value = anki.fields && typeof anki.fields[role] === "string" ? anki.fields[role].trim() : "";
+    fields[role] = FIELD_NAME_RE.test(value) ? value : "";
+  }
+  const pad = Math.round(Number(anki.audio && anki.audio.pad_ms));
+  return {
+    auto: !!anki.auto,
+    fields,
+    audio: { format: anki.audio && anki.audio.format === "wav" ? "wav" : "mp3", pad_ms: Number.isFinite(pad) ? Math.max(0, Math.min(2000, pad)) : 0 },
+  };
+}
+
+// Register the session for enrichment, or stop it, when what the tab wants changed. The sync is
+// the heartbeat; a registration JuraCore reports inactive (it lapsed) is sent again. Answers the
+// error to show, or null.
+async function registerEnrichment(session, wanted, gateResult) {
+  const allowed = capable(gateResult.info, "anki.enrichment") && hasScope(gateResult.access, "anki.write");
+  const body = allowed ? enrichmentBody(wanted) : null;
+  const key = body ? JSON.stringify(body) : null;
+  if (key === session.anki) return session.ankiError || null;
+  if (!key) {
+    session.anki = null;
+    session.ankiError = null;
+    await saveSessions();
+    await authedRequest("DELETE", `/v1/sessions/${session.id}/anki`);
+    return null;
+  }
+  const res = await authedRequest("PUT", `/v1/sessions/${session.id}/anki`, { body });
+  if (res.ok) {
+    session.anki = key;
+    session.ankiError = null;
+  } else if (res.status === 400) {
+    // The same body would be refused again: kept as sent, so it is not resent every second.
+    session.anki = key;
+    session.ankiError = res.error.message;
+  } else {
+    session.ankiError = res.error.message; // tried again at the next sync
+  }
+  await saveSessions();
+  return session.ankiError;
+}
+
+// A sync from the elected tab: the session for its video (opened, or reopened when JuraCore has
+// lost it), the sync itself, then the enrichment registration. Resolves {ok: true, data: the
+// SyncResponse, opened, ankiError, noEngine} or {ok: false, error, ...}; never rejects.
+async function syncTab(tabId, body) {
+  const g = await gate({ caps: SUBTITLE_CAPABILITIES, scope: "transcribe" });
+  if (!g.ok) return g;
+  const videoId = body && body.video_id;
+  if (typeof videoId !== "string" || !VIDEO_ID_RE.test(videoId)) return { ok: false, error: "Not a YouTube video id" };
+  const model = modelRequest(body.model);
+  if (model === null) return { ok: false, modelError: MODEL_NAME_HINT, error: MODEL_NAME_HINT };
+  await loadSessions();
+  let session = tabSessions.get(tabId);
+  if (session && (session.videoId !== videoId || session.model !== model)) {
+    await closeTabSession(tabId);
+    session = null;
+  }
+  let cursor = Number.isSafeInteger(body.cursor) && body.cursor >= 0 ? body.cursor : null;
+  let opened = false;
+  const playhead = Number(body.playhead);
+  const request = () => ({ playhead: Number.isFinite(playhead) && playhead > 0 ? playhead : 0, paused: !!body.paused, cursor });
+  let res = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (!session) {
+      const open = await openSession(tabId, videoId, model);
+      if (!open.ok) return syncError(open, true);
+      session = open.session;
+      cursor = null;
+      opened = true;
+    }
+    res = await authedRequest("POST", `/v1/sessions/${session.id}/sync`, { body: request() });
+    // JuraCore closed the session (idle, a restart): open a new one and sync from scratch, once.
+    if (!res.ok && res.status === 404 && attempt === 0) {
+      tabSessions.delete(tabId);
+      await saveSessions();
+      session = null;
+      continue;
+    }
+    break;
+  }
+  if (!res.ok) return syncError(res, false);
+  const data = res.data && typeof res.data === "object" ? res.data : {};
+  if (data.enrichment && data.enrichment.active === false) session.anki = null; // lapsed: register again
+  const ankiError = await registerEnrichment(session, body.anki, g);
+  return { ok: true, data, opened, ankiError, noEngine: !capable(g.info, "transcription") };
+}
+
+function syncError(res, opening) {
+  if (res.offline) return { ok: false, offline: true, error: res.error.message };
+  if (res.access) return { ok: false, core: "access", error: res.error.message };
+  const out = { ok: false, code: res.error.code, error: res.error.message, data: { error: res.error } };
+  // A model JuraCore will not open a session with is the popup's to fix, so it is told apart.
+  if (opening && res.error.details && res.error.details.field === "model") out.modelError = res.error.message;
+  return out;
+}
+
+// ------------------------------------------------------------------ mining
+
+const OPERATION_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const SOURCE_ID_RE = /^youtube:[A-Za-z0-9_-]{6,20}$/;
+const TEMPLATE_RE = /^[a-z0-9_-]{1,40}$/;
+const RESULT_ID_RE = /^[A-Za-z0-9_-]{1,40}\.[0-9a-f]{16}$/;
+// JuraCore waits up to 20 s for a final state before it answers 202; the request waits past that.
+const MINE_REQUEST_TIMEOUT_MS = 30000;
+// The answers that mean there is no Anki to mine into, or no mining at all: the line goes to
+// Downloads instead (saveMine), as it did when the old server said `unreachable` or `off`.
+const NO_ANKI_CODES = new Set(["anki_unavailable", "not_implemented"]);
+
+// The content script's mine as JuraCore's MineRequest, rebuilt from the known keys alone, or null
+// for one that is not a mine.
+function mineBody(raw) {
+  if (!raw || typeof raw !== "object" || !OPERATION_ID_RE.test(String(raw.operation_id))) return null;
+  const sel = raw.selection;
+  if (!sel || !SOURCE_ID_RE.test(String(sel.source)) || !Array.isArray(sel.range) || sel.range.length !== 2) return null;
+  const [start, end] = sel.range.map(Number);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < start) return null;
+  const text = typeof sel.text === "string" ? sel.text.slice(0, 2000) : "";
+  if (!text) return null;
+  const selection = { source: sel.source, range: [start, end], text };
+  const cue = sel.cue;
+  if (cue && RESULT_ID_RE.test(String(cue.result)) && Number.isSafeInteger(cue.id) && cue.id >= 0 && Number.isSafeInteger(cue.revision) && cue.revision >= 0) {
+    selection.cue = { result: cue.result, id: cue.id, revision: cue.revision };
+  }
+  if (raw.kind === "create") {
+    const create = raw.create || {};
+    if (!TEMPLATE_RE.test(String(create.template))) return null;
+    const out = { template: create.template };
+    if (typeof create.word === "string" && create.word) out.word = create.word.slice(0, 200);
+    return { operation_id: raw.operation_id, kind: "create", selection, create: out };
+  }
+  const attach = raw.attach || {};
+  // Attaching names its note or asks for the newest explicitly; nothing picks one unasked.
+  const target = Number.isSafeInteger(attach.note_id) && attach.note_id > 0 ? { note_id: attach.note_id } : attach.newest === true ? { newest: true } : null;
+  if (!target) return null;
+  return { operation_id: raw.operation_id, kind: "attach", selection, attach: target };
+}
+
+// One POST /v1/mine. The content script asks again with the same body while the answer is 202
+// (pending or uncertain): JuraCore keeps one record per operation id, so a repeat never writes
+// twice. {ok: true, status, data: the operation} or {ok: false, code, error, fallback, ...}.
+async function mine(msg) {
+  const body = mineBody(msg && msg.body);
+  if (!body) return { ok: false, code: "bad_request", error: "Not a mine this Shisu-ko can send" };
+  const g = await gate({ caps: [body.kind === "create" ? "mining.create" : "mining.attach"], scope: "anki.write" });
+  if (!g.ok) return { ...g, fallback: g.core === "unsupported" || g.core === "scope" };
+  const res = await authedRequest("POST", "/v1/mine", { body, timeout: MINE_REQUEST_TIMEOUT_MS });
+  if (res.ok) return { ok: true, status: res.status, data: res.data };
+  const code = res.error.code;
+  return {
+    ok: false,
+    status: res.status,
+    code,
+    error: res.error.message,
+    details: res.error.details,
+    offline: !!res.offline,
+    timedOut: !!res.timedOut,
+    fallback: NO_ANKI_CODES.has(code) || code === "scope_denied",
+  };
+}
+
+// ------------------------------------------------------------------ the no-Anki fallback
+
+// The viewer's mine with no Anki to write to (JuraCore says Anki does not answer, or it has no
+// mining, or it did not allow Shisu-ko to mine) saves the line instead: its audio from JuraCore's
+// clip and the frame the tab drew when the viewer mined (or JuraCore's, where the tab could not
+// draw one), in Downloads/shisu-ko-mining.
+const SAVE_FOLDER = "shisu-ko-mining";
+const CLIP_TIMEOUT_MS = 20000;
+// Long past any local download: an object URL revoked sooner could cut the file short.
+const OBJECT_URL_TTL_MS = 120000;
+const FRAME_PREFIX = "data:image/jpeg;base64,";
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+
+// Firefox refuses data: URLs in downloads.download (bug 1622986) and takes an object URL made
+// here, in the background page that owns it. Chrome's service worker has no
+// URL.createObjectURL, and takes the data: URL. Chromium saved a 20 MB data: URL whole, more
+// than JuraCore's longest clip (60 s, 7.7 MB of WAV as base64).
+async function downloadBytes(bytes, mime, filename) {
+  const options = { filename, conflictAction: "uniquify", saveAs: false };
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+    return browser.downloads.download({ ...options, url: `data:${mime};base64,${bytesToBase64(bytes)}` });
+  }
+  const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+  setTimeout(() => URL.revokeObjectURL(url), OBJECT_URL_TTL_MS);
+  return browser.downloads.download({ ...options, url });
+}
+
+// The JPEG bytes of the tab's frame, or null for none (or one that is not a JPEG data: URL).
+function frameBytes(frame) {
+  if (typeof frame !== "string" || !frame.startsWith(FRAME_PREFIX)) return null;
+  try {
+    return Uint8Array.from(atob(frame.slice(FRAME_PREFIX.length)), (c) => c.charCodeAt(0));
+  } catch (err) {
+    return null;
+  }
+}
+
+// One of JuraCore's media answers as {bytes, mime} or {error}: the clip or the frame of a source,
+// each behind its own capability and the `media` scope.
+async function fetchMedia(g, capability, path, fallbackMime) {
+  if (!g.ok) return { error: g.error };
+  if (!capable(g.info, capability)) return { error: missingText([capability]) };
+  if (!hasScope(g.access, "media")) return { error: `JuraCore did not allow Shisu-ko to ${SCOPE_WORDS.media}` };
+  const res = await authedRequest("GET", path, { binary: true, timeout: CLIP_TIMEOUT_MS });
+  if (!res.ok) return { error: res.error.message };
+  return { bytes: res.bytes, mime: res.mime || fallbackMime };
+}
+
+// {ok, message} or {ok: false, error}; never rejects. `frame` is the tab's JPEG data: URL, or
+// null where the video would not be drawn (DRM taints the canvas).
+async function saveMine(msg) {
+  const cue = msg && msg.cue;
+  if (!cue || !Number.isFinite(cue.start) || !Number.isFinite(cue.end) || cue.end <= cue.start) return { ok: false, error: "No line to save" };
+  if (typeof msg.videoId !== "string" || !VIDEO_ID_RE.test(msg.videoId)) return { ok: false, error: "No video to save from" };
+  const settings = await getSettings();
+  const pad = Math.max(0, Math.min(2000, Number(settings.clipPaddingMs) || 0)) / 1000;
+  const name = `${SAVE_FOLDER}/shisuko_${msg.videoId}_${Math.round(cue.start * 1000)}`;
+  const source = `youtube:${msg.videoId}`;
+  const g = await gate({ ask: false });
+  const saved = [];
+  const missing = [];
+  // Each file on its own: a refused clip leaves the picture saved, and the toast says both.
+  async function save(what, bytes, mime, filename) {
+    try {
+      await downloadBytes(bytes, mime, filename);
+      saved.push(`the ${what}`);
+    } catch (err) {
+      missing.push(`no ${what} (${String((err && err.message) || err)})`);
+    }
+  }
+  const drawn = frameBytes(msg.frame);
+  const picture = drawn ? { bytes: drawn, mime: "image/jpeg" } : await fetchMedia(g, "media.frame", `/v1/sources/${source}/frame?t=${cue.start.toFixed(3)}`, "image/jpeg");
+  if (picture.bytes) await save("picture", picture.bytes, "image/jpeg", `${name}.jpg`);
+  else missing.push("no picture (the video cannot be drawn)");
+  const format = settings.clipFormat === "wav" ? "wav" : "mp3";
+  const start = Math.max(0, cue.start - pad);
+  const clip = await fetchMedia(g, "media.clip", `/v1/sources/${source}/clip?start=${start.toFixed(3)}&end=${(cue.end + pad).toFixed(3)}&format=${format}`, format === "wav" ? "audio/wav" : "audio/mpeg");
+  if (clip.bytes) await save("audio", clip.bytes, clip.mime, `${name}.${clip.mime === "audio/wav" ? "wav" : "mp3"}`);
+  else missing.push(`no audio (${clip.error})`);
+  if (!saved.length) return { ok: false, error: "Nothing saved: " + missing.join("; ") };
+  const note = missing.length ? ` (${missing.join("; ")})` : "";
+  return { ok: true, message: `No Anki to mine into: saved ${saved.join(" and ")} to Downloads/${SAVE_FOLDER}${note}` };
+}
+
+// ------------------------------------------------------------------ word colours
+
+// JuraCore reads the viewer's Anki deck; the extension makes no AnkiConnect call. GET /v1/deck
+// answers every row the first time, then, with `since`, the rows changed since that token, or
+// `unchanged`. The rows live here, one copy for every tab: each content script asks for them as
+// buildIndex() entries (cardStatus), a tab standing by for another included.
+const DECK_POLL_MS = 2000;
+const DECK_TOKEN_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+// key: the deck and fields the rows are about; rows: note id -> [id, word, reading, status, pitch];
+// at: stamps `entries`, moved only when they change, so a tab holding them hears "unchanged".
+let deckState = freshDeck("");
+let deckAskedAt = -Infinity;
+let deckInFlight = null;
+
+function freshDeck(key) {
+  return { key, token: null, status: null, error: null, deck: null, automatic: false, rows: new Map(), entries: [], at: 0 };
+}
+
+function wordColoursOn(settings) {
+  return !!settings.enabled && (!!settings.cardStatus || !!settings.pitchAccent);
+}
+
+const trimmed = (settings, key) => String((settings && settings[key]) || "").trim();
+
+// What the next GET /v1/deck asks for. Another deck or another field to read a word or its pitch
+// from is another index: what is held goes, and JuraCore sends every row of the new one.
+function deckRequest(settings) {
+  const name = trimmed(settings, "cardStatusDeck").slice(0, 200);
+  const word = trimmed(settings, "ankiWordField").slice(0, 64);
+  const pitch = trimmed(settings, "ankiPitchField").slice(0, 64);
+  const key = JSON.stringify([name, word, pitch]);
+  if (deckState.key !== key) {
+    deckState = freshDeck(key);
+    deckAskedAt = -Infinity;
+  }
+  return { name, word, pitch, since: deckState.token };
+}
+
+// The entries buildIndex() takes, by note id: the word, then the kana reading of a word usually
+// written in kana (更に is subtitled さらに), each with the note's status and pitch. Pure.
+function deckEntries(rows) {
+  const entries = [];
+  for (const [, word, reading, status, pitch] of [...rows].sort((a, b) => a[0] - b[0])) {
+    entries.push([word, status, pitch]);
+    if (reading) entries.push([reading, status, pitch]);
+  }
+  return entries;
+}
+
+const validRow = (row) => Array.isArray(row) && row.length === 5 && Number.isSafeInteger(row[0]) && typeof row[1] === "string" && row[1];
+
+// JuraCore's deck answer. A delta is applied to the rows held for the token it answered.
+function takeDeck(answer) {
+  if (!answer || typeof answer !== "object" || typeof answer.token !== "string") return;
+  const state = deckState;
+  state.token = answer.token;
+  state.status = typeof answer.status === "string" ? answer.status : "error";
+  state.error = typeof answer.error === "string" ? answer.error : null;
+  state.automatic = !!answer.automatic;
+  state.deck = typeof answer.deck === "string" ? answer.deck : null;
+  if (state.status !== "ok") {
+    // JuraCore holds no rows for this deck (none read yet, Anki away, no deck to read).
+    state.rows = new Map();
+  } else {
+    if (answer.full) state.rows = new Map();
+    for (const row of Array.isArray(answer.notes) ? answer.notes : []) if (validRow(row)) state.rows.set(row[0], row);
+    for (const id of Array.isArray(answer.removed) ? answer.removed : []) state.rows.delete(id);
+  }
+  const entries = deckEntries(state.rows.values());
+  if (JSON.stringify(entries) !== JSON.stringify(state.entries)) {
+    state.entries = entries;
+    state.at = Date.now();
+  }
+}
+
+// Ask JuraCore for what changed in the deck, at most every DECK_POLL_MS whoever asks, one ask at a
+// time. A failure keeps the rows held: JuraCore away for a moment does not take the colours off.
+function refreshDeck(settings) {
+  if (deckInFlight) return deckInFlight;
+  const request = deckRequest(settings);
+  if (Date.now() - deckAskedAt < DECK_POLL_MS) return Promise.resolve();
+  deckAskedAt = Date.now();
+  const asked = deckState;
+  deckInFlight = (async () => {
+    const g = await gate({ caps: ["deck"], scope: "anki.read" });
+    let failure = g.ok ? null : g.error;
+    if (g.ok) {
+      const params = new URLSearchParams({ name: request.name, word: request.word, pitch: request.pitch });
+      if (request.since && DECK_TOKEN_RE.test(request.since)) params.set("since", request.since);
+      const res = await authedRequest("GET", `/v1/deck?${params}`);
+      if (deckState !== asked) return;
+      if (res.ok && res.data && typeof res.data === "object") {
+        if (res.data.unchanged !== true) takeDeck(res.data);
+        return;
+      }
+      failure = res.error.message;
+    }
+    if (deckState !== asked) return;
+    asked.error = failure;
+    if (asked.status !== "ok") asked.status = "unavailable";
+  })().finally(() => {
+    deckInFlight = null;
+  });
+  return deckInFlight;
+}
+
+// The content script's ask: the deck's entries, or why there are none. `since` is the `at` of the
+// entries it holds; the same entries again are answered without them.
+async function cardStatus(msg) {
+  const settings = await getSettings();
+  if (!wordColoursOn(settings)) return { ok: false, reason: "off" };
+  await refreshDeck(settings);
+  const state = deckState;
+  if (state.status === "ok") {
+    const since = msg && typeof msg.since === "number" ? msg.since : null;
+    if (since === state.at) return { ok: true, unchanged: true, at: state.at, deck: state.deck };
+    return { ok: true, deck: state.deck, automatic: state.automatic, at: state.at, entries: state.entries };
+  }
+  if (!state.status || state.status === "loading") return { ok: false, reason: "pending", error: "Waiting for JuraCore to read the deck" };
+  return { ok: false, reason: state.status, error: state.error };
+}
+
+// The popup's deck line: which deck the colours look at, or what stands in the way. Asked only
+// while a colour is on, as cardStatus is.
+async function deckStatus() {
+  const settings = await getSettings();
+  if (!wordColoursOn(settings)) return { ok: false, reason: "off" };
+  await refreshDeck(settings);
+  const state = deckState;
+  return { ok: state.status === "ok", reason: state.status || "pending", deck: state.deck, automatic: state.automatic, error: state.error };
+}
+
+// ------------------------------------------------------------------ models
+
+const MODEL_STATES = new Set(["available", "downloading", "loading", "loaded", "failed"]);
+
+// The popup's model list: JuraCore's registry, each name checked against the contract's rule
+// before it reaches the form.
+async function listModels() {
+  const g = await gate({ caps: ["models"], scope: "models" });
+  if (!g.ok) return { ok: false, reason: g.offline ? "offline" : g.core || "error", error: g.error };
+  const res = await authedRequest("GET", "/v1/models");
+  if (!res.ok) return { ok: false, reason: res.offline ? "offline" : res.error.code, error: res.error.message };
+  const data = res.data && typeof res.data === "object" ? res.data : {};
+  const named = (name) => typeof name === "string" && MODEL_NAME_RE.test(name) && !name.includes("..");
+  const models = (Array.isArray(data.models) ? data.models : [])
+    .filter((m) => m && named(m.name))
+    .map((m) => ({
+      name: m.name,
+      state: MODEL_STATES.has(m.state) ? m.state : "available",
+      pinned: m.pinned === true,
+      progress: Number.isFinite(m.progress) ? Math.max(0, Math.min(1, m.progress)) : null,
+      error: m.error && typeof m.error.message === "string" ? m.error.message : null,
+    }));
+  return { ok: true, default: named(data.default) ? data.default : null, models };
+}
+
+// ------------------------------------------------------------------ starting JuraCore
+
+// The native host answers at once (it only spawns JuraCore and reports), but sendNativeMessage
+// has no timeout and no AbortSignal: a host that hangs would leave the popup on "Starting…" for
+// good. 15 s is well past a process start and well short of the popup's own 90 s patience.
+const NATIVE_TIMEOUT_MS = 15000;
+// The host JuraCore's installer registers (plan, "Native Start button"): it takes `status` and
+// `start` and launches the installed JuraCore with fixed arguments, nothing from the message.
+const NATIVE_HOST = "juracore";
+// A launch is remembered for as long as the popup waits for JuraCore: the popup document dies with
+// every click outside it, and a reopened one must not offer a second start while the first is
+// still loading its default model. The record goes to storage.session as well as memory: Firefox
+// ends an idle event page after 30 s.
+const START_WINDOW_MS = 90000;
+const START_KEY = "startServer";
+const LAUNCHER_HINT = "Install JuraCore: its installer registers the Start button, or start JuraCore by hand";
+const NATIVE_PERMISSION_HINT = "Allow Shisu-ko to talk to JuraCore's launcher when the browser asks";
 
 // What the browser says when the native host is not there, in a line the viewer can act on.
-// Firefox says "No such native application shisuko" whether the host manifest is missing or does
+// Firefox says "No such native application juracore" whether the host manifest is missing or does
 // not list this extension; Chrome splits that into "Specified native messaging host not found."
 // and "Access to the specified native messaging host is forbidden." Anything about permission
 // means the optional nativeMessaging grant is missing.
@@ -277,115 +1111,8 @@ async function rememberStart(answer) {
   }
 }
 
-// A server that answers /health is what the launch was waiting for: the next request must reach
-// the host again (it will find the server running, or start it again after it was stopped).
-function forgetStart() {
-  if (lastStart) rememberStart(null);
-}
-
-// Ask the native host to start the server, once: a request while a launch is under way is answered
-// from that launch, without asking again, and requests that overlap share one answer. Resolves
-// {ok: true, started|already, loading, log, deadline} or {ok: false, error, hint}; it never rejects,
-// so the popup always has a line to show. The host's own verdict passes through untouched: it
-// knows why run.cmd could not be launched.
-function startServer() {
-  if (!startInFlight) {
-    startInFlight = requestStart().finally(() => {
-      startInFlight = null;
-    });
-  }
-  return startInFlight;
-}
-
-async function requestStart() {
-  const pending = await pendingStart();
-  if (pending) return pending;
-  // An update is a restart the launcher runs itself: between the old server's exit and the new
-  // one's port the host sees neither /health nor the instance lock and would launch run.cmd a
-  // second time, two update.py runs on one folder. The popup hides the button for this; a popup
-  // that has not heard of the record yet is refused here.
-  if (await pendingUpdate()) return { ok: false, error: "an update is under way", hint: UPDATE_RUNNING_HINT };
-  // Looked up at call time, not at load: Firefox adds the method once the permission is granted.
-  const send = browser.runtime.sendNativeMessage;
-  if (typeof send !== "function") return { ok: false, error: "permission missing", hint: NATIVE_PERMISSION_HINT };
-  const timedOut = Symbol("timeout");
-  let timer = null;
-  const noAnswer = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(timedOut), NATIVE_TIMEOUT_MS);
-  });
-  try {
-    const answer = await Promise.race([send.call(browser.runtime, NATIVE_HOST, { cmd: "start" }), noAnswer]);
-    if (answer === timedOut) return { ok: false, error: "the launcher did not answer" };
-    if (!answer || typeof answer !== "object") return { ok: false, error: "the launcher gave no answer" };
-    if (!answer.ok) return { ok: false, error: String(answer.error || "the launcher refused") };
-    const result = {
-      ok: true,
-      started: !!answer.started,
-      already: !!answer.already,
-      // The host's `starting`: a server launched (by an earlier click, or by hand) that holds its
-      // instance lock but does not listen yet, its model still loading or downloading. Not an
-      // `already` the popup may blame on the server URL, and not `starting`, which is the popup's
-      // word for a launch under way (startStatus below).
-      loading: !!answer.starting,
-      log: typeof answer.log === "string" && answer.log ? answer.log : null,
-      deadline: Date.now() + START_WINDOW_MS,
-    };
-    await rememberStart(result);
-    return result;
-  } catch (err) {
-    return nativeError(err);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-// The popup's question on opening: is a start under way? With the launch's details, a reopened
-// popup resumes watching it, button disabled, where the closed one left off. An update under
-// way travels with the answer (`updating`, its record): the popup asks this before its first
-// paint, and updateStatus, which also carries the record, comes later, after the first /health,
-// late enough for that paint to offer a start on top of the launcher's restart.
-async function startStatus() {
-  const start = startInFlight ? await startInFlight : await pendingStart();
-  const status = !start || !start.ok ? { starting: false } : { starting: true, already: !!start.already, loading: !!start.loading, log: start.log, deadline: start.deadline };
-  const updating = await pendingUpdate();
-  if (updating) status.updating = updating;
-  return status;
-}
-
-// ------------------------------------------------------------------ updates
-
-// The newest release is the server's to find: it asks GitHub once a day and reports the answer
-// in /health (`latest`, UpdateChecker in server.py). The extension makes no request beyond the
-// viewer's machine, so it holds no host permission for GitHub and no token to leak.
-
-// How long an update may take before the popup stops watching for the new server: the old one
-// exits, the launcher runs update.py (a git fetch, or a release download and unpack) and the new
-// one loads its model again, 10-40 s on a GPU and longer on a CPU. The popup owns the wait; the
-// record lives here, in storage.session like the launch record, so a reopened popup resumes it
-// and a restarted event page still knows about it.
-const UPDATE_WINDOW_MS = 120000;
-// The old server closes its port within a second of answering /update, so the old version seen
-// this long after the request is the restarted server, whether or not a poll caught it down: the
-// popup that asked closes with any click outside it, and nobody polls while it is closed. popup.js
-// keeps a copy for its own verdict (addon/tests/popup-copies.test.js keeps the two equal).
-const UPDATE_SHUTDOWN_MS = 10000;
-// The notification path has no popup polling /health for it; the background polls at this pace
-// itself, until the record ends or the window passes.
-const UPDATE_POLL_MS = 3000;
-// storage.local: the last `latest` a server reported, null for one that reported none. It decides
-// while the server is offline, and its presence says a server has answered this profile before.
-const LATEST_KEY = "serverLatest";
-const UPDATE_KEY = "serverUpdate"; // storage.session: {requestedAt, from, to, deadline, down}
-const SNOOZE_KEY = "updateSnoozed"; // storage.session: the version "Not now" was clicked for
-const NOTIFIED_KEY = "notifiedVersion"; // storage.session: the version the notification was shown for
-const UPDATE_NOTIFICATION = "shisuko-update";
-const UPDATED_NOTIFICATION = "shisuko-updated";
-const UPDATE_FAILED_NOTIFICATION = "shisuko-update-failed"; // its own id: a click on it must not post again
-// The badge is a nudge, not an alarm: the popup's accent, dulled, and never the alert red.
-const BADGE_COLOR = "#5b6fb8";
-
 // storage.session with a memory fallback: a browser without the area keeps the value for the
-// life of the event page, which is what the launch record does with `lastStart` above.
+// life of the event page.
 const sessionMemory = {};
 
 async function sessionGet(key) {
@@ -412,595 +1139,72 @@ async function sessionSet(key, value) {
   }
 }
 
-// "0.9.0" or "v0.9.0" as three numbers; a missing or unreadable part counts as 0, so a tag with
-// a suffix still compares by what is in front of it and garbage sorts below every release.
-function parseVersion(text) {
-  const parts = String(text || "").trim().replace(/^v/i, "").split(".");
-  return [0, 1, 2].map((i) => {
-    const n = parseInt(parts[i], 10);
-    return Number.isFinite(n) && n >= 0 ? n : 0;
-  });
+// A JuraCore that answers /v1/info is what the launch was waiting for: the next request must
+// reach the host again (it will find JuraCore running, or start it again after it was stopped).
+function forgetStart() {
+  if (lastStart) rememberStart(null);
 }
 
-function compareVersions(a, b) {
-  const va = parseVersion(a);
-  const vb = parseVersion(b);
-  for (let i = 0; i < 3; i++) {
-    if (va[i] !== vb[i]) return va[i] < vb[i] ? -1 : 1;
-  }
-  return 0;
-}
-
-// The server's update check out of a /health answer: {latest, checkedAt, error}, or null when it
-// reports none (--update-check off, no check run yet, a server from before 0.24.0). `latest` is
-// the release ({version, url, xpi, published}) or null when none is published. Only https pages
-// are kept: the popup opens the release page in a tab, and a page from an answer is still a page.
-function checkFromHealth(health) {
-  const raw = health && typeof health === "object" ? health.latest : null;
-  if (!raw || typeof raw !== "object") return null;
-  const text = (value) => (typeof value === "string" && value ? value : null);
-  const https = (value) => (typeof value === "string" && /^https:\/\//i.test(value) ? value : null);
-  const version = text(raw.version);
-  return {
-    latest: version ? { version, url: https(raw.url), xpi: https(raw.xpi), published: text(raw.published) } : null,
-    checkedAt: Number.isFinite(raw.checked) ? raw.checked : null,
-    error: text(raw.error),
-  };
-}
-
-// What the newest release means for the two halves. The server can only be updated through
-// /update when its launcher runs update.py after the exit (`launcher` in /health); one started
-// by Docker, Nix or by hand says false. A server from before the flag (every 0.8.0, the first
-// this extension meets) says nothing: when its version is behind it is "behind", a badge and a
-// banner that name the release but make no claim about run.cmd, since the flag would be the
-// only ground for one. A server without even a version, the smoke fixture, is "unknown": no
-// banner and no guess. `serverOnline` tells that apart from no server at all.
-function decideUpdate(input) {
-  const { latest, serverVersion, serverLauncher, extensionVersion: extension, serverOnline } = input || {};
-  const newest = latest && typeof latest.version === "string" && latest.version ? latest.version : null;
-  const decision = { server: "unknown", extension: "current" };
-  if (!newest) return decision;
-  if (typeof extension === "string" && extension && compareVersions(newest, extension) > 0) decision.extension = "newer";
-  if (typeof serverVersion === "string" && serverVersion) {
-    if (compareVersions(newest, serverVersion) <= 0) decision.server = "current";
-    else if (serverLauncher === true) decision.server = "newer";
-    else if (serverLauncher === false) decision.server = "cannot";
-    else decision.server = "behind";
-  } else {
-    decision.server = serverOnline ? "unknown" : "offline";
-  }
-  return decision;
-}
-
-// What /health says about the server for the update question: null without a server, and a
-// null field for whatever an older server does not report.
-function serverInfo(health) {
-  if (!health || typeof health !== "object") return null;
-  return {
-    version: typeof health.version === "string" && health.version ? health.version : null,
-    launcher: typeof health.launcher === "boolean" ? health.launcher : null,
-  };
-}
-
-function extensionVersion() {
-  try {
-    const manifest = browser.runtime.getManifest();
-    return manifest && typeof manifest.version === "string" ? manifest.version : null;
-  } catch (err) {
-    return null;
-  }
-}
-
-// The stored check: undefined when no server has answered this profile, else what the last one
-// reported (null for none).
-async function storedCheck() {
-  try {
-    const stored = await browser.storage.local.get(LATEST_KEY);
-    if (!Object.hasOwn(stored, LATEST_KEY)) return undefined;
-    return stored[LATEST_KEY] && typeof stored[LATEST_KEY] === "object" ? stored[LATEST_KEY] : null;
-  } catch (err) {
-    return undefined;
-  }
-}
-
-let rememberedCheck; // the JSON last written, so that a popup polling /health writes nothing new
-
-async function rememberCheck(check) {
-  const text = JSON.stringify(check);
-  if (text === rememberedCheck) return;
-  rememberedCheck = text;
-  try {
-    await browser.storage.local.set({ [LATEST_KEY]: check });
-  } catch (err) {
-    rememberedCheck = undefined; /* the next answer tries again */
-  }
-}
-
-// The check that decides: the server's when it answered, else the last one a server reported.
-async function currentCheck(health) {
-  return health ? checkFromHealth(health) : (await storedCheck()) || null;
-}
-
-function decisionFor(health, check) {
-  const server = serverInfo(health);
-  return decideUpdate({
-    latest: check && check.latest,
-    serverVersion: server ? server.version : null,
-    serverLauncher: server ? server.launcher : null,
-    extensionVersion: extensionVersion(),
-    serverOnline: !!server,
-  });
-}
-
-let badgeOn = null; // what the badge shows, null until this event page set it once
-
-// The toolbar badge and the notifications are nudges the popup does not need, so a browser (or
-// the test sandbox) without the API loses nothing; the guards keep every path from throwing.
-async function setBadge(on) {
-  const api = browser.action;
-  if (!api || typeof api.setBadgeText !== "function" || on === badgeOn) return;
-  badgeOn = on;
-  try {
-    if (on && typeof api.setBadgeBackgroundColor === "function") await api.setBadgeBackgroundColor({ color: BADGE_COLOR });
-    await api.setBadgeText({ text: on ? "1" : "" });
-  } catch (err) {
-    /* no badge on this browser */
-  }
-}
-
-// The badge follows the versions alone: a release newer than the server, whether or not the
-// server can do anything about it, or newer than the extension.
-function applyBadge(decision) {
-  return setBadge(["newer", "cannot", "behind"].includes(decision.server) || decision.extension === "newer");
-}
-
-async function notify(id, title, message) {
-  if (!browser.notifications || typeof browser.notifications.create !== "function") return false;
-  try {
-    await browser.notifications.create(id, { type: "basic", iconUrl: browser.runtime.getURL("icons/icon-128.png"), title, message });
-    return true;
-  } catch (err) {
-    console.debug("Shisu-ko: notification failed:", err);
-    return false;
-  }
-}
-
-async function clearNotification(id) {
-  if (!browser.notifications || typeof browser.notifications.clear !== "function") return;
-  try {
-    await browser.notifications.clear(id);
-  } catch (err) {
-    /* already gone */
-  }
-}
-
-// One notification per release and browser session: the version it was shown for sits in
-// storage.session, which the browser clears when it closes, so the next session asks once more.
-async function notifyNewer(latest, serverVersion) {
-  if ((await sessionGet(NOTIFIED_KEY)) === latest) return false;
-  await sessionSet(NOTIFIED_KEY, latest);
-  return notify(UPDATE_NOTIFICATION, `Shisu-ko ${latest} is available`, `The server runs ${serverVersion}. Click to update it now.`);
-}
-
-let lastUpdate; // the update under way; undefined until storage.session has been read once
-
-// The update under way, or null once its window has passed. The background is the only writer,
-// so storage is read once per event page and memory serves the popup's poll from there.
-async function pendingUpdate() {
-  if (lastUpdate === undefined) {
-    const stored = await sessionGet(UPDATE_KEY);
-    lastUpdate = stored && typeof stored === "object" ? stored : null;
-  }
-  return lastUpdate && typeof lastUpdate.deadline === "number" && Date.now() < lastUpdate.deadline ? lastUpdate : null;
-}
-
-async function rememberUpdate(record) {
-  lastUpdate = record;
-  await sessionSet(UPDATE_KEY, record);
-}
-
-// Every /health answer passes here. The server's check is kept for when it is offline, the badge
-// follows it, and an update this background requested is followed: seeing the server down tells
-// a restart apart from the old server still answering (it closes its port within a second of the
-// answer), and so does the time since the request (UPDATE_SHUTDOWN_MS) when no poll ran while it
-// was down; the new version ends the record, and the old version after a restart means update.py
-// could not update, so the banner is back and the next request is posted rather than answered
-// from a record of a restart that is over.
-async function noteHealth(data) {
-  try {
-    if (data) await rememberCheck(checkFromHealth(data));
-    await applyBadge(decisionFor(data, await currentCheck(data)));
-    const record = await pendingUpdate();
-    if (!record) return;
-    if (!data) {
-      if (!record.down) await rememberUpdate(Object.assign({}, record, { down: true }));
-      return;
-    }
-    const server = serverInfo(data);
-    if (!server || !server.version) return;
-    const updated = record.to ? compareVersions(server.version, record.to) >= 0 : server.version !== record.from;
-    if (updated) {
-      await rememberUpdate(null);
-      await notify(UPDATED_NOTIFICATION, `Shisu-ko updated to ${server.version}`, "The server restarted with the new version.");
-    } else if (record.down || Date.now() - record.requestedAt >= UPDATE_SHUTDOWN_MS) {
-      await rememberUpdate(null);
-    }
-  } catch (err) {
-    console.debug("Shisu-ko: could not follow the update:", err);
-  }
-}
-
-// The popup's question: what is newest, what the server runs, and what follows from the two.
-// The popup hands over the /health answer it already has (`health`, null while offline) so the
-// server is not asked twice; a caller without one gets a /health call here.
-async function updateStatus(msg) {
-  let health;
-  if (msg && Object.hasOwn(msg, "health")) {
-    health = msg.health && typeof msg.health === "object" ? msg.health : null;
-  } else {
-    const res = await apiRequest("/health");
-    health = res.ok && res.data && typeof res.data === "object" ? res.data : null;
-  }
-  const check = (await currentCheck(health)) || { latest: null, checkedAt: null, error: null };
-  const decision = decisionFor(health, check);
-  await applyBadge(decision);
-  // A server seen at the release no longer needs the update the notification offers; a viewer
-  // who restarted run.cmd by hand would otherwise find the offer still up.
-  if (decision.server === "current") await clearNotification(UPDATE_NOTIFICATION);
-  const snoozed = await sessionGet(SNOOZE_KEY);
-  return {
-    latest: check.latest || null,
-    checkedAt: typeof check.checkedAt === "number" ? check.checkedAt : null,
-    error: typeof check.error === "string" && check.error ? check.error : null,
-    server: serverInfo(health),
-    decision,
-    snoozed: typeof snoozed === "string" ? snoozed : null,
-    updating: await pendingUpdate(),
-    extensionVersion: extensionVersion(),
-  };
-}
-
-async function snoozeUpdate(version) {
-  if (typeof version !== "string" || !version) return { ok: false, error: "No version to snooze" };
-  await sessionSet(SNOOZE_KEY, version);
-  return { ok: true };
-}
-
-let updateInFlight = null; // the request under way, shared by the popup and the notification
-
-// Ask the server to update itself, once: overlapping requests share one answer, and a request
-// while an update is under way is answered from its record. Resolves {ok: true, restarting: true,
-// from, to, requestedAt, deadline} or {ok: false, error, refused, offline}; it never rejects.
-// `refused` marks the server's own verdict (409: not started by the launcher, or --no-update).
-function updateServer(opts) {
-  if (!updateInFlight) {
-    updateInFlight = requestUpdate().finally(() => {
-      updateInFlight = null;
+// Ask the native host to start JuraCore, once: a request while a launch is under way is answered
+// from that launch, without asking again, and requests that overlap share one answer. Resolves
+// {ok: true, started|already, loading, log, deadline} or {ok: false, error, hint}; it never
+// rejects, so the popup always has a line to show.
+function startServer() {
+  if (!startInFlight) {
+    startInFlight = requestStart().finally(() => {
+      startInFlight = null;
     });
-    if (opts && opts.watch) {
-      updateInFlight.then((res) => {
-        if (res.ok && !res.already) return watchUpdate();
-        return undefined;
-      }).catch(() => {});
-    }
   }
-  return updateInFlight;
+  return startInFlight;
 }
 
-async function requestUpdate() {
-  // /health first: its answer passes through noteHealth(), which ends a record whose restart is
-  // over (the old version back, or the new one up), so the pending check below sees the truth.
-  const healthRes = await apiRequest("/health");
-  const pending = await pendingUpdate();
-  if (pending) return { ok: true, restarting: true, already: true, from: pending.from, to: pending.to, requestedAt: pending.requestedAt, deadline: pending.deadline };
-  const health = healthRes.ok ? healthRes.data : null;
-  const check = await currentCheck(health);
-  const to = check && check.latest ? check.latest.version : null;
-  const server = serverInfo(health);
-  const from = server ? server.version : null;
-  // The notification can be clicked long after the server was updated another way: nothing to
-  // post, and nothing failed either, which `upToDate` tells the click apart from a refusal.
-  if (from && to && compareVersions(from, to) >= 0) return { ok: false, upToDate: true, error: `the server already runs ${from}` };
-  const res = await apiRequest("/update", {});
-  if (!res.ok) {
-    return { ok: false, error: res.error || "the server refused", refused: !res.offline && !!(res.data && res.data.error), offline: !!res.offline };
-  }
-  if (!res.data || res.data.restarting !== true) return { ok: false, error: "the server gave no answer" };
-  const requestedAt = Date.now();
-  const record = { requestedAt, from, to, deadline: requestedAt + UPDATE_WINDOW_MS, down: false };
-  await rememberUpdate(record);
-  await clearNotification(UPDATE_NOTIFICATION);
-  return { ok: true, restarting: true, from, to, requestedAt, deadline: record.deadline };
-}
-
-// Poll /health for an update nobody watches from a popup; noteHealth() ends the record. Best
-// effort: the browser may end an idle event page first, and the next popup catches up.
-async function watchUpdate() {
-  for (let i = 0; i < UPDATE_WINDOW_MS / UPDATE_POLL_MS; i++) {
-    await sleep(UPDATE_POLL_MS);
-    if (!(await pendingUpdate())) return;
-    await apiRequest("/health");
-  }
-}
-
-// The browser starting, or the extension installed or updated: one /health to the server, whose
-// answer sets the badge; offline, the last check a server reported decides alone. When the
-// server could update itself right now, one notification says so. A profile no server has
-// answered yet asks nothing: its first /health is the popup's, which every viewer opens to set
-// the server up. The extension's own update comes from its store, so a profile whose server is
-// never started still learns of it there.
-async function startupCheck() {
-  try {
-    if ((await storedCheck()) === undefined) return;
-    const status = await updateStatus({});
-    if (status.decision.server === "newer" && status.latest && status.server) {
-      await notifyNewer(status.latest.version, status.server.version);
-    }
-  } catch (err) {
-    console.debug("Shisu-ko: update check at start failed:", err);
-  }
-}
-
-for (const event of [browser.runtime.onStartup, browser.runtime.onInstalled]) {
-  if (event && typeof event.addListener === "function") event.addListener(() => startupCheck());
-}
-
-// The extension once asked GitHub itself and kept the answer under this key (0.23.0 and before).
-if (browser.runtime.onInstalled && typeof browser.runtime.onInstalled.addListener === "function") {
-  browser.runtime.onInstalled.addListener(() => browser.storage.local.remove("updateCheck").catch(() => {}));
-}
-
-if (browser.notifications && browser.notifications.onClicked && typeof browser.notifications.onClicked.addListener === "function") {
-  browser.notifications.onClicked.addListener((id) => {
-    if (id !== UPDATE_NOTIFICATION) return undefined;
-    clearNotification(id);
-    // The click asked for something and has no popup to answer in, so a request that did not
-    // get through says so here: the notification would otherwise just vanish as if it had
-    // worked. A server already at the release (updated another way while the notification sat
-    // there) is no failure: the stale notification is gone with the clear above, and that is
-    // all there was to do.
-    return updateServer({ watch: true })
-      .then((res) => (res.ok || res.upToDate ? undefined : notify(UPDATE_FAILED_NOTIFICATION, "Shisu-ko could not update the server", String(res.error || "the server gave no answer"))))
-      .catch(() => {});
+async function requestStart() {
+  const pending = await pendingStart();
+  if (pending) return pending;
+  // Looked up at call time, not at load: Firefox adds the method once the permission is granted.
+  const send = browser.runtime.sendNativeMessage;
+  if (typeof send !== "function") return { ok: false, error: "permission missing", hint: NATIVE_PERMISSION_HINT };
+  const timedOut = Symbol("timeout");
+  let timer = null;
+  const noAnswer = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(timedOut), NATIVE_TIMEOUT_MS);
   });
-}
-
-// ------------------------------------------------------------------ the no-Anki fallback
-
-// The viewer's mine with no Anki to write to (the server answered `unreachable`, or mines
-// nothing: `off`) saves the line instead, as 0.21 did: its audio from the server's /clip and the
-// frame the tab drew when the viewer mined, in Downloads/shisu-ko-mining.
-const SAVE_FOLDER = "shisu-ko-mining";
-const CLIP_TIMEOUT_MS = 20000;
-// Long past any local download: an object URL revoked sooner could cut the file short.
-const OBJECT_URL_TTL_MS = 120000;
-const VIDEO_ID_RE = /^[A-Za-z0-9_-]{6,20}$/;
-const FRAME_PREFIX = "data:image/jpeg;base64,";
-
-function bytesToBase64(bytes) {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-  return btoa(binary);
-}
-
-// Firefox refuses data: URLs in downloads.download (bug 1622986) and takes an object URL made
-// here, in the background page that owns it. Chrome's service worker has no
-// URL.createObjectURL, and takes the data: URL. Chromium saved a 20 MB data: URL whole, more
-// than the server's longest clip (MAX_CLIP_SECONDS, 60 s of WAV: 7.7 MB as base64).
-async function downloadBytes(bytes, mime, filename) {
-  const options = { filename, conflictAction: "uniquify", saveAs: false };
-  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
-    return browser.downloads.download({ ...options, url: `data:${mime};base64,${bytesToBase64(bytes)}` });
-  }
-  const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
-  setTimeout(() => URL.revokeObjectURL(url), OBJECT_URL_TTL_MS);
-  return browser.downloads.download({ ...options, url });
-}
-
-// The line's clip as {bytes, mime, ext}, or {error}.
-async function fetchClip(settings, videoId, start, end) {
-  const base = normalizeBase(settings.serverUrl, DEFAULT_SETTINGS.serverUrl);
-  const format = settings.clipFormat === "wav" ? "wav" : "mp3";
-  const path = `/clip?video_id=${videoId}&start=${start.toFixed(3)}&end=${end.toFixed(3)}&format=${format}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), CLIP_TIMEOUT_MS);
   try {
-    const res = await fetch(base + path, { signal: controller.signal });
-    if (!res.ok) return { error: `the server answered HTTP ${res.status}` };
-    const mime = (res.headers.get("Content-Type") || "audio/mpeg").split(";")[0].trim();
-    return { bytes: new Uint8Array(await res.arrayBuffer()), mime, ext: mime === "audio/wav" ? "wav" : "mp3" };
+    const answer = await Promise.race([send.call(browser.runtime, NATIVE_HOST, { cmd: "start" }), noAnswer]);
+    if (answer === timedOut) return { ok: false, error: "the launcher did not answer" };
+    if (!answer || typeof answer !== "object") return { ok: false, error: "the launcher gave no answer" };
+    if (!answer.ok) return { ok: false, error: String(answer.error || "the launcher refused") };
+    const result = {
+      ok: true,
+      started: !!answer.started,
+      already: !!answer.already,
+      // The host's `starting`: a JuraCore launched (by an earlier click, or by hand) that does not
+      // answer yet. Not an `already` the popup may blame on the address.
+      loading: !!answer.starting,
+      log: typeof answer.log === "string" && answer.log ? answer.log : null,
+      deadline: Date.now() + START_WINDOW_MS,
+    };
+    await rememberStart(result);
+    return result;
   } catch (err) {
-    return { error: err && err.name === "AbortError" ? "the server timed out" : "the server is unreachable" };
+    return nativeError(err);
   } finally {
     clearTimeout(timer);
   }
 }
 
-// The JPEG bytes of the tab's frame, or null for none (or one that is not a JPEG data: URL).
-function frameBytes(frame) {
-  if (typeof frame !== "string" || !frame.startsWith(FRAME_PREFIX)) return null;
-  try {
-    return Uint8Array.from(atob(frame.slice(FRAME_PREFIX.length)), (c) => c.charCodeAt(0));
-  } catch (err) {
-    return null;
-  }
+// The popup's question on opening: is a start under way? With the launch's details, a reopened
+// popup resumes watching it, button disabled, where the closed one left off.
+async function startStatus() {
+  const start = startInFlight ? await startInFlight : await pendingStart();
+  return !start || !start.ok ? { starting: false } : { starting: true, already: !!start.already, loading: !!start.loading, log: start.log, deadline: start.deadline };
 }
 
-// {ok, message} or {ok: false, error}; never rejects. `frame` is the tab's JPEG data: URL, or
-// null where the video would not be drawn (DRM taints the canvas).
-async function saveMine(msg) {
-  const cue = msg && msg.cue;
-  if (!cue || !Number.isFinite(cue.start) || !Number.isFinite(cue.end) || cue.end <= cue.start) return { ok: false, error: "No line to save" };
-  if (typeof msg.videoId !== "string" || !VIDEO_ID_RE.test(msg.videoId)) return { ok: false, error: "No video to save from" };
-  const settings = await getSettings();
-  const pad = Math.max(0, Math.min(2000, Number(settings.clipPaddingMs) || 0)) / 1000;
-  const name = `${SAVE_FOLDER}/shisuko_${msg.videoId}_${Math.round(cue.start * 1000)}`;
-  const saved = [];
-  const missing = [];
-  // Each file on its own: a refused clip leaves the picture saved, and the toast says both.
-  async function save(what, bytes, mime, filename) {
-    try {
-      await downloadBytes(bytes, mime, filename);
-      saved.push(`the ${what}`);
-    } catch (err) {
-      missing.push(`no ${what} (${String((err && err.message) || err)})`);
-    }
-  }
-  const picture = frameBytes(msg.frame);
-  if (picture) await save("picture", picture, "image/jpeg", `${name}.jpg`);
-  else missing.push("no picture (the video cannot be drawn)");
-  const clip = await fetchClip(settings, msg.videoId, Math.max(0, cue.start - pad), cue.end + pad);
-  if (clip.bytes) await save("audio", clip.bytes, clip.mime, `${name}.${clip.ext}`);
-  else missing.push(`no audio (${clip.error})`);
-  if (!saved.length) return { ok: false, error: "Nothing saved: " + missing.join("; ") };
-  const note = missing.length ? ` (${missing.join("; ")})` : "";
-  return { ok: true, message: `No Anki to mine into: saved ${saved.join(" and ")} to Downloads/${SAVE_FOLDER}${note}` };
-}
-
-// ------------------------------------------------------------------ word colours
-
-// The server reads the viewer's Anki deck (DeckIndexes in server.py); the extension makes no
-// AnkiConnect call. The tab that holds the server asks for the deck in its /sync (`deck`: the
-// popup's deck and fields, and the token of the rows held here), and the answer carries `deck`
-// only when the token moved: every row the first time, the rows that changed after that. The rows
-// live here, one copy for every tab: each content script asks for them as buildIndex() entries
-// (cardStatus), a tab standing by for another included.
-const SERVER_TOO_OLD_TEXT = "The word colours need Shisu-ko server 0.23.0 or newer";
-
-// The deck of the last mined card, which 0.22.0 and earlier kept here; the server keeps it now.
-// It goes to the server as `seen` in each deck request until a server that reads Anki has
-// answered one (the server takes it only while it knows no deck of its own), and is then removed.
-const LEGACY_DECK_KEY = "ankiDeckSeen";
-let legacyDeck = null; // the read of that record, once: a promise of its deck name or null
-
-function legacyDeckName() {
-  legacyDeck = legacyDeck || browser.storage.local
-    .get(LEGACY_DECK_KEY)
-    .then((stored) => {
-      const deck = stored && stored[LEGACY_DECK_KEY] && stored[LEGACY_DECK_KEY].deck;
-      return typeof deck === "string" && deck.trim() ? deck.trim() : null;
-    })
-    .catch(() => null);
-  return legacyDeck;
-}
-
-function handedOver() {
-  legacyDeck = Promise.resolve(null);
-  browser.storage.local.remove(LEGACY_DECK_KEY).catch(() => {});
-}
-
-// key: the deck and fields the rows are about; rows: note id -> [id, word, reading, status, pitch];
-// at: stamps `entries`, moved only when they change, so a tab holding them hears "unchanged".
-let deckState = freshDeck("");
-
-function freshDeck(key) {
-  return { key, token: null, status: null, error: null, deck: null, automatic: false, rows: new Map(), entries: [], at: 0 };
-}
-
-function wordColoursOn(settings) {
-  return !!settings.enabled && (!!settings.cardStatus || !!settings.pitchAccent);
-}
-
-const trimmed = (settings, key) => String((settings && settings[key]) || "").trim();
-
-// The `deck` of the next /sync. Another deck or another field to read a word or its pitch from is
-// another index: what is held goes, and the server sends every row of the new one.
-function deckRequest(settings) {
-  const name = trimmed(settings, "cardStatusDeck");
-  const word = trimmed(settings, "ankiWordField");
-  const pitch = trimmed(settings, "ankiPitchField");
-  const key = JSON.stringify([name, word, pitch]);
-  if (deckState.key !== key) deckState = freshDeck(key);
-  return { name, word, pitch, since: deckState.token };
-}
-
-// The entries buildIndex() takes, by note id: the word, then the kana reading of a word usually
-// written in kana (更に is subtitled さらに), each with the note's status and pitch. Pure.
-function deckEntries(rows) {
-  const entries = [];
-  for (const [, word, reading, status, pitch] of [...rows].sort((a, b) => a[0] - b[0])) {
-    entries.push([word, status, pitch]);
-    if (reading) entries.push([reading, status, pitch]);
-  }
-  return entries;
-}
-
-const validRow = (row) => Array.isArray(row) && row.length === 5 && Number.isSafeInteger(row[0]) && typeof row[1] === "string" && row[1];
-
-// The server's `deck` answer. A delta is applied to the rows held for the token it answered.
-function takeDeck(answer) {
-  if (!answer || typeof answer !== "object" || typeof answer.token !== "string") return;
-  const state = deckState;
-  state.token = answer.token;
-  state.status = typeof answer.status === "string" ? answer.status : "error";
-  state.error = typeof answer.error === "string" ? answer.error : null;
-  state.automatic = !!answer.automatic;
-  state.deck = typeof answer.deck === "string" ? answer.deck : null;
-  if (state.status !== "ok") {
-    // The server holds no rows for this deck (none read yet, or Anki away from the start).
-    state.rows = new Map();
-  } else {
-    if (answer.full) state.rows = new Map();
-    for (const row of Array.isArray(answer.notes) ? answer.notes : []) if (validRow(row)) state.rows.set(row[0], row);
-    for (const id of Array.isArray(answer.removed) ? answer.removed : []) state.rows.delete(id);
-  }
-  const entries = deckEntries(state.rows.values());
-  if (JSON.stringify(entries) !== JSON.stringify(state.entries)) {
-    state.entries = entries;
-    state.at = Date.now();
-  }
-}
-
-// A /sync from the tab that holds the server: the deck asked for when a colour is on, and the
-// answer's `deck` taken here rather than handed to the tab.
-async function syncRequest(body) {
-  const settings = await getSettings();
-  const deck = wordColoursOn(settings) ? deckRequest(settings) : null;
-  const seen = deck ? await legacyDeckName() : null;
-  if (seen) deck.seen = seen;
-  const asked = deckState;
-  const res = await apiRequest("/sync", deck && body && typeof body === "object" ? { ...body, deck } : body);
-  const data = res && res.ok && res.data && typeof res.data === "object" ? res.data : null;
-  // "invalid" refused the request before reading `seen`, and "off" reads no Anki to keep it for.
-  const answer = data && data.deck;
-  if (seen && answer && typeof answer === "object" && !["invalid", "off"].includes(answer.token)) handedOver();
-  if (deck && data && deckState === asked) {
-    // A server that knows `deck` always answers one held nothing for: none at all is a server
-    // from before the word colours moved there.
-    if ("deck" in data) takeDeck(data.deck);
-    else if (asked.token === null) Object.assign(asked, { status: "old", error: SERVER_TOO_OLD_TEXT });
-  }
-  if (data) delete data.deck;
-  return res;
-}
-
-// The content script's ask: the deck's entries, or why there are none. `since` is the `at` of the
-// entries it holds; the same entries again are answered without them.
-async function cardStatus(msg) {
-  const settings = await getSettings();
-  if (!wordColoursOn(settings)) return { ok: false, reason: "off" };
-  deckRequest(settings);
-  const state = deckState;
-  if (state.status === "ok") {
-    const since = msg && typeof msg.since === "number" ? msg.since : null;
-    if (since === state.at) return { ok: true, unchanged: true, at: state.at, deck: state.deck };
-    return { ok: true, deck: state.deck, automatic: state.automatic, at: state.at, entries: state.entries };
-  }
-  if (!state.status || state.status === "loading") return { ok: false, reason: "pending", error: "Waiting for the server to read the deck" };
-  return { ok: false, reason: state.status === "off" ? "unavailable" : state.status, error: state.error };
-}
-
-// The popup's deck list: Anki's deck names and the automatic deck, from the server.
-async function ankiDecks() {
-  const res = await apiRequest("/health?decks=1");
-  const info = res.ok && res.data && typeof res.data.anki_decks === "object" ? res.data.anki_decks : null;
-  if (!res.ok) return { ok: false, reason: "offline", error: "The Shisu-ko server is not running: it reads the decks" };
-  if (!info) return { ok: false, reason: "error", error: SERVER_TOO_OLD_TEXT };
-  // Until the first deck request hands it over, the server may not know the deck 0.22.0 remembered.
-  const seen = typeof info.seen === "string" ? info.seen : await legacyDeckName();
-  if (!info.ok) return { ok: false, reason: info.offline ? "offline" : "error", error: String(info.error || "unknown error"), seen };
-  const decks = (Array.isArray(info.decks) ? info.decks : []).map(String).sort((a, b) => a.localeCompare(b));
-  return { ok: true, decks, seen };
+// "Ask again": a fresh access request, after any ask already under way.
+async function askAgain() {
+  if (accessInFlight) await accessInFlight;
+  await ensureAccess({ force: true });
+  return coreStatus({ fresh: true });
 }
 
 // ------------------------------------------------------------------ messaging
@@ -1010,47 +1214,55 @@ browser.runtime.onMessage.addListener((msg, sender) => {
   // The asking tab, for the sync election; the popup (no tab) gets -1.
   const tabId = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1;
   switch (msg.type) {
-    case "api": {
-      if (msg.path === "/sync" && tabId >= 0) {
-        const now = Date.now();
-        syncers.set(tabId, { at: now, paused: !!(msg.body && msg.body.paused) });
-        holder = electSyncTab(tabId, holder, focusedTabId(), syncers, now);
-        // Standing by is not an error: the tab keeps its overlay and its status line, and asks
-        // again on the next tick, which is what makes taking over immediate.
-        if (holder !== tabId) return Promise.resolve({ ok: true, data: { status: "standby" } });
-      }
-      return msg.path === "/sync" ? syncRequest(msg.body) : apiRequest(msg.path, msg.body);
+    case "syncTab": {
+      if (tabId < 0) return Promise.resolve({ ok: false, error: "Only a tab syncs" });
+      const now = Date.now();
+      const before = holder;
+      syncers.set(tabId, { at: now, paused: !!(msg.body && msg.body.paused) });
+      holder = electSyncTab(tabId, holder, focusedTabId(), syncers, now);
+      // The tab that lost the right stops costing JuraCore anything: its session closes, and
+      // with it its enrichment. Taking the right back reopens one, which answers the full set.
+      if (before !== null && before !== holder) closeTabSession(before).catch(() => {});
+      // Standing by is not an error: the tab keeps its overlay and its status line, and asks
+      // again on the next tick, which is what makes taking over immediate.
+      if (holder !== tabId) return Promise.resolve({ ok: true, data: { status: "standby" } });
+      return syncTab(tabId, msg.body);
     }
+    case "closeSession":
+      return tabId >= 0 ? closeTabSession(tabId).then(() => ({ ok: true })) : undefined;
+    case "mine":
+      return mine(msg);
     case "getSettings":
       return getSettings();
     case "saveSettings":
       return saveSettings(msg.settings);
+    case "coreStatus":
+      return coreStatus(msg);
+    case "requestAccess":
+      return askAgain();
+    case "models":
+      return listModels();
     case "startServer":
       return startServer();
     case "startServerStatus":
       return startStatus();
-    case "updateStatus":
-      return updateStatus(msg);
-    case "updateServer":
-      return updateServer();
     case "saveMine":
       return saveMine(msg);
-    case "snoozeUpdate":
-      return snoozeUpdate(msg.version);
     case "cardStatus":
       return cardStatus(msg);
-    case "ankiDecks":
-      return ankiDecks();
+    case "deckStatus":
+      return deckStatus();
     default:
       return undefined;
   }
 });
 
-// A closed tab can never keep the right to sync.
+// A closed tab can never keep the right to sync, nor a session.
 browser.tabs.onRemoved.addListener((tabId) => {
   syncers.delete(tabId);
   for (const [windowId, id] of activeTabs) if (id === tabId) activeTabs.delete(windowId);
   if (holder === tabId) holder = null;
+  closeTabSession(tabId).catch(() => {});
 });
 
 browser.commands.onCommand.addListener(async (name) => {

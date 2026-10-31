@@ -3,6 +3,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { loadBackground, makeMemoryStorage } = require("./_loadBackground");
+const { fakeCore, RESULT } = require("./_fakeCore");
 
 // Results returned from the vm sandbox are plain objects from a *different* realm, so
 // assert.deepEqual's reference-equality check on prototypes rejects them even when every field
@@ -13,21 +14,6 @@ const instantTimers = { setTimeout: (fn) => { fn(); return 0; } };
 // A turn of the event loop, for work the background does without being awaited.
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
-// ------------------------------------------------------------------ normalizeBase
-
-test("normalizeBase strips trailing slashes from a valid http(s) URL", () => {
-  const { sandbox } = loadBackground();
-  assert.equal(sandbox.normalizeBase("http://127.0.0.1:8790///", "fallback"), "http://127.0.0.1:8790");
-  assert.equal(sandbox.normalizeBase("https://example.com/", "fallback"), "https://example.com");
-});
-
-test("normalizeBase falls back for missing or non-http(s) values", () => {
-  const { sandbox } = loadBackground();
-  assert.equal(sandbox.normalizeBase("", "http://127.0.0.1:8790"), "http://127.0.0.1:8790");
-  assert.equal(sandbox.normalizeBase(undefined, "http://127.0.0.1:8790"), "http://127.0.0.1:8790");
-  assert.equal(sandbox.normalizeBase("javascript:alert(1)", "http://127.0.0.1:8790"), "http://127.0.0.1:8790");
-  assert.equal(sandbox.normalizeBase("ftp://example.com", "http://127.0.0.1:8790"), "http://127.0.0.1:8790");
-});
 
 // ------------------------------------------------------------------ settings
 
@@ -37,7 +23,7 @@ test("getSettings merges stored values over the defaults", async () => {
   const settings = await sandbox.getSettings();
   assert.equal(settings.fontScale, 1.5);
   assert.equal(settings.clipFormat, "wav");
-  assert.equal(settings.serverUrl, sandbox.DEFAULT_SETTINGS.serverUrl); // untouched default
+  assert.equal(settings.coreUrl, sandbox.DEFAULT_SETTINGS.coreUrl); // untouched default
 });
 
 test("saveSettings patches on top of the current settings and persists them", async () => {
@@ -47,7 +33,7 @@ test("saveSettings patches on top of the current settings and persists them", as
   assert.equal(next.fontScale, 2);
   const again = await sandbox.getSettings();
   assert.equal(again.fontScale, 2);
-  assert.equal(again.serverUrl, sandbox.DEFAULT_SETTINGS.serverUrl);
+  assert.equal(again.coreUrl, sandbox.DEFAULT_SETTINGS.coreUrl);
 });
 
 // The popup's flush and the content script's Alt+Shift+S can land a millisecond apart. A save
@@ -126,65 +112,6 @@ test("saveSettings makes the new value readable without another storage read", a
   assert.equal(gets, getsAfterSave);
 });
 
-// ------------------------------------------------------------------ apiRequest
-
-test("apiRequest rejects paths that do not start with /", async () => {
-  const { sandbox } = loadBackground();
-  const res = await sandbox.apiRequest("health", undefined);
-  assert.deepEqual(plain(res), { ok: false, error: "Invalid API path" });
-});
-
-test("apiRequest sends GET for no body and returns parsed JSON on success", async () => {
-  let seenUrl, seenInit;
-  const fetch = async (url, init) => {
-    seenUrl = url;
-    seenInit = init;
-    return { ok: true, text: async () => JSON.stringify({ hello: "world" }) };
-  };
-  const { sandbox } = loadBackground({ fetch });
-  const res = await sandbox.apiRequest("/health", undefined);
-  assert.equal(seenUrl, sandbox.DEFAULT_SETTINGS.serverUrl + "/health");
-  assert.equal(seenInit.method, "GET");
-  assert.deepEqual(plain(res), { ok: true, data: { hello: "world" } });
-});
-
-test("apiRequest sends POST with a JSON body when a body is given", async () => {
-  let seenInit;
-  const fetch = async (_url, init) => {
-    seenInit = init;
-    return { ok: true, text: async () => "{}" };
-  };
-  const { sandbox } = loadBackground({ fetch });
-  await sandbox.apiRequest("/sync", { video_id: "abc" });
-  assert.equal(seenInit.method, "POST");
-  assert.equal(seenInit.headers["Content-Type"], "application/json");
-  assert.equal(seenInit.body, JSON.stringify({ video_id: "abc" }));
-});
-
-test("apiRequest reports a friendly error for a non-JSON response", async () => {
-  const fetch = async () => ({ ok: true, text: async () => "<html>not json</html>" });
-  const { sandbox } = loadBackground({ fetch });
-  const res = await sandbox.apiRequest("/health", undefined);
-  assert.deepEqual(plain(res), { ok: false, error: "Server returned a non-JSON response" });
-});
-
-test("apiRequest surfaces the server's error field on a non-ok response", async () => {
-  const fetch = async () => ({ ok: false, status: 503, text: async () => JSON.stringify({ error: "busy" }) });
-  const { sandbox } = loadBackground({ fetch });
-  const res = await sandbox.apiRequest("/sync", {});
-  assert.equal(res.ok, false);
-  assert.equal(res.error, "busy");
-});
-
-test("apiRequest reports the server as unreachable when fetch throws", async () => {
-  const fetch = async () => {
-    throw new TypeError("NetworkError");
-  };
-  const { sandbox } = loadBackground({ fetch });
-  const res = await sandbox.apiRequest("/health", undefined);
-  assert.deepEqual(plain(res), { ok: false, offline: true, error: "Server unreachable" });
-});
-
 // ------------------------------------------------------------------ startServer (native host)
 
 // The native host answers one message and exits; the stub records what it was asked.
@@ -206,26 +133,26 @@ function launched(res, expected) {
   assert.deepEqual(rest, expected);
 }
 
-test("startServer asks the shisuko host to start and resolves its answer", async () => {
+test("startServer asks the juracore host to start and resolves its answer", async () => {
   const host = nativeHost({ ok: true, started: true, log: null });
   const { sandbox } = loadBackground({ sendNativeMessage: host.sendNativeMessage });
   const res = await sandbox.startServer();
   assert.equal(sandbox.START_WINDOW_MS, 90000);
   launched(res, { ok: true, started: true, already: false, loading: false, log: null });
-  assert.deepEqual(plain(host.calls), [{ application: "shisuko", message: { cmd: "start" } }]);
+  assert.deepEqual(plain(host.calls), [{ application: "juracore", message: { cmd: "start" } }]);
+  assert.equal(sandbox.NATIVE_HOST, "juracore");
 });
 
 test("startServer treats an already running server as started, with the log path when there is one", async () => {
-  const host = nativeHost({ ok: true, already: true, log: "/home/x/.shisu-ko/server.log" });
+  const host = nativeHost({ ok: true, already: true, log: "/home/x/.local/share/juracore/juracore.log" });
   const { sandbox } = loadBackground({ sendNativeMessage: host.sendNativeMessage });
   const res = await sandbox.startServer();
-  launched(res, { ok: true, started: false, already: true, loading: false, log: "/home/x/.shisu-ko/server.log" });
+  launched(res, { ok: true, started: false, already: true, loading: false, log: "/home/x/.local/share/juracore/juracore.log" });
 });
 
-// The host's `starting`: /health is silent but server.py holds its instance lock, so a server is
-// loading its model (minutes on a first use). The popup must wait for it as for its own launch,
-// not take it for a server at another address; `loading` here, since `starting` is the name of
-// startStatus's own answer.
+// The host's `starting`: JuraCore was launched but does not answer yet. The popup must wait for it
+// as for its own launch, not take it for one at another address; `loading` here, since
+// `starting` is the name of startStatus's own answer.
 test("startServer passes the host's 'starting' on as 'loading'", async () => {
   const host = nativeHost({ ok: true, already: true, starting: true });
   const { sandbox, dispatch } = loadBackground({ sendNativeMessage: host.sendNativeMessage });
@@ -236,14 +163,13 @@ test("startServer passes the host's 'starting' on as 'loading'", async () => {
 });
 
 test("startServer maps Firefox's missing-host error to 'launcher not registered' with the setup hint", async () => {
-  const host = nativeHost(new Error("No such native application shisuko"));
+  const host = nativeHost(new Error("No such native application juracore"));
   const { sandbox } = loadBackground({ sendNativeMessage: host.sendNativeMessage });
   const res = await sandbox.startServer();
   assert.equal(res.ok, false);
   assert.equal(res.error, "launcher not registered");
   assert.equal(res.hint, sandbox.LAUNCHER_HINT);
-  assert.match(res.hint, /setup\.cmd/);
-  assert.match(res.hint, /setup\.sh/);
+  assert.match(res.hint, /Install JuraCore/);
 });
 
 test("startServer maps Chrome's two registration errors the same way", async () => {
@@ -267,10 +193,10 @@ test("startServer reports a missing nativeMessaging permission instead of throwi
 });
 
 test("startServer passes the host's own refusal through", async () => {
-  const host = nativeHost({ ok: false, error: "run.cmd is missing" });
+  const host = nativeHost({ ok: false, error: "JuraCore is not installed" });
   const { sandbox } = loadBackground({ sendNativeMessage: host.sendNativeMessage });
   const res = await sandbox.startServer();
-  assert.deepEqual(plain(res), { ok: false, error: "run.cmd is missing" });
+  assert.deepEqual(plain(res), { ok: false, error: "JuraCore is not installed" });
 });
 
 test("startServer gives up on a host that never answers", async () => {
@@ -302,24 +228,23 @@ test("a startServer message from the popup reaches the native host", async () =>
 });
 
 // The popup document dies with every click outside it. A reopened one asks whether a start is
-// under way and must be told so for as long as the server can still be loading: the host only
-// checks /health, which a loading server does not answer, so a second request would start a
-// second server.
+// under way and must be told so for as long as JuraCore can still be starting, or a second request
+// would start a second one.
 test("a second startServer request while the launch is under way is answered without the host", async () => {
-  const host = nativeHost({ ok: true, started: true, log: "/home/x/.shisu-ko/server.log" });
+  const host = nativeHost({ ok: true, started: true, log: "/home/x/juracore.log" });
   const { sandbox, dispatch } = loadBackground({ sendNativeMessage: host.sendNativeMessage });
   const first = await sandbox.startServer();
   const again = await dispatch({ type: "startServer" });
   assert.deepEqual(plain(again), plain(first));
   assert.equal(host.calls.length, 1);
   const status = await dispatch({ type: "startServerStatus" });
-  assert.deepEqual(plain(status), { starting: true, already: false, loading: false, log: "/home/x/.shisu-ko/server.log", deadline: first.deadline });
+  assert.deepEqual(plain(status), { starting: true, already: false, loading: false, log: "/home/x/juracore.log", deadline: first.deadline });
 });
 
 test("startServerStatus reports no launch when none was requested or the last one failed", async () => {
   const { dispatch } = loadBackground();
   assert.deepEqual(plain(await dispatch({ type: "startServerStatus" })), { starting: false });
-  const host = nativeHost({ ok: false, error: "run.cmd is missing" });
+  const host = nativeHost({ ok: false, error: "JuraCore is not installed" });
   const failed = loadBackground({ sendNativeMessage: host.sendNativeMessage });
   await failed.sandbox.startServer();
   assert.deepEqual(plain(await failed.dispatch({ type: "startServerStatus" })), { starting: false });
@@ -358,12 +283,12 @@ test("once the launch's window has passed the host is asked again", async () => 
   assert.equal(host.calls.length, 2);
 });
 
-test("a server that answers /health ends the launch, so the next request reaches the host", async () => {
+test("a JuraCore that answers /v1/info ends the launch, so the next request reaches the host", async () => {
   const host = nativeHost({ ok: true, started: true });
-  const fetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ model: "large-v3" }) });
-  const { sandbox, session } = loadBackground({ sendNativeMessage: host.sendNativeMessage, fetch });
+  const core = fakeCore();
+  const { sandbox, session } = loadBackground({ sendNativeMessage: host.sendNativeMessage, fetch: core.fetch });
   await sandbox.startServer();
-  assert.equal((await sandbox.apiRequest("/health")).ok, true);
+  assert.equal((await sandbox.coreInfo()).ok, true);
   assert.deepEqual(plain(await sandbox.startStatus()), { starting: false });
   assert.equal((await session.get("startServer")).startServer, null);
   await sandbox.startServer();
@@ -386,535 +311,500 @@ test("requests that overlap share the host's one answer", async () => {
   assert.equal(host.calls.length, 1);
 });
 
-// ------------------------------------------------------------------ updates
+// ------------------------------------------------------------------ JuraCore v1
 
-// The server's update check as /health reports it (UpdateChecker in server.py), and what
-// checkFromHealth() makes of it.
-const RELEASE_PAGE = "https://github.com/Multysquid/shisu-ko/releases/tag/v0.9.0";
-const XPI = "https://github.com/Multysquid/shisu-ko/releases/download/v0.9.0/shisu_ko-0.9.0.xpi";
-const HOUR = 60 * 60 * 1000;
-const serverLatest = (version = "0.9.0", extra = {}) => ({ version, url: RELEASE_PAGE, xpi: XPI, published: "2026-10-01T12:00:00Z", checked: Date.now() - HOUR, error: null, ...extra });
-const LATEST = { version: "0.9.0", url: RELEASE_PAGE, xpi: XPI, published: "2026-10-01T12:00:00Z" };
+const TOKEN = `jct_${"a".repeat(64)}`;
+const ALL_SCOPES = ["transcribe", "media", "anki.read", "anki.write", "models"];
 
-function jsonResponse(status, body) {
-  const text = body === undefined ? "" : typeof body === "string" ? body : JSON.stringify(body);
-  return { ok: status >= 200 && status < 300, status, text: async () => text, json: async () => JSON.parse(text) };
+// A profile JuraCore already let in: the token in storage.local, the fake daemon knowing it.
+function authorized(core, settings, scopes = ALL_SCOPES) {
+  core.tokens.add(TOKEN);
+  return makeMemoryStorage({
+    juracoreAccess: { state: "approved", token: TOKEN, scopes, grant: { id: "g_1", kind: "always" } },
+    ...(settings ? { settings } : {}),
+  });
 }
 
-// One fetch for the two addresses an update touches, /health and /update. Each handler is a
-// response, a function returning one, or an Error to throw; every call is recorded with its URL.
-function updateFetch(handlers) {
-  const calls = [];
-  const fetch = async (url, init) => {
-    const address = String(url);
-    const which = address.endsWith("/health") ? "health" : address.endsWith("/update") ? "update" : "other";
-    calls.push({ which, url: address, method: (init && init.method) || "GET", headers: (init && init.headers) || {} });
-    const handler = handlers[which];
-    if (!handler) throw new TypeError("NetworkError when attempting to fetch resource.");
-    const res = typeof handler === "function" ? handler() : handler;
-    if (res instanceof Error) throw res;
-    return res;
-  };
-  return { fetch, calls, count: (which) => calls.filter((c) => c.which === which).length };
-}
+const SYNC = (patch) => ({ type: "syncTab", body: { video_id: "abcdef1234", playhead: 12.5, paused: false, cursor: null, model: "", anki: null, ...patch } });
+const ANKI = { auto: true, fields: { word: "", sentence: "", sentence_audio: "SentenceAudio", picture: "Picture" }, audio: { format: "mp3", pad_ms: 200 } };
 
-// /health with the server's check in it; `latest` OLDER plays a server from before 0.24.0.
-const OLDER = Symbol("no latest field");
-const healthOf = (version, launcher, latest = serverLatest()) =>
-  jsonResponse(200, { ok: true, version, launcher, model: "large-v3", device: "cuda", compute_type: "float16", ...(latest === OLDER ? {} : { latest }) });
-// A profile a server has answered: the check it reported, kept for while it is offline.
-const seenCheck = (version = "0.9.0") => ({ serverLatest: { latest: { ...LATEST, version }, checkedAt: Date.now() - HOUR, error: null } });
-
-test("parseVersion reads three numbers and shrugs at the rest", () => {
+test("coreBase keeps a loopback address and falls back to JuraCore's own for anything else", () => {
   const { sandbox } = loadBackground();
-  const cases = [
-    ["0.9.0", [0, 9, 0]], ["v0.9.0", [0, 9, 0]], ["V1.2.3", [1, 2, 3]], ["0.10.0", [0, 10, 0]], ["0.9", [0, 9, 0]], ["2", [2, 0, 0]],
-    ["", [0, 0, 0]], [undefined, [0, 0, 0]], [null, [0, 0, 0]], ["garbage", [0, 0, 0]], ["0.9.0-rc1", [0, 9, 0]], ["a.b.c", [0, 0, 0]],
-    [" 1.2.3 ", [1, 2, 3]], ["1.2.3.4", [1, 2, 3]], ["-1.2.3", [0, 2, 3]],
-  ];
-  for (const [text, expected] of cases) assert.deepEqual(plain(sandbox.parseVersion(text)), expected, String(text));
-});
-
-test("compareVersions orders releases numerically, whatever the spelling", () => {
-  const { sandbox } = loadBackground();
-  assert.equal(sandbox.compareVersions("0.9.0", "0.8.0"), 1);
-  assert.equal(sandbox.compareVersions("0.8.0", "0.9.0"), -1);
-  assert.equal(sandbox.compareVersions("0.9.0", "v0.9.0"), 0);
-  assert.equal(sandbox.compareVersions("0.10.0", "0.9.0"), 1, "numeric, not lexical");
-  assert.equal(sandbox.compareVersions("1.0.0", "0.99.99"), 1);
-  assert.equal(sandbox.compareVersions("0.9", "0.9.0"), 0);
-  assert.equal(sandbox.compareVersions("0.9.1", "0.9"), 1);
-  assert.equal(sandbox.compareVersions("garbage", "0.0.1"), -1);
-  assert.equal(sandbox.compareVersions("", ""), 0);
-  assert.equal(sandbox.compareVersions("0.9.0.1", "0.9.0"), 0, "a listed build is its release");
-});
-
-test("decideUpdate tells the server's case and the extension's apart", () => {
-  const { sandbox } = loadBackground();
-  const decide = (input) => plain(sandbox.decideUpdate(input));
-  const latest = { version: "0.9.0" };
-  assert.deepEqual(decide({ latest, serverVersion: "0.8.0", serverLauncher: true, extensionVersion: "0.9.0" }), { server: "newer", extension: "current" });
-  assert.deepEqual(decide({ latest, serverVersion: "0.8.0", serverLauncher: false, extensionVersion: "0.9.0" }), { server: "cannot", extension: "current" });
-  assert.deepEqual(decide({ latest, serverVersion: "0.9.0", serverLauncher: true, extensionVersion: "0.9.0" }), { server: "current", extension: "current" });
-  assert.deepEqual(decide({ latest, serverVersion: "0.9.1", serverLauncher: false, extensionVersion: "0.9.0" }), { server: "current", extension: "current" }, "a server ahead of the release is current");
-  assert.deepEqual(decide({ latest, serverVersion: null, serverLauncher: null, extensionVersion: "0.8.0" }), { server: "offline", extension: "newer" });
-  assert.deepEqual(decide({ latest, serverVersion: "0.8.0", serverLauncher: true, extensionVersion: "0.8.0" }), { server: "newer", extension: "newer" });
-  // The smoke fixture: online, but neither a version nor the launcher flag.
-  assert.deepEqual(decide({ latest, serverVersion: null, serverLauncher: null, extensionVersion: "0.9.0", serverOnline: true }), { server: "unknown", extension: "current" });
-  // A server from before the flag (0.8.0): behind the release, and no telling whether it can update itself.
-  assert.deepEqual(decide({ latest, serverVersion: "0.8.0", serverLauncher: null, extensionVersion: "0.9.0" }), { server: "behind", extension: "current" });
-  assert.deepEqual(decide({ latest, serverVersion: "0.9.0", serverLauncher: null, extensionVersion: "0.9.0" }), { server: "current", extension: "current" });
-  // Nothing known about the newest release: nothing to say.
-  assert.deepEqual(decide({ latest: null, serverVersion: "0.8.0", serverLauncher: true, extensionVersion: "0.8.0" }), { server: "unknown", extension: "current" });
-  assert.deepEqual(decide({ latest: { version: "" }, serverVersion: "0.8.0", serverLauncher: true }), { server: "unknown", extension: "current" });
-  assert.deepEqual(decide(undefined), { server: "unknown", extension: "current" });
-  assert.deepEqual(decide({ latest: { version: "v0.10.0" }, serverVersion: "0.9.0", serverLauncher: true, extensionVersion: "0.9.0" }), { server: "newer", extension: "newer" });
-  // The listing's build of a release is its number plus ".1" (scripts/amo-xpi.mjs listing): the
-  // same release as the GitHub one, and behind the next.
-  assert.deepEqual(decide({ latest, serverVersion: "0.9.0", serverLauncher: true, extensionVersion: "0.9.0.1" }), { server: "current", extension: "current" });
-  assert.deepEqual(decide({ latest: { version: "0.9.1" }, serverVersion: "0.9.1", serverLauncher: true, extensionVersion: "0.9.0.1" }), { server: "current", extension: "newer" });
-});
-
-test("checkFromHealth reads the server's check, keeps only https pages, and is null without one", () => {
-  const { sandbox } = loadBackground();
-  const read = (latest) => plain(sandbox.checkFromHealth({ ok: true, version: "0.9.0", latest }));
-  const full = serverLatest();
-  assert.deepEqual(read(full), { latest: LATEST, checkedAt: full.checked, error: null });
-  // A failed check keeps the release it saw last; one before any release names none.
-  assert.deepEqual(read(serverLatest("0.9.0", { error: "could not reach GitHub" })).error, "could not reach GitHub");
-  assert.deepEqual(read({ version: null, url: null, xpi: null, published: null, checked: 5, error: null }), { latest: null, checkedAt: 5, error: null });
-  // No check to report: off, not run yet, or a server from before 0.24.0; and no server at all.
-  assert.equal(read(null), null);
-  assert.equal(sandbox.checkFromHealth({ ok: true, version: "0.23.0" }), null);
-  assert.equal(sandbox.checkFromHealth(null), null);
-  assert.equal(read("0.9.0"), null);
-  // A page that is not https is no page to open.
-  assert.equal(read(serverLatest("0.9.0", { url: "javascript:alert(1)" })).latest.url, null);
-  assert.equal(read(serverLatest("0.9.0", { xpi: "http://x/a.xpi" })).latest.xpi, null);
-  assert.equal(read(serverLatest("0.9.0", { checked: "yesterday" })).checkedAt, null);
-});
-
-test("the extension asks only the server: no request leaves the machine", async () => {
-  const mock = updateFetch({ health: healthOf("0.8.0", true), update: jsonResponse(200, { ok: true, restarting: true }) });
-  const bg = loadBackground({ storage: makeMemoryStorage(seenCheck()), fetch: mock.fetch, extensionVersion: "0.9.0" });
-  await bg.startup(true);
-  await bg.startup();
-  const status = await bg.dispatch({ type: "updateStatus" });
-  assert.deepEqual(plain(status.latest), LATEST);
-  await bg.dispatch({ type: "updateServer" });
-  assert.ok(mock.calls.length >= 4);
-  for (const call of mock.calls) assert.match(call.url, /^http:\/\/127\.0\.0\.1:8790\//, call.url);
-});
-
-test("the browser starting asks the server's /health, sets the badge and notifies once per release", async () => {
-  const storage = makeMemoryStorage(seenCheck());
-  const mock = updateFetch({ health: healthOf("0.8.0", true) });
-  const bg = loadBackground({ storage, fetch: mock.fetch, extensionVersion: "0.9.0" });
-  await bg.startup();
-  assert.equal(mock.count("health"), 1);
-  assert.deepEqual(plain(bg.badge), [["color", "#5b6fb8"], ["text", "1"]]);
-  assert.equal(bg.notifications.length, 1);
-  const shown = bg.notifications[0];
-  assert.equal(shown.id, "shisuko-update");
-  assert.equal(shown.type, "basic");
-  assert.equal(shown.title, "Shisu-ko 0.9.0 is available", "the release the server's check found");
-  assert.equal(shown.message, "The server runs 0.8.0. Click to update it now.");
-  assert.equal(shown.iconUrl, "moz-extension://test/icons/icon-128.png");
-  // Once per release and browser session: the extension installed again says nothing more, and
-  // the badge, set once, is not set again; a restarted event page in the same session neither.
-  await bg.startup(true);
-  assert.equal(bg.notifications.length, 1);
-  assert.deepEqual(plain(bg.badge), [["color", "#5b6fb8"], ["text", "1"]]);
-  const restarted = loadBackground({ storage, session: bg.session, fetch: mock.fetch, extensionVersion: "0.9.0" });
-  await restarted.startup();
-  assert.equal(restarted.notifications.length, 0);
-  assert.deepEqual(plain(restarted.badge), [["color", "#5b6fb8"], ["text", "1"]]);
-});
-
-test("only a server that can update itself right now gets the notification", async () => {
-  const cases = [
-    ["docker", healthOf("0.8.0", false)],
-    ["0.8.0, no launcher flag", healthOf("0.8.0", null)],
-    ["current", healthOf("0.9.0", true)],
-    ["no check reported", healthOf("0.8.0", true, null)],
-  ];
-  for (const [name, health] of cases) {
-    const bg = loadBackground({ storage: makeMemoryStorage(seenCheck()), fetch: updateFetch({ health }).fetch, extensionVersion: "0.9.0" });
-    await bg.startup();
-    assert.equal(bg.notifications.filter((n) => !n.cleared).length, 0, name);
+  assert.equal(sandbox.DEFAULT_SETTINGS.coreUrl, "http://127.0.0.1:8780");
+  assert.equal(sandbox.coreBase({ coreUrl: "http://127.0.0.1:8780///" }), "http://127.0.0.1:8780");
+  assert.equal(sandbox.coreBase({ coreUrl: " http://localhost:9000 " }), "http://localhost:9000");
+  // The token goes with every request: never to another machine, nor another scheme.
+  for (const url of ["https://example.com", "http://192.168.1.2:8780", "http://127.0.0.1.evil.example:8780", "javascript:alert(1)", "", undefined, "http://127.0.0.1:8780/v1"]) {
+    assert.equal(sandbox.coreBase({ coreUrl: url }), "http://127.0.0.1:8780", String(url));
   }
-  // Offline, with only the extension behind: the badge, and nothing to click, since its update is AMO's.
-  const extension = loadBackground({ storage: makeMemoryStorage(seenCheck()), fetch: updateFetch({}).fetch, extensionVersion: "0.8.0" });
-  await extension.startup();
-  assert.deepEqual(plain(extension.badge.at(-1)), ["text", "1"]);
-  assert.equal(extension.notifications.length, 0);
 });
 
-test("clicking the notification updates the server and the background follows it to the end", async () => {
-  let health = healthOf("0.8.0", true);
-  const mock = updateFetch({ health: () => health, update: () => {
-    health = healthOf("0.9.0", true); // the launcher's restart, seen by the very next poll
-    return jsonResponse(200, { ok: true, restarting: true });
-  } });
-  const bg = loadBackground({ storage: makeMemoryStorage(seenCheck()), fetch: mock.fetch, extensionVersion: "0.9.0", ...instantTimers });
-  await bg.clickNotification("some-other-notification");
-  assert.equal(mock.count("update"), 0);
-  await bg.clickNotification("shisuko-update");
-  assert.equal(mock.count("update"), 1);
-  await settle();
-  assert.ok(bg.notifications.some((n) => n.id === "shisuko-update" && n.cleared), "the clicked notification is cleared");
-  const told = bg.notifications.find((n) => n.id === "shisuko-updated");
-  assert.equal(told.title, "Shisu-ko updated to 0.9.0", "the background polled /health and saw the new version");
-  assert.equal((await bg.session.get("serverUpdate")).serverUpdate, null);
+test("every request goes to JuraCore's loopback address, whatever the setting says", async () => {
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core, { coreUrl: "https://example.com" }) });
+  assert.equal(plain(await bg.dispatch(SYNC(), 1)).ok, true);
+  assert.ok(core.calls.length > 0);
+  for (const call of core.calls) assert.equal(call.base, "http://127.0.0.1:8780");
 });
 
-// The click asked for something and no popup is open to show the result.
-test("a notification click whose request fails says so in a notification of its own", async () => {
-  const cases = [
-    { handlers: {}, error: "Server unreachable" },
-    { handlers: { health: healthOf("0.8.0", false), update: jsonResponse(409, { ok: false, error: "the server was not started by run.cmd / run.sh" }) }, error: "the server was not started by run.cmd / run.sh" },
-  ];
-  for (const { handlers, error } of cases) {
-    const mock = updateFetch(handlers);
-    const bg = loadBackground({ storage: makeMemoryStorage(seenCheck()), fetch: mock.fetch, extensionVersion: "0.9.0", ...instantTimers });
-    await bg.clickNotification("shisuko-update");
-    await settle();
-    const failed = bg.notifications.filter((n) => n.id === "shisuko-update-failed");
-    assert.equal(failed.length, 1, error);
-    assert.equal(failed[0].title, "Shisu-ko could not update the server");
-    assert.equal(failed[0].message, error);
-    // Its own id: a click on the failure posts nothing.
-    const posted = mock.count("update");
-    await bg.clickNotification("shisuko-update-failed");
-    assert.equal(mock.count("update"), posted);
-  }
-  // A server updated another way meanwhile: the click clears it and says nothing.
-  const done = loadBackground({ storage: makeMemoryStorage(), fetch: updateFetch({ health: healthOf("0.9.0", true) }).fetch, extensionVersion: "0.9.0", ...instantTimers });
-  await done.clickNotification("shisuko-update");
-  await settle();
-  assert.ok(!done.notifications.some((n) => n.id === "shisuko-update-failed"));
-});
-
-test("the popup's status clears the notification once the server is seen at the release", async () => {
-  let health = healthOf("0.8.0", true);
-  const bg = loadBackground({ storage: makeMemoryStorage(seenCheck()), fetch: updateFetch({ health: () => health }).fetch, extensionVersion: "0.9.0" });
-  await bg.startup();
-  assert.equal(bg.notifications.filter((n) => n.id === "shisuko-update").length, 1);
-  await bg.dispatch({ type: "updateStatus", health: null });
-  assert.ok(!bg.notifications.some((n) => n.cleared), "offline: it may come back at the old version");
-  await bg.dispatch({ type: "updateStatus", health: { version: "0.9.0", launcher: true, latest: serverLatest() } });
-  assert.ok(bg.notifications.some((n) => n.id === "shisuko-update" && n.cleared));
-});
-
-test("a server that cannot update itself, or none, still gets the badge", async () => {
-  const docker = loadBackground({ storage: makeMemoryStorage(seenCheck()), fetch: updateFetch({ health: healthOf("0.8.0", false) }).fetch, extensionVersion: "0.9.0" });
-  await docker.startup();
-  assert.deepEqual(plain(docker.badge.at(-1)), ["text", "1"]);
-  // Offline: the launcher updates it at the next start, and the extension is current.
-  const offline = loadBackground({ storage: makeMemoryStorage(seenCheck()), fetch: updateFetch({}).fetch, extensionVersion: "0.9.0" });
-  await offline.startup();
-  assert.deepEqual(plain(offline.badge), [["text", ""]]);
-  // Only the extension is behind, the server offline: the check it reported last decides.
-  const extension = loadBackground({ storage: makeMemoryStorage(seenCheck()), fetch: updateFetch({}).fetch, extensionVersion: "0.8.0" });
-  await extension.startup();
-  assert.deepEqual(plain(extension.badge.at(-1)), ["text", "1"]);
-  // A server from before 0.24.0 reports no check: nothing to compare, so no badge, and its
-  // silence replaces the check stored from an earlier server.
-  const older = loadBackground({ storage: makeMemoryStorage(seenCheck()), fetch: updateFetch({ health: healthOf("0.8.0", true, OLDER) }).fetch, extensionVersion: "0.8.0" });
-  await older.startup();
-  assert.deepEqual(plain(older.badge), [["text", ""]]);
-  assert.equal((await older.storage.get("serverLatest")).serverLatest, null);
-  // Nothing newer: the badge is cleared, in case an earlier answer set it.
-  const current = loadBackground({ storage: makeMemoryStorage(seenCheck()), fetch: updateFetch({ health: healthOf("0.9.0", true) }).fetch, extensionVersion: "0.9.0" });
-  await current.startup();
-  assert.deepEqual(plain(current.badge), [["text", ""]]);
-});
-
-test("a profile no server has answered asks nothing at install or start; the popup's /health is its first", async () => {
-  // A fresh profile, as the Chrome smoke test loads one: not even the server is asked until the
-  // popup opens.
-  const storage = makeMemoryStorage();
-  const mock = updateFetch({ health: healthOf("0.8.0", true) });
-  const bg = loadBackground({ storage, fetch: mock.fetch, extensionVersion: "0.9.0" });
-  await bg.startup(true);
-  await bg.startup();
-  assert.deepEqual(mock.calls, []);
-  assert.deepEqual(plain(bg.badge), []);
-  // The popup's poll stores the server's check; from then on the browser's start asks too.
-  await bg.sandbox.apiRequest("/health");
-  assert.deepEqual(plain((await storage.get("serverLatest")).serverLatest.latest), LATEST);
-  assert.deepEqual(plain(bg.badge), [["color", "#5b6fb8"], ["text", "1"]]);
-  const later = loadBackground({ storage, fetch: mock.fetch, extensionVersion: "0.9.0" });
-  await later.startup();
-  assert.equal(mock.count("health"), 2);
-  assert.deepEqual(plain(later.badge), [["color", "#5b6fb8"], ["text", "1"]]);
-});
-
-test("every /health stores the server's check once, and offline the stored one decides", async () => {
-  const writes = [];
-  const inner = makeMemoryStorage();
-  const storage = { get: (key) => inner.get(key), set: async (patch) => { writes.push(Object.keys(patch)); await inner.set(patch); }, remove: (key) => inner.remove(key) };
-  let health = healthOf("0.8.0", true);
-  const bg = loadBackground({ storage, fetch: updateFetch({ health: () => health }).fetch, extensionVersion: "0.9.0" });
-  for (let i = 0; i < 3; i++) await bg.sandbox.apiRequest("/health");
-  assert.equal(writes.filter((keys) => keys.includes("serverLatest")).length, 1, "the popup's poll writes only a change");
-  health = new TypeError("NetworkError");
-  const offline = await bg.dispatch({ type: "updateStatus" });
-  assert.deepEqual(plain(offline.latest), LATEST);
-  assert.equal(offline.server, null);
-  assert.deepEqual(plain(offline.decision), { server: "offline", extension: "current" });
-  // A server whose check is off says null, and the stored check goes with it.
-  health = healthOf("0.8.0", true, null);
-  await bg.sandbox.apiRequest("/health");
-  assert.equal((await inner.get("serverLatest")).serverLatest, null);
-  assert.equal((await bg.dispatch({ type: "updateStatus", health: null })).latest, null);
-});
-
-test("the badge survives a browser without the action API", async () => {
-  const mock = updateFetch({ health: healthOf("0.8.0", true) });
-  const bg = loadBackground({ storage: makeMemoryStorage(seenCheck()), fetch: mock.fetch, extensionVersion: "0.9.0", action: null });
-  await bg.startup();
-  const status = await bg.dispatch({ type: "updateStatus" });
-  assert.deepEqual(plain(status.decision), { server: "newer", extension: "current" });
-  assert.deepEqual(plain(bg.badge), []);
-});
-
-test("updateStatus answers the popup with the release, the server, the verdict and the flags", async () => {
-  const mock = updateFetch({ health: healthOf("0.8.0", true) });
-  const { dispatch } = loadBackground({ storage: makeMemoryStorage(), fetch: mock.fetch, extensionVersion: "0.9.0" });
-  // With the /health answer in the message the server is not asked again.
-  const latest = serverLatest();
-  const given = await dispatch({ type: "updateStatus", health: { version: "0.8.0", launcher: true, latest } });
-  assert.equal(mock.count("health"), 0);
-  assert.deepEqual(plain(given.latest), LATEST);
-  assert.equal(given.checkedAt, latest.checked);
-  assert.equal(given.error, null);
-  assert.deepEqual(plain(given.server), { version: "0.8.0", launcher: true });
-  assert.deepEqual(plain(given.decision), { server: "newer", extension: "current" });
-  assert.equal(given.snoozed, null);
-  assert.equal(given.updating, null);
-  assert.equal(given.extensionVersion, "0.9.0");
-  // Without one, /health is called.
-  const asked = await dispatch({ type: "updateStatus" });
-  assert.equal(mock.count("health"), 1);
-  assert.deepEqual(plain(asked.decision), { server: "newer", extension: "current" });
-  // The smoke fixture's answer (no version, no flag, no check) is unknown.
-  const fixture = await dispatch({ type: "updateStatus", health: { model: "smoke", device: "cpu", compute_type: "test", latest } });
-  assert.deepEqual(plain(fixture.server), { version: null, launcher: null });
-  assert.deepEqual(plain(fixture.decision), { server: "unknown", extension: "current" });
-  // A failed check: the error, and the release it saw last.
-  const failed = await dispatch({ type: "updateStatus", health: { version: "0.8.0", launcher: true, latest: { ...latest, error: "GitHub's rate limit is reached" } } });
-  assert.equal(failed.error, "GitHub's rate limit is reached");
-  assert.equal(failed.latest.version, "0.9.0");
-});
-
-test("snoozeUpdate remembers the release for the browser session", async () => {
-  const { dispatch, session } = loadBackground({ storage: makeMemoryStorage(seenCheck()), fetch: updateFetch({}).fetch });
-  assert.deepEqual(plain(await dispatch({ type: "snoozeUpdate", version: "0.9.0" })), { ok: true });
-  assert.equal((await session.get("updateSnoozed")).updateSnoozed, "0.9.0");
-  assert.equal((await dispatch({ type: "updateStatus", health: null })).snoozed, "0.9.0");
-  assert.equal((await dispatch({ type: "snoozeUpdate" })).ok, false);
-});
-
-test("updateServer posts /update, remembers the request for the popup and answers with the versions", async () => {
-  const mock = updateFetch({ health: healthOf("0.8.0", true), update: jsonResponse(200, { ok: true, restarting: true, version: "0.8.0" }) });
-  const { sandbox, dispatch, session } = loadBackground({ storage: makeMemoryStorage(), fetch: mock.fetch, extensionVersion: "0.9.0" });
-  assert.equal(sandbox.UPDATE_WINDOW_MS, 120000);
-  const before = Date.now();
-  const res = await dispatch({ type: "updateServer" });
-  assert.equal(res.ok, true, JSON.stringify(res));
-  assert.equal(res.restarting, true);
-  assert.equal(res.from, "0.8.0");
-  assert.equal(res.to, "0.9.0", "the release the server's own check found");
-  assert.ok(res.requestedAt >= before && res.deadline === res.requestedAt + 120000);
-  const posted = mock.calls.find((c) => c.which === "update");
-  assert.equal(posted.method, "POST");
-  const stored = (await session.get("serverUpdate")).serverUpdate;
-  assert.deepEqual(plain(stored), { requestedAt: res.requestedAt, from: "0.8.0", to: "0.9.0", deadline: res.deadline, down: false });
-  assert.deepEqual(plain((await dispatch({ type: "updateStatus", health: null })).updating), plain(stored));
-  // A second request while the restart is under way is answered from the record, not posted.
-  const again = await sandbox.updateServer();
-  assert.equal(again.already, true);
-  assert.equal(again.deadline, res.deadline);
-  assert.equal(mock.count("update"), 1);
-});
-
-test("updateServer passes the server's refusal through, and says when it is unreachable", async () => {
-  const refused = updateFetch({ health: healthOf("0.8.0", false), update: jsonResponse(409, { ok: false, error: "not started by run.cmd / run.sh" }) });
-  const bg = loadBackground({ storage: makeMemoryStorage(), fetch: refused.fetch, extensionVersion: "0.9.0" });
-  const res = await bg.sandbox.updateServer();
-  assert.deepEqual(plain(res), { ok: false, error: "not started by run.cmd / run.sh", refused: true, offline: false });
-  assert.equal((await bg.session.get("serverUpdate")).serverUpdate, undefined, "a refused request leaves no record");
-  const gone = loadBackground({ storage: makeMemoryStorage(seenCheck()), fetch: updateFetch({}).fetch, extensionVersion: "0.9.0" });
-  const offline = await gone.sandbox.updateServer();
-  assert.equal(offline.ok, false);
-  assert.equal(offline.offline, true);
-  assert.equal(offline.refused, false);
-});
-
-// The popup stayed open while the viewer restarted run.cmd by hand (which updates), then clicked
-// Update: nothing to post and nothing failed, so "could not update" would be a lie.
-test("a server already at the release is not restarted, and the answer is no refusal", async () => {
-  const mock = updateFetch({ health: healthOf("0.9.0", true), update: jsonResponse(200, { ok: true, restarting: true }) });
-  const bg = loadBackground({ storage: makeMemoryStorage(), fetch: mock.fetch, extensionVersion: "0.9.0" });
-  const res = await bg.dispatch({ type: "updateServer" });
-  assert.deepEqual(plain(res), { ok: false, upToDate: true, error: "the server already runs 0.9.0" });
-  assert.equal(mock.count("update"), 0);
-  assert.equal((await bg.session.get("serverUpdate")).serverUpdate, undefined);
-});
-
-test("the popup's /health polls tell the background how the update went", async () => {
-  let health = healthOf("0.8.0", true);
-  const mock = updateFetch({ health: () => health, update: jsonResponse(200, { ok: true, restarting: true }) });
-  const bg = loadBackground({ storage: makeMemoryStorage(), fetch: mock.fetch, extensionVersion: "0.9.0" });
-  await bg.sandbox.updateServer();
-  assert.deepEqual(plain(bg.badge), [["color", "#5b6fb8"], ["text", "1"]]);
-  // The old server still answers for a moment: nothing changes.
-  await bg.sandbox.apiRequest("/health");
-  assert.equal((await bg.session.get("serverUpdate")).serverUpdate.down, false);
-  // Then nobody does: the restart is under way.
-  health = new TypeError("NetworkError");
-  await bg.sandbox.apiRequest("/health");
-  assert.equal((await bg.session.get("serverUpdate")).serverUpdate.down, true);
-  // The new version answers: the record ends and the badge goes.
-  health = healthOf("0.9.0", true);
-  await bg.sandbox.apiRequest("/health");
-  assert.equal((await bg.session.get("serverUpdate")).serverUpdate, null);
+test("a first sync asks JuraCore for access, waits while it is pending, and keeps the token once approved", async () => {
+  const core = fakeCore({ decision: "pending" });
+  const bg = loadBackground({ fetch: core.fetch });
+  bg.setNow(1000);
+  const first = plain(await bg.dispatch(SYNC(), 1));
+  assert.equal(first.ok, false);
+  assert.equal(first.core, "access");
+  assert.equal(first.access.state, "pending");
+  assert.match(first.error, /JuraCore asks you to allow Shisu-ko/);
+  // The request: the name, a description, the five scopes, and Firefox's add-on id as a claim.
+  const [request] = core.of("/v1/clients/request");
+  assert.deepEqual(request.body, { name: "Shisu-ko", description: "Live Japanese subtitles on YouTube, mined into Anki",
+    scopes: ALL_SCOPES, addon_id: "shisu-ko@multysquid.github.io" });
+  assert.equal(request.auth, null, "the request carries no token");
+  assert.equal(bg.notifications[0].id, "shisuko-access");
+  assert.deepEqual(plain(bg.badge.at(-1)), ["text", "!"]);
+  // Never the secret or a token to the tab or the popup.
+  assert.doesNotMatch(JSON.stringify(first), /jcr_|jct_/);
+  // Polled at most every ACCESS_POLL_MS, with the request's secret as the bearer.
+  await bg.dispatch(SYNC(), 1);
+  assert.equal(core.of(/^\/v1\/clients\/request\/r_/).length, 0, "no poll within ACCESS_POLL_MS of the request");
+  bg.setNow(1000 + bg.sandbox.ACCESS_POLL_MS);
+  assert.equal(plain(await bg.dispatch(SYNC(), 1)).access.state, "pending");
+  const polls = core.of(/^\/v1\/clients\/request\/r_/);
+  assert.equal(polls.length, 1);
+  assert.match(polls[0].auth, /^jcr_/);
+  core.decide("approved");
+  bg.setNow(1000 + 2 * bg.sandbox.ACCESS_POLL_MS);
+  const approved = plain(await bg.dispatch(SYNC(), 1));
+  assert.equal(approved.ok, true, JSON.stringify(approved));
+  const stored = bg.storage._dump().juracoreAccess;
+  assert.equal(stored.state, "approved");
+  assert.match(stored.token, /^jct_[0-9a-f]{64}$/);
+  assert.equal("request" in stored, false, "the secret goes once the request is answered");
+  // Every call from now on carries the token.
+  for (const call of core.of(/^\/v1\/sessions/)) assert.equal(call.auth, stored.token);
   assert.deepEqual(plain(bg.badge.at(-1)), ["text", ""]);
-  assert.equal((await bg.dispatch({ type: "updateStatus", health: { version: "0.9.0", launcher: true } })).updating, null);
+  assert.ok(bg.notifications.some((n) => n.id === "shisuko-access" && n.cleared));
+  assert.equal(core.of("/v1/clients/request").length, 1, "asked once");
 });
 
-test("the old version back after the restart ends the record", async () => {
-  let health = healthOf("0.8.0", true);
-  const mock = updateFetch({ health: () => health, update: jsonResponse(200, { ok: true, restarting: true }) });
-  const bg = loadBackground({ storage: makeMemoryStorage(), fetch: mock.fetch, extensionVersion: "0.9.0" });
-  await bg.sandbox.updateServer();
-  health = new TypeError("NetworkError");
-  await bg.sandbox.apiRequest("/health");
-  health = healthOf("0.8.0", true);
-  await bg.sandbox.apiRequest("/health");
-  assert.equal((await bg.session.get("serverUpdate")).serverUpdate, null);
-  assert.deepEqual(plain(bg.badge.at(-1)), ["text", "1"], "still behind");
-  // The banner is back: the next request is posted again.
-  await bg.sandbox.updateServer();
-  assert.equal(mock.count("update"), 2);
+test("the token outlives the background: a restarted one asks nothing new", async () => {
+  const core = fakeCore();
+  const first = loadBackground({ fetch: core.fetch });
+  first.setNow(1000);
+  await first.dispatch({ type: "coreStatus" });
+  first.setNow(5000);
+  assert.equal(plain(await first.dispatch({ type: "coreStatus" })).access.state, "approved");
+  const restarted = loadBackground({ fetch: core.fetch, storage: first.storage });
+  assert.equal(plain(await restarted.dispatch(SYNC(), 1)).ok, true);
+  assert.equal(core.of("/v1/clients/request").length, 1);
 });
 
-test("the old version long after the request ends the record even when no poll saw the server down", async () => {
-  // The popup closed with the click, so nobody polled while the server restarted; update.py could
-  // not update and run.cmd brought 0.8.0 back. The first poll after that is a reopened popup's.
-  const mock = updateFetch({ health: healthOf("0.8.0", true), update: jsonResponse(200, { ok: true, restarting: true }) });
-  const bg = loadBackground({ storage: makeMemoryStorage(), fetch: mock.fetch, extensionVersion: "0.9.0" });
-  const t0 = Date.now();
-  bg.setNow(t0);
-  await bg.sandbox.updateServer();
-  // Within the shutdown allowance the old server may still be answering: the record stays, and a
-  // second request is answered from it.
-  bg.setNow(t0 + 5000);
-  await bg.sandbox.apiRequest("/health");
-  assert.equal((await bg.session.get("serverUpdate")).serverUpdate.down, false);
-  assert.equal((await bg.sandbox.updateServer()).already, true);
-  assert.equal(mock.count("update"), 1);
-  // Past it the old version is the restarted server: the record ends, the popup is not told to
-  // resume anything, and its Update click is posted again.
-  bg.setNow(t0 + 11000);
-  await bg.sandbox.apiRequest("/health");
-  assert.equal((await bg.session.get("serverUpdate")).serverUpdate, null);
-  assert.equal((await bg.dispatch({ type: "updateStatus", health: JSON.parse(await healthOf("0.8.0", true).text()) })).updating, null);
-  const again = await bg.sandbox.updateServer();
-  assert.equal(again.already, undefined);
-  assert.equal(again.restarting, true);
-  assert.equal(mock.count("update"), 2);
+test("Chrome's request names no add-on id: its origin is the extension id itself", async () => {
+  const core = fakeCore({ decision: "pending" });
+  const bg = loadBackground({ fetch: core.fetch, runtimeURL: "chrome-extension://abcdefghijklmnopabcdefghijklmnop/", runtimeId: "abcdefghijklmnopabcdefghijklmnop" });
+  await bg.dispatch({ type: "coreStatus" });
+  assert.equal("addon_id" in core.of("/v1/clients/request")[0].body, false);
 });
 
-test("the update record outlives the event page", async () => {
-  const storage = makeMemoryStorage();
-  const mock = updateFetch({ health: healthOf("0.8.0", true), update: jsonResponse(200, { ok: true, restarting: true }) });
-  const first = loadBackground({ storage, fetch: mock.fetch, extensionVersion: "0.9.0" });
-  const res = await first.sandbox.updateServer();
-  const restarted = loadBackground({ storage, session: first.session, fetch: mock.fetch, extensionVersion: "0.9.0" });
-  const status = await restarted.dispatch({ type: "updateStatus", health: null });
-  assert.equal(status.updating.deadline, res.deadline);
-  assert.equal((await restarted.sandbox.updateServer()).already, true);
-  assert.equal(mock.count("update"), 1);
-  // Past its window the record is spent.
-  await first.session.set({ serverUpdate: { ...plain(res), deadline: Date.now() - 1 } });
-  const later = loadBackground({ storage, session: first.session, fetch: mock.fetch, extensionVersion: "0.9.0" });
-  assert.equal((await later.dispatch({ type: "updateStatus", health: null })).updating, null);
+test("a denied request is not asked again by itself; Ask again asks", async () => {
+  const core = fakeCore({ decision: "deny" });
+  const bg = loadBackground({ fetch: core.fetch });
+  bg.setNow(1000);
+  await bg.dispatch(SYNC(), 1);
+  bg.setNow(4000);
+  const denied = plain(await bg.dispatch(SYNC(), 1));
+  assert.equal(denied.access.state, "denied");
+  assert.match(denied.error, /ask again from the popup/);
+  for (let i = 0; i < 3; i++) {
+    bg.setNow(10000 + i * 5000);
+    await bg.dispatch(SYNC(), 1);
+    await bg.dispatch({ type: "coreStatus" });
+  }
+  assert.equal(core.of("/v1/clients/request").length, 1, "a no is not asked again unasked");
+  core.decision = "approve";
+  const again = plain(await bg.dispatch({ type: "requestAccess" }));
+  assert.equal(again.access.state, "pending");
+  assert.equal(core.of("/v1/clients/request").length, 2);
 });
 
-test("an update installs over 0.23.0's own check and drops what it stored", async () => {
-  const storage = makeMemoryStorage({ updateCheck: { checkedAt: Date.now(), latest: null, error: null } });
-  const bg = loadBackground({ storage, fetch: updateFetch({}).fetch });
-  await bg.startup(true);
+test("a request nobody answered expires to 'not now', and so does one JuraCore forgot", async () => {
+  const core = fakeCore({ decision: "pending" });
+  const bg = loadBackground({ fetch: core.fetch });
+  bg.setNow(1000);
+  await bg.dispatch({ type: "coreStatus" });
+  bg.setNow(1000 + 601000);
+  assert.equal(plain(await bg.dispatch({ type: "coreStatus" })).access.state, "expired");
+  const forgot = loadBackground({ fetch: core.fetch });
+  forgot.setNow(1000);
+  await forgot.dispatch({ type: "coreStatus" });
+  core.requests.clear(); // a JuraCore restart
+  forgot.setNow(5000);
+  assert.equal(plain(await forgot.dispatch({ type: "coreStatus" })).access.state, "expired");
+});
+
+test("JuraCore's 'ask later' is kept: Ask again before its time asks nothing", async () => {
+  const core = fakeCore({ limited: 60 });
+  const bg = loadBackground({ fetch: core.fetch });
+  bg.setNow(1000);
+  const limited = plain(await bg.dispatch({ type: "coreStatus" }));
+  assert.equal(limited.access.state, "limited");
+  assert.equal(limited.access.retryIn, 60);
+  await bg.dispatch({ type: "requestAccess" });
+  assert.equal(core.of("/v1/clients/request").length, 1);
+  core.limited = 0;
+  bg.setNow(62000);
+  assert.equal(plain(await bg.dispatch({ type: "requestAccess" })).access.state, "pending");
+});
+
+test("a revoked token is dropped at its first 401 and access asked for again", async () => {
+  const core = fakeCore({ decision: "pending" });
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  assert.equal(plain(await bg.dispatch(SYNC(), 1)).ok, true);
+  core.revokeAll();
+  const revoked = plain(await bg.dispatch(SYNC(), 1));
+  assert.equal(revoked.ok, false);
+  assert.equal(revoked.core, "access");
+  assert.equal(bg.storage._dump().juracoreAccess.state, "none");
+  assert.equal(bg.sandbox.tabSessions.size, 0, "its sessions went with it");
+  const again = plain(await bg.dispatch(SYNC(), 1));
+  assert.equal(again.access.state, "pending");
+  assert.equal(core.of("/v1/clients/request").length, 1);
+});
+
+test("a contract this build does not speak, or a JuraCore without sessions, is said and nothing is asked", async () => {
+  const core = fakeCore();
+  core.info.contract = "2.0";
+  const bg = loadBackground({ fetch: core.fetch });
+  const answer = plain(await bg.dispatch(SYNC(), 1));
+  assert.equal(answer.core, "incompatible");
+  assert.match(answer.error, /contract 2\.0/);
+  assert.equal(plain(await bg.dispatch({ type: "coreStatus" })).compatible, false);
+  assert.equal(core.of("/v1/clients/request").length, 0, "no access asked of a JuraCore Shisu-ko cannot speak to");
+
+  const bare = fakeCore();
+  bare.info.capabilities = ["clients"];
+  const bg2 = loadBackground({ fetch: bare.fetch, storage: authorized(bare) });
+  const unsupported = plain(await bg2.dispatch(SYNC(), 1));
+  assert.equal(unsupported.core, "unsupported");
+  assert.match(unsupported.error, /JuraCore cannot open sessions or read YouTube videos yet/);
+  assert.equal(bare.of("/v1/sessions").length, 0);
+});
+
+test("a JuraCore with sessions but no transcription engine syncs, and says so", async () => {
+  const core = fakeCore();
+  core.info.capabilities = core.info.capabilities.filter((c) => c !== "transcription");
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  const answer = plain(await bg.dispatch(SYNC(), 1));
+  assert.equal(answer.ok, true);
+  assert.equal(answer.noEngine, true);
+  const status = plain(await bg.dispatch({ type: "coreStatus" }));
+  assert.deepEqual(status.missing, ["transcription"]);
+  assert.match(status.missingText, /no transcription engine/);
+});
+
+test("JuraCore not running is offline, and /v1/info is asked again next time", async () => {
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  core.online = false;
+  assert.deepEqual(plain(await bg.dispatch(SYNC(), 1)), { ok: false, offline: true, error: "JuraCore is not running" });
+  assert.equal(plain(await bg.dispatch({ type: "coreStatus" })).reachable, false);
+  core.online = true;
+  assert.equal(plain(await bg.dispatch(SYNC(), 1)).ok, true);
+  assert.equal(core.of("/v1/info").length, 3);
+});
+
+test("a sync opens a session on the tab's video, syncs the playhead and cursor, and keeps the session", async () => {
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  const first = plain(await bg.dispatch(SYNC(), 1));
+  assert.equal(first.opened, true);
+  assert.equal(first.data.cues.full, true);
+  assert.equal(first.data.cues.add[0].text, "これはテスト字幕です");
+  assert.deepEqual(core.of("/v1/sessions")[0].body, { source: "youtube:abcdef1234", model: "default" });
+  const [sync] = core.of(/\/sync$/);
+  assert.deepEqual(sync.body, { playhead: 12.5, paused: false, cursor: null });
+  const second = plain(await bg.dispatch(SYNC({ cursor: first.data.cues.cursor, paused: true }), 1));
+  assert.equal(second.opened, false);
+  assert.equal(second.data.cues.full, false);
+  assert.deepEqual(core.of(/\/sync$/)[1].body, { playhead: 12.5, paused: true, cursor: 1 });
+  assert.equal(core.of("/v1/sessions").length, 1, "one session for the video");
+  // A cursor JuraCore did not issue last gets the whole set again (api-v1.md).
+  const stale = plain(await bg.dispatch(SYNC({ cursor: 99 }), 1));
+  assert.equal(stale.data.cues.full, true);
+});
+
+test("another video or another model closes the session and opens a new one, synced from scratch", async () => {
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  await bg.dispatch(SYNC(), 1);
+  const firstId = [...core.sessions.keys()][0];
+  const moved = plain(await bg.dispatch(SYNC({ video_id: "zyxwvu9876", cursor: 1 }), 1));
+  assert.equal(moved.opened, true);
+  assert.equal(core.sessions.has(firstId), false, "the old session is closed");
+  assert.equal(core.of(/\/sync$/).at(-1).body.cursor, null, "a new session syncs from null");
+  const modelled = plain(await bg.dispatch(SYNC({ video_id: "zyxwvu9876", model: " large-v3-turbo ", cursor: 1 }), 1));
+  assert.equal(modelled.opened, true);
+  assert.equal(core.of("/v1/sessions").at(-1).body.model, "large-v3-turbo");
+  assert.equal(core.sessions.size, 1);
+});
+
+test("a session JuraCore closed by itself is opened again once, and the tab gets the full set", async () => {
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  await bg.dispatch(SYNC(), 1);
+  core.sessions.clear(); // idle close, or a daemon restart
+  const answer = plain(await bg.dispatch(SYNC({ cursor: 1 }), 1));
+  assert.equal(answer.ok, true);
+  assert.equal(answer.opened, true);
+  assert.equal(answer.data.cues.full, true);
+  assert.equal(core.of("/v1/sessions").length, 2);
+});
+
+test("a model name the contract refuses never leaves the browser; one JuraCore refuses comes back as the model's error", async () => {
+  const core = fakeCore({ refuseModel: "no-such-model" });
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  for (const name of ["../x", "a b", "-a", "a/b/c"]) {
+    const answer = plain(await bg.dispatch(SYNC({ model: name }), 1));
+    assert.equal(answer.modelError, bg.sandbox.MODEL_NAME_HINT, name);
+  }
+  assert.equal(core.of("/v1/sessions").length, 0);
+  const refused = plain(await bg.dispatch(SYNC({ model: "no-such-model" }), 1));
+  assert.equal(refused.modelError, "unknown model no-such-model");
+  assert.equal(refused.code, "bad_request");
+});
+
+test("the tab that loses the right, a closed tab and the master switch off each close their session", async () => {
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core, { enabled: true }) });
+  bg.setNow(1000);
+  await bg.dispatch(SYNC(), 1);
+  assert.equal(core.sessions.size, 1);
+  // Tab 1 falls quiet past the hold timeout: tab 2 takes the right, and tab 1's session closes.
+  bg.setNow(1000 + bg.sandbox.HOLD_TIMEOUT_MS + 1);
+  await bg.dispatch(SYNC({ video_id: "zyxwvu9876" }), 2);
   await settle();
-  assert.equal((await storage.get("updateCheck")).updateCheck, undefined);
+  assert.deepEqual([...core.sessions.values()].map((s) => s.source), ["youtube:zyxwvu9876"]);
+  bg.closeTab(2);
+  await settle();
+  await settle();
+  assert.equal(core.sessions.size, 0);
+  await bg.dispatch(SYNC(), 3);
+  assert.equal(core.sessions.size, 1);
+  await bg.dispatch({ type: "saveSettings", settings: { enabled: false } });
+  await settle();
+  await settle();
+  assert.equal(core.sessions.size, 0, "off means JuraCore watches nothing for this browser");
 });
 
-// Between the old server's exit and the new one's port the native host sees neither /health nor
-// the instance lock, and would launch run.cmd a second time: two update.py runs on one folder.
-test("startServer is refused while an update is under way, and startServerStatus carries the record", async () => {
-  const storage = makeMemoryStorage();
-  let health = healthOf("0.8.0", true);
-  const mock = updateFetch({ health: () => health, update: jsonResponse(200, { ok: true, restarting: true }) });
-  const host = nativeHost({ ok: true, started: true, log: null });
-  const bg = loadBackground({ storage, fetch: mock.fetch, extensionVersion: "0.9.0", sendNativeMessage: host.sendNativeMessage });
-  const res = await bg.sandbox.updateServer();
-  assert.equal(res.restarting, true);
-  const record = (await bg.session.get("serverUpdate")).serverUpdate;
-  assert.deepEqual(plain(await bg.dispatch({ type: "startServerStatus" })), { starting: false, updating: plain(record) });
-  const refused = await bg.dispatch({ type: "startServer" });
-  assert.equal(refused.ok, false);
-  assert.equal(refused.error, "an update is under way");
-  assert.match(refused.hint, /launcher restarts the server itself/);
-  assert.equal(host.calls.length, 0, "the host was not asked");
-  // A restarted event page knows the record from storage.session and refuses too.
-  const restarted = loadBackground({ storage, session: bg.session, fetch: mock.fetch, extensionVersion: "0.9.0", sendNativeMessage: host.sendNativeMessage });
-  assert.equal((await restarted.dispatch({ type: "startServer" })).error, "an update is under way");
-  assert.equal(host.calls.length, 0);
-  // The new version ends the record: a start reaches the host again, and the status says nothing of an update.
-  health = healthOf("0.9.0", true);
-  await bg.sandbox.apiRequest("/health");
-  assert.deepEqual(plain(await bg.dispatch({ type: "startServerStatus" })), { starting: false });
-  assert.equal((await bg.dispatch({ type: "startServer" })).ok, true);
-  assert.equal(host.calls.length, 1);
+test("a tab leaving its video closes its session", async () => {
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  await bg.dispatch(SYNC(), 1);
+  assert.deepEqual(plain(await bg.dispatch({ type: "closeSession" }, 1)), { ok: true });
+  assert.equal(core.sessions.size, 0);
+  assert.equal(core.of(/^\/v1\/sessions\/s_/).at(-1).method, "DELETE");
 });
 
-test("the message switch routes the three update messages, and no longer a check", async () => {
-  const mock = updateFetch({ health: healthOf("0.8.0", true), update: jsonResponse(200, { ok: true, restarting: true }) });
-  const { dispatch } = loadBackground({ storage: makeMemoryStorage(seenCheck()), fetch: mock.fetch, extensionVersion: "0.9.0" });
-  assert.deepEqual(plain((await dispatch({ type: "updateStatus", health: null })).decision), { server: "offline", extension: "current" });
-  assert.equal((await dispatch({ type: "snoozeUpdate", version: "0.9.0" })).ok, true);
-  assert.equal((await dispatch({ type: "updateServer" })).restarting, true);
-  assert.equal(mock.count("update"), 1);
-  assert.equal(dispatch({ type: "checkForUpdate", force: true }), undefined, "the extension checks nothing itself");
+test("the sessions outlive the event page: a restarted background syncs the same one", async () => {
+  const core = fakeCore();
+  const first = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  await first.dispatch(SYNC(), 1);
+  const restarted = loadBackground({ fetch: core.fetch, storage: first.storage, session: first.session });
+  const answer = plain(await restarted.dispatch(SYNC({ cursor: 1 }), 1));
+  assert.equal(answer.opened, false);
+  assert.equal(core.of("/v1/sessions").length, 1);
+});
+
+test("the enrichment registration is sent once per change, stopped when the tab sends none, and a refusal said", async () => {
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  await bg.dispatch(SYNC({ anki: ANKI }), 1);
+  const puts = () => core.calls.filter((c) => c.path.endsWith("/anki") && c.method === "PUT");
+  assert.equal(puts().length, 1);
+  assert.deepEqual(puts()[0].body, ANKI);
+  await bg.dispatch(SYNC({ anki: ANKI, cursor: 1 }), 1);
+  assert.equal(puts().length, 1, "the sync is the heartbeat; the same registration is not sent again");
+  await bg.dispatch(SYNC({ anki: { ...ANKI, auto: false }, cursor: 2 }), 1);
+  assert.equal(puts().length, 2);
+  assert.equal(puts()[1].body.auto, false);
+  await bg.dispatch(SYNC({ anki: null, cursor: 3 }), 1);
+  assert.equal(core.calls.filter((c) => c.path.endsWith("/anki") && c.method === "DELETE").length, 1);
+  core.refuseAnki = "fields.picture: not a field name";
+  const refused = plain(await bg.dispatch(SYNC({ anki: ANKI, cursor: 4 }), 1));
+  assert.equal(refused.ankiError, "fields.picture: not a field name");
+  const again = plain(await bg.dispatch(SYNC({ anki: ANKI, cursor: 5 }), 1));
+  assert.equal(again.ankiError, "fields.picture: not a field name");
+  assert.equal(puts().length, 3, "a refused body is not sent every second");
+});
+
+test("a lapsed registration is sent again", async () => {
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  await bg.dispatch(SYNC({ anki: ANKI }), 1);
+  for (const s of core.sessions.values()) s.anki = null; // JuraCore let it lapse
+  const realFetch = core.fetch;
+  bg.sandbox.fetch = async (url, init) => {
+    const res = await realFetch(url, init);
+    if (!url.endsWith("/sync")) return res;
+    const body = JSON.parse(await res.text());
+    body.enrichment = { active: false, expires_in: 0 };
+    return { ...res, text: async () => JSON.stringify(body) };
+  };
+  await bg.dispatch(SYNC({ anki: ANKI, cursor: 1 }), 1);
+  assert.equal(core.calls.filter((c) => c.path.endsWith("/anki") && c.method === "PUT").length, 2);
+});
+
+test("enrichmentBody keeps the contract's keys alone and clears a field name JuraCore would refuse", () => {
+  const { sandbox } = loadBackground();
+  assert.equal(sandbox.enrichmentBody(null), null);
+  assert.deepEqual(plain(sandbox.enrichmentBody({ auto: 1, extra: true, fields: { picture: ' Pic"ture ', sentence_audio: "Audio", word: "x".repeat(65), junk: "y" }, audio: { format: "ogg", pad_ms: 9999.4 } })), {
+    auto: true, fields: { word: "", sentence: "", sentence_audio: "Audio", picture: "" }, audio: { format: "mp3", pad_ms: 2000 },
+  });
+});
+
+test("no registration without the enrichment capability or the anki.write scope", async () => {
+  const core = fakeCore();
+  core.info.capabilities = core.info.capabilities.filter((c) => c !== "anki.enrichment");
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  await bg.dispatch(SYNC({ anki: ANKI }), 1);
+  const narrow = fakeCore();
+  const bg2 = loadBackground({ fetch: narrow.fetch, storage: authorized(narrow, null, ["transcribe"]) });
+  assert.equal(plain(await bg2.dispatch(SYNC({ anki: ANKI }), 1)).ok, true);
+  for (const c of [core, narrow]) assert.equal(c.calls.filter((call) => call.path.endsWith("/anki")).length, 0);
+});
+
+// ------------------------------------------------------------------ mining
+
+const MINE = (patch) => ({
+  type: "mine",
+  body: {
+    operation_id: "0123456789abcdef0123456789abcdef",
+    kind: "attach",
+    selection: { source: "youtube:abcdef1234", range: [61.2, 63.9], text: "領域まで", cue: { result: RESULT, id: 42, revision: 1 } },
+    attach: { newest: true },
+    ...patch,
+  },
+});
+
+test("a mine is POST /v1/mine with the body rebuilt from the contract's keys", async () => {
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  const res = plain(await bg.dispatch({ ...MINE(), body: { ...MINE().body, extra: 1 } }, 1));
+  assert.equal(res.ok, true);
+  assert.equal(res.status, 200);
+  assert.equal(res.data.outcome, "attached");
+  const [call] = core.of("/v1/mine");
+  assert.deepEqual(call.body, MINE().body);
+  assert.equal(call.auth, TOKEN);
+});
+
+test("a pending mine is passed on as 202; the content script's repeat carries the same operation id", async () => {
+  const core = fakeCore({
+    mineAnswer: (body, times) => times < 2
+      ? { status: 202, body: { operation_id: body.operation_id, kind: "attach", state: "pending", outcome: null, note_id: 9, fields: [], media: [], error: null, repeat: false } }
+      : { status: 200, body: { operation_id: body.operation_id, kind: "attach", state: "done", outcome: "attached", note_id: 9, fields: ["Picture"], media: [], error: null, repeat: true } },
+  });
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  assert.equal(plain(await bg.dispatch(MINE(), 1)).status, 202);
+  const done = plain(await bg.dispatch(MINE(), 1));
+  assert.equal(done.data.state, "done");
+  assert.equal(core.operations.get(MINE().body.operation_id), 2, "two asks, one operation");
+});
+
+test("a create names its template; a mine with neither a template nor an explicit target is never sent", async () => {
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  await bg.dispatch(MINE({ kind: "create", create: { template: "default", word: "領域" }, attach: undefined }), 1);
+  assert.deepEqual(core.of("/v1/mine")[0].body.create, { template: "default", word: "領域" });
+  for (const bad of [
+    { kind: "create", create: { template: "Not A Template" } },
+    { attach: {} },
+    { attach: { newest: "yes" } },
+    { operation_id: "short" },
+    { selection: { source: "youtube:abcdef1234", range: [5, 2], text: "x" } },
+    { selection: { source: "https://example.com", range: [1, 2], text: "x" } },
+  ]) {
+    const res = plain(await bg.dispatch(MINE(bad), 1));
+    assert.equal(res.ok, false, JSON.stringify(bad));
+    assert.equal(res.code, "bad_request");
+  }
+  assert.equal(core.of("/v1/mine").length, 1);
+});
+
+test("stale_cue comes back as its code; no Anki, no mining or no anki.write scope mean the Downloads fallback", async () => {
+  const answers = {
+    stale: { status: 409, body: { error: { code: "stale_cue", message: "cue 42 is no longer in its result", details: { result: RESULT, id: 42, revision: 1 } } } },
+    anki: { status: 503, body: { error: { code: "anki_unavailable", message: "AnkiConnect did not answer", retry_after: 5 } } },
+  };
+  for (const [name, answer] of Object.entries(answers)) {
+    const core = fakeCore({ mineAnswer: () => answer });
+    const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+    const res = plain(await bg.dispatch(MINE(), 1));
+    assert.equal(res.ok, false, name);
+    assert.equal(res.code, answer.body.error.code);
+    assert.equal(res.fallback, name === "anki");
+  }
+  const noMining = fakeCore();
+  noMining.info.capabilities = noMining.info.capabilities.filter((c) => c !== "mining.attach");
+  const bg = loadBackground({ fetch: noMining.fetch, storage: authorized(noMining) });
+  const res = plain(await bg.dispatch(MINE(), 1));
+  assert.equal(res.fallback, true);
+  assert.equal(noMining.of("/v1/mine").length, 0, "a capability not advertised is not asked for");
+  const narrow = fakeCore();
+  const bg2 = loadBackground({ fetch: narrow.fetch, storage: authorized(narrow, null, ["transcribe", "media"]) });
+  const scoped = plain(await bg2.dispatch(MINE(), 1));
+  assert.equal(scoped.core, "scope");
+  assert.equal(scoped.fallback, true);
+  assert.match(scoped.error, /did not allow Shisu-ko to mine into Anki/);
+});
+
+test("a mine waits past JuraCore's own 20 s before it calls the request timed out", async () => {
+  const delays = [];
+  const core = fakeCore();
+  const setTimeout = (fn, ms) => { delays.push(ms); return 0; };
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core), setTimeout });
+  await bg.dispatch(MINE(), 1);
+  assert.ok(delays.includes(30000), `delays ${delays}`);
+});
+
+// ------------------------------------------------------------------ models
+
+test("the model list is JuraCore's registry, each name checked against the contract's rule", async () => {
+  const core = fakeCore({
+    models: { default: "large-v3", models: [
+      { name: "large-v3", state: "loaded", pinned: true, progress: null, error: null },
+      { name: "kotoba-tech/kotoba-whisper-v2.0-faster", state: "downloading", pinned: false, progress: 0.25, error: null },
+      { name: "../evil", state: "loaded" }, { name: "a b" }, { name: 7 },
+      { name: "broken", state: "failed", progress: null, error: { code: "internal", message: "no such repo" } },
+    ] },
+  });
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  assert.deepEqual(plain(await bg.dispatch({ type: "models" })), { ok: true, default: "large-v3", models: [
+    { name: "large-v3", state: "loaded", pinned: true, progress: null, error: null },
+    { name: "kotoba-tech/kotoba-whisper-v2.0-faster", state: "downloading", pinned: false, progress: 0.25, error: null },
+    { name: "broken", state: "failed", pinned: false, progress: null, error: "no such repo" },
+  ] });
+  const old = fakeCore();
+  old.info.capabilities = old.info.capabilities.filter((c) => c !== "models");
+  const bg2 = loadBackground({ fetch: old.fetch, storage: authorized(old) });
+  assert.equal(plain(await bg2.dispatch({ type: "models" })).reason, "unsupported");
+  assert.equal(old.of("/v1/models").length, 0);
 });
 
 // ------------------------------------------------------------------ the no-Anki fallback
 
 const FRAME = "data:image/jpeg;base64," + Buffer.from("jpeg-bytes").toString("base64");
 const CUE = { start: 12.5, end: 15 };
+const media = (core) => core.calls.filter((c) => /\/(clip|frame)$/.test(c.path));
 
-// /clip as the server answers it: the clip's bytes with its type, or an error status.
-function clipFetch(answer) {
-  const calls = [];
-  const fetch = async (url) => {
-    calls.push(String(url));
-    if (answer instanceof Error) throw answer;
-    if (answer.status) return { ok: false, status: answer.status, headers: { get: () => null } };
-    return { ok: true, status: 200, headers: { get: (name) => (name === "Content-Type" ? answer.mime : null) }, arrayBuffer: async () => Buffer.from(answer.body) };
-  };
-  return { fetch, calls };
-}
-
-test("saveMine saves the line's frame and clip to Downloads through object URLs (Firefox)", async () => {
-  const clip = clipFetch({ mime: "audio/mpeg", body: "mp3-bytes" });
-  const storage = makeMemoryStorage({ settings: { clipPaddingMs: 200, clipFormat: "mp3" } });
-  const bg = loadBackground({ storage, fetch: clip.fetch });
+test("saveMine saves the line's frame and JuraCore's clip to Downloads through object URLs (Firefox)", async () => {
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core, { clipPaddingMs: 200, clipFormat: "mp3" }) });
   const res = await bg.dispatch({ type: "saveMine", videoId: "abcdef1234", cue: CUE, frame: FRAME });
   assert.deepEqual(plain(res), { ok: true, message: "No Anki to mine into: saved the picture and the audio to Downloads/shisu-ko-mining" });
-  // The clip is the cue with the padding around it, from the server alone.
-  assert.deepEqual(clip.calls, ["http://127.0.0.1:8790/clip?video_id=abcdef1234&start=12.300&end=15.200&format=mp3"]);
+  // The clip is the cue with the padding around it, from JuraCore's source, with the token.
+  assert.deepEqual(media(core).map((c) => [c.path, c.query, c.auth]), [["/v1/sources/youtube:abcdef1234/clip", { start: "12.300", end: "15.200", format: "mp3" }, TOKEN]]);
   assert.deepEqual(plain(bg.downloads.map((d) => d.filename)), ["shisu-ko-mining/shisuko_abcdef1234_12500.jpg", "shisu-ko-mining/shisuko_abcdef1234_12500.mp3"]);
   for (const d of bg.downloads) {
     assert.match(d.url, /^blob:test\//, "never a data: URL on Firefox");
@@ -923,71 +813,62 @@ test("saveMine saves the line's frame and clip to Downloads through object URLs 
   }
   assert.equal(Buffer.from(await bg.objectUrls.made[0].blob.arrayBuffer()).toString(), "jpeg-bytes");
   assert.equal(bg.objectUrls.made[1].blob.type, "audio/mpeg");
-  assert.equal(Buffer.from(await bg.objectUrls.made[1].blob.arrayBuffer()).toString(), "mp3-bytes");
+  assert.equal(Buffer.from(await bg.objectUrls.made[1].blob.arrayBuffer()).toString(), "CLIP");
 });
 
 test("saveMine takes data: URLs where there is no URL.createObjectURL (Chrome's service worker)", async () => {
-  const bg = loadBackground({ fetch: clipFetch({ mime: "audio/wav", body: "wav-bytes" }).fetch, objectUrl: false });
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core, { clipFormat: "wav" }), objectUrl: false });
   const res = await bg.dispatch({ type: "saveMine", videoId: "abcdef1234", cue: CUE, frame: FRAME });
   assert.equal(res.ok, true);
   assert.deepEqual(plain(bg.downloads.map((d) => [d.filename, d.url])), [
     ["shisu-ko-mining/shisuko_abcdef1234_12500.jpg", FRAME],
-    ["shisu-ko-mining/shisuko_abcdef1234_12500.wav", "data:audio/wav;base64," + Buffer.from("wav-bytes").toString("base64")],
+    ["shisu-ko-mining/shisuko_abcdef1234_12500.wav", "data:audio/wav;base64," + Buffer.from("CLIP").toString("base64")],
   ]);
 });
 
-test("saveMine saves what it has, says what is missing, and refuses what it cannot name", async () => {
-  // A DRM video gives no frame: the audio alone.
-  const noFrame = loadBackground({ fetch: clipFetch({ mime: "audio/mpeg", body: "x" }).fetch });
-  const audioOnly = await noFrame.dispatch({ type: "saveMine", videoId: "abcdef1234", cue: CUE, frame: null });
-  assert.equal(audioOnly.ok, true);
-  assert.match(audioOnly.message, /saved the audio to Downloads\/shisu-ko-mining \(no picture/);
-  // The server gone as well: the picture alone.
-  const noClip = loadBackground({ fetch: clipFetch(new TypeError("NetworkError")).fetch });
-  const pictureOnly = await noClip.dispatch({ type: "saveMine", videoId: "abcdef1234", cue: CUE, frame: FRAME });
-  assert.match(pictureOnly.message, /saved the picture .*\(no audio \(the server is unreachable\)\)/);
-  // Neither: nothing saved, and why.
-  const neither = loadBackground({ fetch: clipFetch({ status: 503 }).fetch });
-  const none = await neither.dispatch({ type: "saveMine", videoId: "abcdef1234", cue: CUE, frame: "data:text/html;base64,PGI+" });
-  assert.equal(none.ok, false);
-  assert.match(none.error, /^Nothing saved: no picture .*no audio \(the server answered HTTP 503\)/);
-  assert.equal(neither.downloads.length, 0);
-  // A video id or a cue it cannot put in a file name is never asked for.
-  const strict = clipFetch({ mime: "audio/mpeg", body: "x" });
-  const bg = loadBackground({ fetch: strict.fetch });
+test("saveMine takes JuraCore's frame where the tab could not draw one, and saves what it has", async () => {
+  // A DRM video gives no frame in the tab: JuraCore's picture at the line's start.
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  const drawnByCore = await bg.dispatch({ type: "saveMine", videoId: "abcdef1234", cue: CUE, frame: null });
+  assert.equal(drawnByCore.ok, true);
+  assert.deepEqual(media(core).map((c) => [c.path.split("/").pop(), c.query.t || null]), [["frame", "12.500"], ["clip", null]]);
+  // No frame anywhere: the audio alone.
+  const noFrame = fakeCore();
+  noFrame.info.capabilities = noFrame.info.capabilities.filter((c) => c !== "media.frame");
+  const audioOnly = await loadBackground({ fetch: noFrame.fetch, storage: authorized(noFrame) }).dispatch({ type: "saveMine", videoId: "abcdef1234", cue: CUE, frame: null });
+  assert.match(audioOnly.message, /saved the audio to Downloads\/shisu-ko-mining \(no picture \(the video cannot be drawn\)\)/);
+  // JuraCore gone: the picture alone.
+  const gone = fakeCore();
+  const bg2 = loadBackground({ fetch: gone.fetch, storage: authorized(gone) });
+  gone.online = false;
+  const pictureOnly = await bg2.dispatch({ type: "saveMine", videoId: "abcdef1234", cue: CUE, frame: FRAME });
+  assert.match(pictureOnly.message, /saved the picture .*\(no audio \(JuraCore is not running\)\)/);
+  // No media scope: the picture alone, and why.
+  const narrow = fakeCore();
+  const scoped = await loadBackground({ fetch: narrow.fetch, storage: authorized(narrow, null, ["transcribe"]) }).dispatch({ type: "saveMine", videoId: "abcdef1234", cue: CUE, frame: FRAME });
+  assert.match(scoped.message, /no audio \(JuraCore did not allow Shisu-ko to cut audio and pictures\)/);
+  assert.equal(media(narrow).length, 0);
+});
+
+test("saveMine refuses what it cannot name, and says what the browser refused", async () => {
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
   assert.equal((await bg.dispatch({ type: "saveMine", videoId: "../../etc", cue: CUE, frame: FRAME })).ok, false);
   assert.equal((await bg.dispatch({ type: "saveMine", videoId: "abcdef1234", cue: { start: 5, end: 2 }, frame: FRAME })).ok, false);
-  assert.deepEqual(strict.calls, []);
+  assert.equal(media(core).length, 0);
   assert.equal(bg.downloads.length, 0);
-  // A browser that refuses the download says so, file by file.
-  const refused = loadBackground({ fetch: clipFetch({ mime: "audio/mpeg", body: "x" }).fetch, download: async () => { throw new Error("Download canceled"); } });
+  const refused = loadBackground({ fetch: core.fetch, storage: authorized(core), download: async () => { throw new Error("Download canceled"); } });
   assert.deepEqual(plain(await refused.dispatch({ type: "saveMine", videoId: "abcdef1234", cue: CUE, frame: FRAME })),
     { ok: false, error: "Nothing saved: no picture (Download canceled); no audio (Download canceled)" });
-  // A frame that is no base64 is no picture, never a rejection.
-  const garbled = await loadBackground({ fetch: clipFetch({ mime: "audio/mpeg", body: "x" }).fetch }).dispatch({ type: "saveMine", videoId: "abcdef1234", cue: CUE, frame: "data:image/jpeg;base64,%%%" });
-  assert.match(garbled.message, /saved the audio .*\(no picture/);
 });
 
 // ------------------------------------------------------------------ word colours
 
-// A fake Shisu-ko server for the word colours: every /sync body is kept, and its answer carries
-// whatever `deck` the test queued next (none once the queue is empty, as for a client up to date).
-function deckServer(decks, extra) {
-  const bodies = [];
-  const fetch = async (url, init) => {
-    if (url.includes("/health")) return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, ...(extra || {}) }) };
-    const body = JSON.parse(init.body);
-    bodies.push(body);
-    const data = { ok: true, status: "ready", cues: [] };
-    if (body.deck && decks.length) data.deck = decks.shift();
-    return { ok: true, status: 200, text: async () => JSON.stringify(data) };
-  };
-  return { fetch, bodies };
-}
-
-const SYNC = { type: "api", path: "/sync", body: { video_id: "abcdef1234", url: "", t: 0, since: 0 } };
-const colours = (patch) => makeMemoryStorage({ settings: { enabled: true, cardStatus: true, ...patch } });
+const colours = (core, patch) => authorized(core, { enabled: true, cardStatus: true, ...patch });
 const ROWS = [[30, "猫", "", "new", "atamadaka"], [10, "更に", "さらに", "learning", null], [20, "食べる", "", "learned", "nakadaka"]];
+const deckAsks = (core) => core.of("/v1/deck");
 
 test("deckEntries puts the rows in id order, a kana reading after its word", () => {
   const { sandbox } = loadBackground();
@@ -996,109 +877,96 @@ test("deckEntries puts the rows in id order, a kana reading after its word", () 
   ]);
 });
 
-test("the holder's /sync asks for the deck the popup names and keeps the rows from the tab", async () => {
-  const server = deckServer([{ token: "e1.1", status: "ok", deck: "Japanese", automatic: false, full: true, notes: ROWS, removed: [] }]);
-  const bg = loadBackground({ storage: colours({ cardStatusDeck: " Japanese ", ankiWordField: "Word", ankiPitchField: "" }), fetch: server.fetch });
-  const answer = plain(await bg.dispatch(SYNC, 1));
-  assert.deepEqual(server.bodies[0].deck, { name: "Japanese", word: "Word", pitch: "", since: null });
-  assert.equal("deck" in answer.data, false, "the tab reads the deck through cardStatus");
+test("cardStatus asks JuraCore for the deck the popup names, then only for what changed since its token", async () => {
+  const core = fakeCore({ deck: { token: "e1.1", status: "ok", deck: "Japanese", automatic: false, full: true, notes: ROWS, removed: [] } });
+  const bg = loadBackground({ fetch: core.fetch, storage: colours(core, { cardStatusDeck: " Japanese ", ankiWordField: "Word", ankiPitchField: "" }) });
+  bg.setNow(1000);
   const status = plain(await bg.dispatch({ type: "cardStatus", since: 0 }, 1));
+  assert.deepEqual(deckAsks(core)[0].query, { name: "Japanese", word: "Word", pitch: "" });
+  assert.equal(deckAsks(core)[0].auth, TOKEN);
   assert.equal(status.ok, true);
   assert.equal(status.deck, "Japanese");
   assert.deepEqual(status.entries, plain(bg.sandbox.deckEntries(ROWS)));
+  // Asked at most every DECK_POLL_MS, whoever asks: a second tab is answered from the rows held.
   assert.deepEqual(plain(await bg.dispatch({ type: "cardStatus", since: status.at }, 2)), { ok: true, unchanged: true, at: status.at, deck: "Japanese" });
-  // The next /sync names the token held, and an answer without `deck` changes nothing.
-  await bg.dispatch(SYNC, 1);
-  assert.equal(server.bodies[1].deck.since, "e1.1");
+  assert.equal(deckAsks(core).length, 1);
+  bg.setNow(1000 + bg.sandbox.DECK_POLL_MS);
   assert.equal(plain(await bg.dispatch({ type: "cardStatus", since: status.at }, 1)).unchanged, true);
+  assert.equal(deckAsks(core)[1].query.since, "e1.1");
 });
 
 test("a delta updates the rows held, and entries that come out the same keep their stamp", async () => {
-  const server = deckServer([
-    { token: "e1.1", status: "ok", deck: "Japanese", full: true, notes: ROWS, removed: [] },
-    { token: "e1.2", status: "ok", deck: "Japanese", full: false, notes: [[30, "猫", "", "learned", "atamadaka"]], removed: [20] },
-    { token: "e1.3", status: "ok", deck: "Japanese", full: false, notes: [[30, "猫", "", "learned", "atamadaka"]], removed: [] },
-  ]);
-  const bg = loadBackground({ storage: colours({ cardStatusDeck: "Japanese" }), fetch: server.fetch });
+  const core = fakeCore({ deck: { token: "e1.1", status: "ok", deck: "Japanese", full: true, notes: ROWS, removed: [] } });
+  const bg = loadBackground({ fetch: core.fetch, storage: colours(core, { cardStatusDeck: "Japanese" }) });
   bg.setNow(1000);
-  await bg.dispatch(SYNC, 1);
-  bg.setNow(2000);
-  await bg.dispatch(SYNC, 1);
+  await bg.dispatch({ type: "cardStatus" }, 1);
+  core.deck = { token: "e1.2", status: "ok", deck: "Japanese", full: false, notes: [[30, "猫", "", "learned", "atamadaka"]], removed: [20] };
+  bg.setNow(4000);
   const status = plain(await bg.dispatch({ type: "cardStatus", since: 0 }, 1));
   assert.deepEqual(status.entries, [["更に", "learning", null], ["さらに", "learning", null], ["猫", "learned", "atamadaka"]]);
-  assert.equal(status.at, 2000);
-  bg.setNow(3000);
-  await bg.dispatch(SYNC, 1);
-  assert.equal(server.bodies[2].deck.since, "e1.2");
-  assert.equal(plain(await bg.dispatch({ type: "cardStatus", since: 2000 }, 1)).unchanged, true);
+  assert.equal(status.at, 4000);
+  core.deck = { token: "e1.3", status: "ok", deck: "Japanese", full: false, notes: [[30, "猫", "", "learned", "atamadaka"]], removed: [] };
+  bg.setNow(8000);
+  assert.equal(plain(await bg.dispatch({ type: "cardStatus", since: 4000 }, 1)).unchanged, true);
+  assert.equal(deckAsks(core)[2].query.since, "e1.2");
 });
 
-test("another deck or field starts over: the rows go and the server is asked from scratch", async () => {
-  const server = deckServer([{ token: "e1.1", status: "ok", deck: "Japanese", full: true, notes: ROWS, removed: [] }]);
-  const storage = colours({ cardStatusDeck: "Japanese" });
-  const bg = loadBackground({ storage, fetch: server.fetch });
-  await bg.dispatch(SYNC, 1);
+test("another deck or field starts over: the rows go and JuraCore is asked from scratch", async () => {
+  const core = fakeCore({ deck: { token: "e1.1", status: "ok", deck: "Japanese", full: true, notes: ROWS, removed: [] } });
+  const bg = loadBackground({ fetch: core.fetch, storage: colours(core, { cardStatusDeck: "Japanese" }) });
+  bg.setNow(1000);
+  await bg.dispatch({ type: "cardStatus" }, 1);
   await bg.dispatch({ type: "saveSettings", settings: { ankiPitchField: "Accent" } });
-  const status = plain(await bg.dispatch({ type: "cardStatus", since: 0 }, 1));
-  assert.equal(status.reason, "pending");
-  await bg.dispatch(SYNC, 1);
-  assert.deepEqual(server.bodies[1].deck, { name: "Japanese", word: "", pitch: "Accent", since: null });
+  await bg.dispatch({ type: "cardStatus" }, 1);
+  assert.deepEqual(deckAsks(core)[1].query, { name: "Japanese", word: "", pitch: "Accent" }, "at once, and with no token");
 });
 
-test("the server's own verdicts reach the tab; a server without Anki is 'unavailable', not 'off'", async () => {
+test("JuraCore's own verdicts reach the tab and the popup", async () => {
   for (const [answer, reason] of [
     [{ token: "nodeck", status: "no_deck", error: "No card mined yet; pick a deck in the popup", automatic: true }, "no_deck"],
-    [{ token: "e1.1", status: "offline", error: "Anki is not running or AnkiConnect is not installed" }, "offline"],
-    [{ token: "off", status: "off", error: "This server reads no Anki" }, "unavailable"],
+    [{ token: "e1.1", status: "offline", error: "AnkiConnect did not answer" }, "offline"],
   ]) {
-    const bg = loadBackground({ storage: colours(), fetch: deckServer([answer]).fetch });
-    await bg.dispatch(SYNC, 1);
-    const status = plain(await bg.dispatch({ type: "cardStatus" }, 1));
-    assert.deepEqual(status, { ok: false, reason, error: answer.error });
+    const core = fakeCore({ deck: answer });
+    const bg = loadBackground({ fetch: core.fetch, storage: colours(core) });
+    assert.deepEqual(plain(await bg.dispatch({ type: "cardStatus" }, 1)), { ok: false, reason, error: answer.error });
+    const popup = plain(await bg.dispatch({ type: "deckStatus" }));
+    assert.equal(popup.ok, false);
+    assert.equal(popup.reason, reason);
   }
-});
-
-test("a server that ignores `deck` is too old, and says so", async () => {
-  const bg = loadBackground({ storage: colours(), fetch: deckServer([]).fetch });
+  const loading = fakeCore({ deck: { token: "e1.0", status: "loading", automatic: true } });
+  const bg = loadBackground({ fetch: loading.fetch, storage: colours(loading) });
   assert.equal(plain(await bg.dispatch({ type: "cardStatus" }, 1)).reason, "pending");
-  await bg.dispatch(SYNC, 1);
-  assert.deepEqual(plain(await bg.dispatch({ type: "cardStatus" }, 1)), { ok: false, reason: "old", error: bg.sandbox.SERVER_TOO_OLD_TEXT });
 });
 
-test("with the colours off, or the add-on off, /sync asks for no deck and cardStatus says 'off'", async () => {
+test("no deck capability, no anki.read scope or no JuraCore: the colours are unavailable, and say why", async () => {
+  const old = fakeCore();
+  old.info.capabilities = old.info.capabilities.filter((c) => c !== "deck");
+  const status = plain(await loadBackground({ fetch: old.fetch, storage: colours(old) }).dispatch({ type: "cardStatus" }, 1));
+  assert.deepEqual(status, { ok: false, reason: "unavailable", error: "JuraCore cannot read the Anki deck yet" });
+  assert.equal(deckAsks(old).length, 0);
+  const narrow = fakeCore();
+  const scoped = plain(await loadBackground({ fetch: narrow.fetch, storage: authorized(narrow, { enabled: true, cardStatus: true }, ["transcribe"]) }).dispatch({ type: "cardStatus" }, 1));
+  assert.match(scoped.error, /did not allow Shisu-ko to read the Anki deck/);
+});
+
+test("JuraCore away for a moment keeps the rows held", async () => {
+  const core = fakeCore({ deck: { token: "e1.1", status: "ok", deck: "Japanese", full: true, notes: ROWS, removed: [] } });
+  const bg = loadBackground({ fetch: core.fetch, storage: colours(core) });
+  bg.setNow(1000);
+  const first = plain(await bg.dispatch({ type: "cardStatus", since: 0 }, 1));
+  core.online = false;
+  bg.setNow(5000);
+  assert.deepEqual(plain(await bg.dispatch({ type: "cardStatus", since: first.at }, 1)), { ok: true, unchanged: true, at: first.at, deck: "Japanese" });
+});
+
+test("with the colours off, or the add-on off, nothing asks for the deck and cardStatus says 'off'", async () => {
   for (const patch of [{ cardStatus: false }, { enabled: false }]) {
-    const server = deckServer([]);
-    const bg = loadBackground({ storage: colours(patch), fetch: server.fetch });
-    await bg.dispatch(SYNC, 1);
-    assert.equal("deck" in server.bodies[0], false);
+    const core = fakeCore();
+    const bg = loadBackground({ fetch: core.fetch, storage: colours(core, patch) });
     assert.deepEqual(plain(await bg.dispatch({ type: "cardStatus" }, 1)), { ok: false, reason: "off" });
+    assert.deepEqual(plain(await bg.dispatch({ type: "deckStatus" })), { ok: false, reason: "off" });
+    assert.equal(deckAsks(core).length, 0);
   }
-});
-
-test("a tab standing by gets the deck the holder's /sync brought", async () => {
-  const server = deckServer([{ token: "e1.1", status: "ok", deck: "Japanese", full: true, notes: ROWS, removed: [] }]);
-  const bg = loadBackground({ storage: colours({ cardStatusDeck: "Japanese" }), fetch: server.fetch });
-  await bg.dispatch(SYNC, 1);
-  assert.equal(plain(await bg.dispatch(SYNC, 2)).data.status, "standby");
-  assert.equal(server.bodies.length, 1);
-  assert.equal(plain(await bg.dispatch({ type: "cardStatus", since: 0 }, 2)).entries.length, 4);
-});
-
-test("ankiDecks reads the deck list from the server's /health?decks=1", async () => {
-  let asked = null;
-  const reply = (anki) => async (url) => {
-    asked = url;
-    return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, ...(anki === undefined ? {} : { anki_decks: anki }) }) };
-  };
-  let bg = loadBackground({ fetch: reply({ ok: true, decks: ["b", "A", "c"], seen: "A" }) });
-  assert.deepEqual(plain(await bg.dispatch({ type: "ankiDecks" })), { ok: true, decks: ["A", "b", "c"], seen: "A" });
-  assert.ok(asked.endsWith("/health?decks=1"));
-  bg = loadBackground({ fetch: reply({ ok: false, offline: true, error: "Anki is not running", seen: null }) });
-  assert.deepEqual(plain(await bg.dispatch({ type: "ankiDecks" })), { ok: false, reason: "offline", error: "Anki is not running", seen: null });
-  bg = loadBackground({ fetch: reply(undefined) });
-  assert.deepEqual(plain(await bg.dispatch({ type: "ankiDecks" })), { ok: false, reason: "error", error: bg.sandbox.SERVER_TOO_OLD_TEXT });
-  bg = loadBackground({ fetch: async () => { throw new TypeError("NetworkError"); } });
-  assert.equal(plain(await bg.dispatch({ type: "ankiDecks" })).reason, "offline");
 });
 
 test("nothing in the extension talks to AnkiConnect", () => {
@@ -1112,28 +980,14 @@ test("nothing in the extension talks to AnkiConnect", () => {
   }
 });
 
-test("the deck 0.22.0 remembered goes to the server once, and is removed once a server took it", async () => {
-  const legacy = { ankiDeckSeen: { deck: "Japanese", at: 1, noteId: 2 } };
-  // A server too old for `deck`, or one without Anki: the record stays for a server that can keep it.
-  for (const answers of [[], [{ token: "off", status: "off", error: "This server reads no Anki" }]]) {
-    const storage = makeMemoryStorage({ ...legacy, settings: { enabled: true, cardStatus: true } });
-    const server = deckServer(answers);
-    const bg = loadBackground({ storage, fetch: server.fetch });
-    await bg.dispatch(SYNC, 1);
-    assert.equal(server.bodies[0].deck.seen, "Japanese");
-    assert.equal("ankiDeckSeen" in storage._dump(), true);
+// The old server's protocol is gone from the extension: no path of it is ever asked for.
+test("the extension names none of the old server's endpoints", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const dir = path.join(__dirname, "..");
+  for (const name of ["background.js", "content.js", "popup.js"]) {
+    const text = fs.readFileSync(path.join(dir, name), "utf8");
+    assert.doesNotMatch(text, /["'`]\/(health|sync|clip|update|sessions)\b/, `${name} names an old endpoint`);
+    assert.doesNotMatch(text, /8790/, `${name} names the old server's port`);
   }
-  const storage = makeMemoryStorage({ ...legacy, settings: { enabled: true, cardStatus: true } });
-  const server = deckServer([{ token: "e1.0", status: "loading", deck: "Japanese", automatic: true }],
-    { anki_decks: { ok: true, decks: ["Japanese"], seen: null } });
-  const bg = loadBackground({ storage, fetch: server.fetch });
-  // The popup names it before any /sync handed it over.
-  assert.equal(plain(await bg.dispatch({ type: "ankiDecks" })).seen, "Japanese");
-  await bg.dispatch(SYNC, 1);
-  assert.deepEqual(server.bodies[0].deck, { name: "", word: "", pitch: "", since: null, seen: "Japanese" });
-  await settle();
-  assert.equal("ankiDeckSeen" in storage._dump(), false);
-  assert.equal(storage._dump().settings.cardStatus, true);
-  await bg.dispatch(SYNC, 1);
-  assert.equal("seen" in server.bodies[1].deck, false, "handed over once");
 });

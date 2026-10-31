@@ -55,8 +55,6 @@ function notifyingStorage(storage, listeners) {
   };
 }
 
-const MANIFEST_VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "manifest.json"), "utf8")).version;
-
 function loadBackground(overrides = {}) {
   const source = fs.readFileSync(SOURCE_PATH, "utf8");
   const storage = overrides.storage || makeMemoryStorage();
@@ -65,7 +63,7 @@ function loadBackground(overrides = {}) {
   const session = overrides.session === null ? undefined : overrides.session || makeMemoryStorage();
   const listeners = { onMessage: [], onCommand: [], onChanged: [], onTabRemoved: [], onStartup: [], onInstalled: [], onNotificationClicked: [],
     onTabActivated: [], onWindowFocusChanged: [] };
-  // What the update nudges did: the badge calls and the notifications, in order. A test passes
+  // What the access nudges did: the badge calls and the notifications, in order. A test passes
   // null for `action` or `notifications` to play a browser (or a service worker) without the API.
   const badge = [];
   const notifications = [];
@@ -107,13 +105,20 @@ function loadBackground(overrides = {}) {
 
   const sandbox = {
     console,
-    setTimeout: overrides.setTimeout || setTimeout,
+    // Unref'd: a timer the code under test leaves behind (an object URL's revoke, two minutes on)
+    // must not hold the test process open.
+    setTimeout: overrides.setTimeout || ((fn, ms) => {
+      const timer = setTimeout(fn, ms);
+      timer.unref();
+      return timer;
+    }),
     clearTimeout,
     AbortController,
     Blob,
     atob,
     btoa,
     URL: urlApi,
+    URLSearchParams,
     fetch: overrides.fetch || (async () => {
       throw new Error("fetch() was not mocked for this test");
     }),
@@ -124,8 +129,8 @@ function loadBackground(overrides = {}) {
         onChanged: { addListener: (fn) => listeners.onChanged.push(fn) },
       },
       runtime: {
+        id: overrides.runtimeId || "shisu-ko@multysquid.github.io",
         getURL: (path = "") => (overrides.runtimeURL || "moz-extension://test/") + path,
-        getManifest: () => ({ version: overrides.extensionVersion || MANIFEST_VERSION }),
         onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
         onStartup: { addListener: (fn) => listeners.onStartup.push(fn) },
         onInstalled: { addListener: (fn) => listeners.onInstalled.push(fn) },
@@ -166,11 +171,12 @@ function loadBackground(overrides = {}) {
   new vm.Script(
     "globalThis.DEFAULT_SETTINGS = DEFAULT_SETTINGS; globalThis.REQUEST_TIMEOUT_MS = REQUEST_TIMEOUT_MS;" +
       " globalThis.NATIVE_TIMEOUT_MS = NATIVE_TIMEOUT_MS; globalThis.LAUNCHER_HINT = LAUNCHER_HINT;" +
-      " globalThis.START_WINDOW_MS = START_WINDOW_MS;" +
-      " globalThis.UPDATE_WINDOW_MS = UPDATE_WINDOW_MS; globalThis.UPDATE_POLL_MS = UPDATE_POLL_MS;" +
-      " globalThis.SERVER_TOO_OLD_TEXT = SERVER_TOO_OLD_TEXT; globalThis.deckState = () => deckState;" +
+      " globalThis.START_WINDOW_MS = START_WINDOW_MS; globalThis.deckState = () => deckState;" +
       " globalThis.HOLD_TIMEOUT_MS = HOLD_TIMEOUT_MS; globalThis.FOCUS_STALE_MS = FOCUS_STALE_MS;" +
-      " globalThis.syncers = syncers; globalThis.activeTabs = activeTabs;",
+      " globalThis.syncers = syncers; globalThis.activeTabs = activeTabs; globalThis.tabSessions = tabSessions;" +
+      " globalThis.ACCESS_POLL_MS = ACCESS_POLL_MS; globalThis.DECK_POLL_MS = DECK_POLL_MS; globalThis.SCOPES = SCOPES;" +
+      " globalThis.ACCESS_KEY = ACCESS_KEY; globalThis.MODEL_NAME_HINT = MODEL_NAME_HINT; globalThis.INFO_TTL_MS = INFO_TTL_MS;" +
+      " globalThis.NATIVE_HOST = NATIVE_HOST;",
     { filename: SOURCE_PATH }
   ).runInContext(sandbox);
 
