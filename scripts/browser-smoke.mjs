@@ -47,7 +47,12 @@ const mediaDataUrl = `data:audio/wav;base64,${mediaBytes.toString("base64")}`;
 // settings name it under ankiUrl, the address 0.22.0 kept, so an extension that still read that
 // setting would knock here.
 const anki = { actions: [] };
-const RESULT = "youtube_smoke.0123456789abcdef";
+// JuraCore names a video by an opaque source id (POST /v1/sources); the fixture's is a hash of the
+// video id, as the daemon's is of the source's identity.
+const sourceOf = (id) => `src_${createHash("sha256").update(`youtube:${id}`).digest("hex").slice(0, 32)}`;
+const sources = new Map(); // source id -> video id, for every source resolved
+const RESULT = `${sourceOf("smoke")}.0123456789abcdef`;
+const item = (n, start, end, text) => ({ id: `0123456789abcdef:${n}`, start, end, text, result: RESULT });
 // The deck the fixture JuraCore reads for the word colours (GET /v1/deck): the first answer every
 // row, the next ones the rows changed since the token the client names, `unchanged` when current.
 const deck = { asks: [], version: 1, rows: new Map([[1, [1, "テスト", "", "new", "heiban"]], [2, [2, "字幕", "", "learned", "atamadaka"]]]), changed: new Map() };
@@ -60,7 +65,7 @@ function deckAnswer(query) {
   for (let v = Number(base[1]) + 1; v <= deck.version; v++) for (const id of deck.changed.get(v) || []) ids.add(id);
   return { token, status: "ok", deck: "Smoke::Mining", automatic: !query.name, full: false, notes: [...ids].map((id) => deck.rows.get(id)), removed: [] };
 }
-// The fixture JuraCore's mining: every POST /v1/mine body, the times each operation id was asked,
+// The fixture JuraCore's mining: every POST /v1/actions/anki.mine body, the times each operation id was asked,
 // and the enrichment registrations. `noAnki` plays a JuraCore whose AnkiConnect does not answer.
 // The first ask of each operation is answered 202 pending, the way JuraCore answers a mine whose
 // media is still being made: the extension must ask again with the same id.
@@ -68,7 +73,8 @@ const mining = { bodies: [], asked: new Map(), noAnki: false, clips: [], registr
 // The access the fixture JuraCore hands out: one request, approved at its first poll.
 // Every token-bearing request and every proof, in order: the proof must come first.
 const access = { requests: [], polls: 0, tokens: new Set(), grants: new Map(), origins: new Set(), unauthorized: 0, order: [] };
-const sessions = new Map(); // id -> {source, cursor}
+// id -> {source, views, last: {view -> {cursor, held}}, closed}; a closed one stays for the asserts.
+const sessions = new Map();
 async function requestBody(req) {
   let body = "";
   for await (const chunk of req) body += chunk;
@@ -90,14 +96,25 @@ let counter = 0;
 const hex = (n) => String(++counter).padStart(n, "0");
 const syncSeen = new Map(); // video id -> how many syncs actually reached JuraCore
 let languagePaused = false; // fixture switch for the wrong-language answer
-const cuesFor = (source) => source === `youtube:${regressionVideoId}`
+const cuesFor = (source) => languagePaused ? [] : sources.get(source) === regressionVideoId
   ? [
-    { result: RESULT, id: 10, start: 2, end: 4, text: "前の字幕" },
-    { result: RESULT, id: 11, start: 4.5, end: 6, text: "狙った字幕" },
-    { result: RESULT, id: 13, start: 6.1, end: 7, text: "つなぎの字幕" },
-    { result: RESULT, id: 12, start: 8, end: 10, text: "次の字幕" },
+    item(10, 2, 4, "前の字幕"),
+    item(11, 4.5, 6, "狙った字幕"),
+    item(13, 6.1, 7, "つなぎの字幕"),
+    item(12, 8, 10, "次の字幕"),
   ]
-  : [{ result: RESULT, id: 1, start: 0, end: 3600, text: "これはテスト字幕です" }];
+  : [item(1, 0, 3600, "これはテスト字幕です")];
+// A view's answer, as the daemon gives it: against the last answer issued when the client sends
+// its cursor, else the whole list (api-v1.md, "Views").
+function viewDiff(last, sent, now, cursor) {
+  if (!last || sent !== last.cursor) return { cursor, full: true, remove: [], add: now };
+  const before = new Map(last.held.map((c) => [c.id, JSON.stringify(c)]));
+  const after = new Map(now.map((c) => [c.id, JSON.stringify(c)]));
+  return { cursor, full: false, remove: [...before.keys()].filter((id) => after.get(id) !== before.get(id)), add: now.filter((c) => before.get(c.id) !== after.get(c.id)) };
+}
+// The daemon refuses a body with a field it does not know (api-v1.md, "Versions"): so does this.
+const unknownField = (body, allowed) => Object.keys(body || {}).find((key) => !allowed.includes(key));
+const refused = (res, field) => json(res, { error: { code: "bad_request", message: `unknown or bad field ${field}`, details: { field } } }, 400);
 const api = await listen(async (req, res) => {
   const url = new URL(req.url, "http://127.0.0.1");
   const path = url.pathname;
@@ -110,7 +127,8 @@ const api = await listen(async (req, res) => {
   if (path === "/v1/info") {
     infoCount++;
     return json(res, { service: "juracore", version: "0.0.0-smoke", contract: "1.0",
-      capabilities: ["clients", "sessions", "sources.youtube", "transcription", "deck", "anki.enrichment", "mining.attach", "media.clip", "media.frame", "models"] });
+      capabilities: ["clients", "sessions", "transcription", "deck", "anki.enrichment", "mining.attach", "media.clip", "media.frame", "models"],
+      source_kinds: ["youtube", "file", "upload"], view_kinds: ["cues", "words"], needs: ["around", "spans", "all"], actions: ["anki.mine"] });
   }
   if (path === "/v1/clients/request" && req.method === "POST") {
     const body = await requestBody(req);
@@ -154,18 +172,31 @@ const api = await listen(async (req, res) => {
     access.unauthorized++;
     return json(res, { error: { code: "unauthorized", message: "no token" } }, 401);
   }
+  if (path === "/v1/sources" && req.method === "POST") {
+    const body = await requestBody(req);
+    const field = unknownField(body, ["kind", "id"]);
+    if (field || body.kind !== "youtube" || !/^[A-Za-z0-9_-]{6,20}$/.test(String(body.id))) return refused(res, field || "id");
+    const id = sourceOf(body.id);
+    sources.set(id, body.id);
+    return json(res, { id, kind: "youtube", origin: { kind: "youtube", id: body.id }, meta: { frames: true } });
+  }
   if (path === "/v1/sessions" && req.method === "POST") {
     const body = await requestBody(req);
+    const field = unknownField(body, ["source", "language", "model", "track", "need", "priority", "views"]);
+    if (field) return refused(res, field);
+    if (!sources.has(body.source)) return json(res, { error: { code: "not_found", message: "no such source" } }, 404);
+    if (!body.need || typeof body.need.around !== "number" || unknownField(body.need, ["around", "paused"])) return refused(res, "need");
     const id = `s_${hex(32)}`;
-    sessions.set(id, { source: body.source, cursor: 0 });
-    return json(res, { id, source: body.source, language: "ja", accepted: [{ model: "smoke", weights: null }], words: false, created_at: Date.now() }, 201);
+    sessions.set(id, { source: body.source, views: body.views || {}, last: {} });
+    return json(res, { id, source: body.source, language: "ja", accepted: [{ model: "smoke", weights: null }], track: 0, need: body.need,
+      priority: "now", views: body.views || {}, created_at: Date.now() }, 201);
   }
   const sessionPath = path.match(/^\/v1\/sessions\/(s_[0-9a-f]{32})(\/sync|\/anki)?$/);
   if (sessionPath) {
     const session = sessions.get(sessionPath[1]);
-    if (!session) return json(res, { error: { code: "not_found", message: "no such session" } }, 404);
+    if (!session || session.closed) return json(res, { error: { code: "not_found", message: "no such session" } }, 404);
     if (!sessionPath[2]) {
-      sessions.delete(sessionPath[1]);
+      session.closed = true;
       res.writeHead(204, { "access-control-allow-origin": "*" });
       return res.end();
     }
@@ -180,24 +211,37 @@ const api = await listen(async (req, res) => {
     }
     syncCount++;
     const body = await requestBody(req);
-    const id = session.source.slice("youtube:".length);
+    const field = unknownField(body, ["need", "priority", "views"]);
+    if (field) return refused(res, field);
+    const id = sources.get(session.source);
     syncSeen.set(id, (syncSeen.get(id) || 0) + 1);
-    // The cues of a cursor JuraCore did not issue last are the full set; else nothing new. A tab
-    // returning from standby with a reset cursor gets them all again, and a cursor taken from a
-    // lost answer the same.
-    const full = body.cursor === null || body.cursor !== session.cursor;
-    session.cursor += 1;
+    // Each view named answers its diff. A tab returning from standby with a reset cursor gets the
+    // whole list again, and a cursor taken from a lost answer the same.
+    const views = {};
+    for (const [name, sent] of Object.entries(body.views || {})) {
+      if (!(name in session.views)) return refused(res, "views");
+      const now = cuesFor(session.source);
+      views[name] = viewDiff(session.last[name], sent, now, `c_${hex(4)}`);
+      session.last[name] = { cursor: views[name].cursor, held: now };
+    }
     return json(res, {
-      session: sessionPath[1], status: "ready", error: null, source: { title: null, duration: 3600, live: false },
+      session: sessionPath[1], status: { state: "ready", error: null }, progress: { covered: 3600, total: 3600 }, need: body.need || null, priority: "now",
+      source: { title: null, duration: 3600, live: false },
       language: { heard: languagePaused ? "en" : null, paused: languagePaused }, busy: false,
       results: { [RESULT]: { model: "smoke", weights: "w", revision: 3, language: "ja" } },
-      cues: { cursor: session.cursor, full, drop_results: [], remove: [], add: full && !languagePaused ? cuesFor(session.source) : [] },
-      coverage: [{ span: [0, 3600], result: RESULT, model: "smoke" }], failed: [], speech: [], notices: [],
+      coverage: [{ span: [0, 3600], result: RESULT, model: "smoke" }], failed: [], speech: [], notices: [], views,
     });
   }
-  if (path === "/v1/mine" && req.method === "POST") {
+  if (path === "/v1/actions/anki.mine" && req.method === "POST") {
     const body = await requestBody(req);
     mining.bodies.push(body);
+    const field = unknownField(body, ["operation_id", "kind", "selection", "create", "attach", "picture", "audio"]) || unknownField(body.selection, ["session", "view", "item", "cursor", "range", "text"]);
+    if (field) return refused(res, field);
+    const session = sessions.get(body.selection.session);
+    if (!session || session.closed) return json(res, { error: { code: "not_found", message: "no such session" } }, 404);
+    if (!cuesFor(session.source).some((c) => c.id === body.selection.item)) {
+      return json(res, { error: { code: "stale_item", message: "the item is no longer in its view", details: { view: body.selection.view, item: body.selection.item } } }, 409);
+    }
     const times = (mining.asked.get(body.operation_id) || 0) + 1;
     mining.asked.set(body.operation_id, times);
     if (mining.noAnki) return json(res, { error: { code: "anki_unavailable", message: "AnkiConnect did not answer", retry_after: 5 } }, 503);
@@ -210,9 +254,10 @@ const api = await listen(async (req, res) => {
     deck.asks.push(query);
     return json(res, deckAnswer(query));
   }
-  if (path === "/v1/models") return json(res, { default: "smoke", models: [{ name: "smoke", state: "loaded", pinned: true, progress: null, error: null }] });
-  const media = path.match(/^\/v1\/sources\/(youtube:[A-Za-z0-9_-]{6,20})\/(clip|frame)$/);
+  if (path === "/v1/models") return json(res, { default: "smoke", models: [{ name: "smoke", state: "loaded", held: 1, progress: null, error: null, downloaded: true }] });
+  const media = path.match(/^\/v1\/sources\/(src_[0-9a-f]{32})\/(clip|frame)$/);
   if (media && media[2] === "clip") {
+    if (!sources.has(media[1])) return json(res, { error: { code: "not_found", message: "no such source" } }, 404);
     mining.clips.push({ source: media[1], ...Object.fromEntries(url.searchParams) });
     res.writeHead(200, { "content-type": "audio/wav", "access-control-allow-origin": "*" });
     return res.end(mediaBytes);
@@ -387,17 +432,19 @@ try {
   await poll(() => video.evaluate((el) => !el.paused), (value) => value, 3000);
 
   // The session's enrichment registration: the popup's Anki settings, sent once.
-  const registered = await poll(() => mining.registrations.find((r) => r.source === `youtube:${videoId}`), Boolean, 5000);
+  const registered = await poll(() => mining.registrations.find((r) => r.source === sourceOf(videoId)), Boolean, 5000);
   assert.deepEqual(registered.body, { auto: true, fields: { word: "", sentence: "", sentence_audio: "SentenceAudio", picture: "Picture" }, audio: { format: "mp3", pad_ms: 200 } });
 
   // The viewer's mine: a line's button is one JuraCore operation, attaching to the newest card
   // explicitly, with the line it was about. The fixture answers the first ask 202 pending; the
   // repeat carries the same operation id, and the done answer is the toast.
   await page.locator(".shisuko-line-mine").first().click({ force: true });
-  const mined = await poll(() => mining.bodies.find((body) => body.selection.source === `youtube:${videoId}`), Boolean, 10000);
+  const sessionOf = (body) => sessions.get(body.selection.session);
+  const mined = await poll(() => mining.bodies.find((body) => sessionOf(body)?.source === sourceOf(videoId)), Boolean, 10000);
   assert.match(mined.operation_id, /^[0-9a-f]{32}$/);
-  assert.deepEqual({ ...mined, operation_id: "x" }, { operation_id: "x", kind: "attach", attach: { newest: true },
-    selection: { source: `youtube:${videoId}`, range: [0, 3600], text: "これはテスト字幕です", cue: { result: RESULT, id: 1, revision: 3 } } });
+  assert.match(mined.selection.cursor, /^c_/);
+  assert.deepEqual({ ...mined, operation_id: "x", selection: { ...mined.selection, cursor: "c" } }, { operation_id: "x", kind: "attach", attach: { newest: true },
+    selection: { session: mined.selection.session, view: "subs", item: "0123456789abcdef:1", cursor: "c", range: [0, 3600], text: "これはテスト字幕です" } });
   await poll(() => page.locator(".shisuko-toast").textContent(), (value) => value === "Added Picture + SentenceAudio to the newest Anki card", 10000);
   assert.equal(mining.asked.get(mined.operation_id), 2, "asked again after the 202, with the same id");
   await page.waitForTimeout(2500);
@@ -408,7 +455,7 @@ try {
   mining.noAnki = true;
   await page.locator(".shisuko-line-mine").first().click({ force: true });
   await poll(() => page.locator(".shisuko-toast").textContent(), (value) => value === "No Anki to mine into: saved the picture and the audio to Downloads/shisu-ko-mining", 10000);
-  assert.deepEqual(mining.clips.map((clip) => [clip.source, clip.format]), [[`youtube:${videoId}`, "mp3"]]);
+  assert.deepEqual(mining.clips.map((clip) => [clip.source, clip.format]), [[sourceOf(videoId), "mp3"]]);
   const saved = await poll(() => worker.evaluate(() => new Promise((resolve) => chrome.downloads.search({}, resolve))),
     (items) => items.length === 2 && items.every((item) => item.state === "complete"), 10000);
   // Playwright keeps a download under a name of its own, so the file names are background.test.js's
@@ -431,7 +478,7 @@ try {
   await ankiPopup.locator("#enabled").check();
   await ankiPopup.waitForTimeout(400);
   await ankiPopup.close();
-  const changed = await poll(() => mining.registrations.filter((r) => r.source === `youtube:${videoId}`).at(-1), (r) => r?.body.fields.picture === "picture" && r.body.audio.format === "wav" && r.body.fields.sentence === "Sentence", 10000);
+  const changed = await poll(() => mining.registrations.filter((r) => r.source === sourceOf(videoId)).at(-1), (r) => r?.body.fields.picture === "picture" && r.body.audio.format === "wav" && r.body.fields.sentence === "Sentence", 10000);
   assert.deepEqual(changed.body, { auto: false, fields: { word: "", sentence: "Sentence", sentence_audio: "sentenceAudio", picture: "picture" }, audio: { format: "wav", pad_ms: 200 } });
   await page.goto("about:blank");
 
@@ -542,10 +589,10 @@ try {
   await seek(6.5, "ArrowRight", 7.85);
   await regression.locator(".shisuko-line").nth(1).hover();
   await regression.locator(".shisuko-line-mine").nth(1).click();
-  const selected = await poll(() => mining.bodies.find((body) => body.selection.source === `youtube:${regressionVideoId}`), Boolean, 10000);
-  assert.deepEqual(selected.selection.cue, { result: RESULT, id: 11, revision: 3 }, "the row's own cue (狙った字幕)");
+  const selected = await poll(() => mining.bodies.find((body) => sessions.get(body.selection.session)?.source === sourceOf(regressionVideoId)), Boolean, 10000);
+  assert.equal(selected.selection.item, "0123456789abcdef:11", "the row's own cue (狙った字幕)");
   assert.deepEqual(selected.selection.range, [4.5, 6]);
-  assert.equal(mining.registrations.filter((r) => r.source === `youtube:${regressionVideoId}`).at(-1).body.audio.pad_ms, 0);
+  assert.equal(mining.registrations.filter((r) => r.source === sourceOf(regressionVideoId)).at(-1).body.audio.pad_ms, 0);
   await poll(() => regression.locator(".shisuko-toast").textContent(), (value) => value.includes("Added Picture + SentenceAudio"), 10000);
   await regression.close();
   await regressionPopup.close();
