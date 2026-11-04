@@ -297,13 +297,18 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   drops the token on a 401 and asks again, and says "waiting for JuraCore access" in its log and on the page until allowed.
   `--core` is loopback only (`core_address()`). The phone never sees the token, the request's
   secret, a JuraCore session id or JuraCore's address, and the core is never exposed through the
-  portal. A feature runs only on an advertised capability and a granted scope (`Core.require()`);
-  a missing one is said. Request bodies carry the contract's keys only (JuraCore refuses unknown
-  fields; `fake_core.py` too). One JuraCore session per page and video (`ViewerSession`), with
-  page ids never reused within it and the page's own cursor passed on unchanged. A mine is one
-  `POST /v1/mine` create whose body is built once per job id and resent as it is while JuraCore
-  answers 202; the selection names the cue's `{result, id, revision}`, and a line the session no
-  longer holds is `stale_cue` before anything is written. The page's word colours run the
+  portal. A feature runs only on an advertised capability, a listed kind (`source_kinds`,
+  `view_kinds`, `needs`, `actions`) and a granted scope (`Core.require()`); a missing one is said.
+  Request bodies carry the contract's keys only (JuraCore refuses unknown fields; `fake_core.py`
+  speaks `api/openapi.yaml` and refuses them too). One JuraCore session per page and video
+  (`ViewerSession`), opened from the video's descriptor with the playhead as `need: {around}` and
+  one view, `subs: {kind: cues, words: true}`; item ids become page ids never reused within it, and
+  the page's own view cursor is passed on unchanged. The page branches on `status.done` /
+  `status.working` for any state it has no words for. A mine is one `POST /v1/actions/anki.mine`
+  create whose body is built once per job id and resent as it is while JuraCore answers 202; the
+  selection is `{source, session, view: {kind: cues, words: true}, item, range, text}`, never a
+  cursor, and a line the session no longer holds is `stale_cue` before anything is written
+  (JuraCore's own check is `stale_item`). The page's word colours run the
   extension's own `addon/words.js`, which `portal.py` serves from the checkout (`WORDS_JS`), never
   a copy. It has no built-in card layout: a JuraCore card template, chosen or set up in the page (or
   named in `portal.json`), or nothing is mined. The portal's own template is a layout, a template

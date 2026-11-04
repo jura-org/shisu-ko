@@ -117,36 +117,47 @@ again (`POST /api/juracore/ask`). A 401 on any request (a revocation, an Allow o
 restarted JuraCore) drops the token from memory and the file and asks again at once. A 429 waits
 its `retry_after`. JuraCore not answering is `offline`, tried every 2 s; a slow answer is a
 `timeout`, not offline. `/v1/info` is read every minute: its `contract` must be `1.x` (else
-`contract`, and nothing is asked), and its `capabilities` gate each feature (`Core.require()`): a
-missing one is said (`JuraCore has no transcription engine yet`, `JuraCore cannot create cards
+`contract`, and nothing is asked), and its `capabilities` and its open sets gate each feature
+(`Core.require()`, `Core.has()`, which reads `source_kinds:youtube`, `view_kinds:cues`,
+`needs:around` and `actions:anki.mine` as words of those lists): a missing one is said (`JuraCore has no transcription engine yet`, `JuraCore cannot create cards
 yet`), never waited for. The page never sees the token, the secret, a JuraCore session id or
 JuraCore's address; `Core.public()` is all it gets.
 
 ## JuraCore: sessions and cues
 
 One JuraCore session per page and video. The page names itself with a random `viewer` per watch
-view; `Services.viewer_session()` opens `POST /v1/sessions` (`youtube:<id>`, `model: default`,
-`words: true`) at its first `/api/sync` and keeps it under `(viewer, video)`. The page's leaving
+view; `Services.viewer_session()` opens `POST /v1/sessions` at its first `/api/sync`, in one call
+from the video's descriptor (`source: {kind: youtube, id}`, which JuraCore resolves and answers as
+`resolved`; the session's `source` id is kept for mining), with `model: default`, the playhead as
+`need: {around, paused?}` and one view, `subs: {kind: cues, words: true}`, and keeps it under
+`(viewer, video)`. Each sync states the need again (`paused: true` while the player stands still)
+and reads `views: {subs: <cursor>}`. The page's leaving
 closes it (`/api/session/close`, a keepalive fetch in `teardownWatch()`); so do 3 idle minutes
 (`SESSION_IDLE_SECONDS`) and a 17th session, the oldest first (`SESSIONS_MAX`; JuraCore allows 32 per
 grant). A sync JuraCore answers `not_found` (it closed the session: idle, revoked, restarted)
 opens another.
 
-JuraCore names a cue by its result and an id within it, and one session can mix results whose ids
-collide. `ViewerSession` gives each `(result, id)` a page id it never reuses within the session,
-and translates each answer (`page_sync()`): `full` passes as it is, `drop_results` and `remove`
-become page ids, `add` keeps `start`, `end`, `text` and `words`. The page sends back the cursor of
-the last answer it applied, with the session's `key`; the portal passes the cursor on unchanged
-and sends `null` for any other key. A lost answer therefore costs one full resend, never a wrong
-set. A new key (another session, a restarted portal) makes the page drop every cue
+The view's items carry string ids (`<result tag>:<cue id>`, never reused for other content).
+`ViewerSession` gives each a page id it never reuses within the session, and translates each
+view diff (`page_sync()`): `full` passes as it is, `remove` becomes page ids, `add` keeps
+`start`, `end`, `text` and `words`. An item whose content changed comes as a remove and an add of
+the same id, and the page replaces it. The page sends back the view's cursor (an opaque string,
+`VIEW_CURSOR_RE`) of the last answer it applied, with the session's `key`; the portal passes it
+on unchanged and sends `null` for any other key. A lost answer therefore costs one full resend,
+never a wrong set. A new key (another session, a restarted portal) makes the page drop every cue
 (`resetCues()`) and take the full set. The page applies a diff with `cueDiff()` in `lib.js`: a held
-id is never replaced, a removed row leaves the DOM, and the rest are slotted in by time.
+id is replaced only when the same diff removes it, a removed row leaves the DOM, and the rest are
+slotted in by time.
 
-The rest of the answer keeps the names the page already read: `status`, `error` (its message),
-`retrying` and `retry_in` on an errored session only, `title`, `duration`, `live`, `busy`,
-`language_paused` and `heard` from the language watch, `covered` (every result's coverage, merged
-where spans touch: `merged_spans()`), `model_error` (a notice no model served), and
-`transcription` (whether JuraCore advertises it).
+The rest of the answer keeps the names the page already read: `status` (JuraCore's
+`status.state`), `error` (its message), `retrying` and `retry_in` on an errored session only,
+`title`, `duration`, `live`, `busy`, `language_paused` and `heard` from the language watch,
+`covered` (every result's coverage, merged where spans touch: `merged_spans()`), `model_error` (a
+notice no model served), and `transcription` (whether JuraCore advertises it). Beside them go
+JuraCore's two closed facts, `done` and `working`. The state set is open, so the page words the
+states it knows as before and lets `working` decide the rest (`statusText()`, `watchStatus()`): an
+unknown state that is working reads "Transcribing…", one that is neither done nor working is said
+as an error, and an errored session not working is final ("Subtitles unavailable").
 
 ## The card
 
@@ -185,8 +196,11 @@ Anki away) shows above the form. The choice, `{template, layout, default_gloss_d
 `sentence_field`, `tags`, `duplicate_scope`, and `auto_sync`) are warned about once at start and
 ignored, and any other unknown key stops the portal.
 
-A mine is `POST /v1/mine` with `kind: create` (`Services.mine_request()`): the selection is the
-line's text and times plus its cue as JuraCore holds it (`{result, id, revision}`), and `create`
+A mine is `POST /v1/actions/anki.mine` with `kind: create` (`Services.mine_request()`): the
+selection is the line's view item, anchored on the source and the view's definition (`{source,
+view: {kind: cues, words: true}, item, range, text}`) with the session beside them, so a mine
+outlives a session JuraCore closed; it carries no cursor, since an item id never names other
+content. `create`
 names the template, the word, its reading, the definition as `meaning`, `force` for Mine anyway,
 `highlight` (the word's span in the line, UTF-16 units, checked by `utf16_span()`; sent unless the
 sentence field asks for the plain line), the page's per-mine tags (`portal.extraTags`, at most 3)
@@ -556,13 +570,14 @@ takes the mode as well; the iframe only grows, keeping its 3x-and-crop trick.
   JuraCore says `retrying: false`.
 - Lookups, tokenising and the in-deck check retry 3 times (300 ms, 900 ms, 2.7 s).
 - A mine retries by itself 4 times over about 30 s. Its job id is JuraCore's operation id. The
-  portal builds the `POST /v1/mine` body once and keeps it an hour, so every retry (the page's after
+  portal builds the `POST /v1/actions/anki.mine` body once and keeps it an hour, so every retry (the page's after
   a lost answer, the portal's own while JuraCore answers 202, for up to 45 s) sends the same body,
   and JuraCore answers a repeat with the operation's record, never a second card. A failed
   operation is final under its id: Retry and Mine anyway are new operations, except after an
   `uncertain` write, whose id makes JuraCore look for the note first (`final`, `retry_same`). A
-  line the session no longer holds (`stale_cue`) writes nothing: the page refetches the whole set
-  and says to tap the word again. Duplicates and other 4xx answers are never retried.
+  line the session no longer holds (`stale_cue`, the portal's own check) or one JuraCore no longer
+  finds in its view (`stale_item`) writes nothing: the page refetches the whole set and says to tap
+  the word again. Duplicates and other 4xx answers are never retried.
 - Helpers: `SCHEDULES`, `backoffDelay()`, `isTransient()`, `withRetry()` in `lib.js`; `retry()`,
   `backoff_delay()` in `portal.py`.
 
@@ -677,11 +692,16 @@ node --test portal/tests/lib.test.js
 CI runs both on Linux and Windows (`.github/workflows/tests.yml`, job `portal`). The JuraCore
 tests (`test_juracore.py`) run against `portal/tests/fake_core.py`, a fake JuraCore that is strict
 where the daemon is: a loopback `Host`, JSON bodies, no unknown field in any body, no `Origin`
-from a native client. It plays access pending then approved, denied, expired and revoked; cursors,
-a lost answer, a rebuilt result and a closed session; the deck's `unchanged`; templates refused by
+from a native client. It speaks `api/openapi.yaml`'s shapes: sessions from a descriptor with a
+need and views, view diffs with string ids and cursors, `status.done` / `status.working`, the
+selection of `POST /v1/actions/anki.mine`, and `GET /v1/proof` for a grant or an access request.
+It plays access pending then approved, denied, expired and revoked, each poll after its proof;
+cursors, a lost answer, a rebuilt result, an item whose content changed, an unknown state and a
+closed session; a kind `/v1/info` does not list; the deck's `unchanged`; templates refused by
 field and Anki away; note types and guesses; a 202 mine asked again with the same body, the
 client's `fields` (a field that is not a free field of the note type refused), `highlight` and
-`tags`, a duplicate, `stale_cue`, a missing capability and a narrowed grant. `conftest.py` points `SHISUKO_HOME` at a temporary folder before
+`tags`, a duplicate, `stale_item`, a mine after its session closed, a missing capability or
+action and a narrowed grant. `conftest.py` points `SHISUKO_HOME` at a temporary folder before
 `portal.py` is imported and fails the run if the real `portal-state.json`, `portal.json` or
 `portal-juracore.json` changed.
 
@@ -723,5 +743,21 @@ the file. Beyond it, the proof of a change is the page in a 390x844 touch browse
   bold, seven Yomitan fields (glossary, pitch, its graph, frequency, furigana), and the word audio
   stored as `juracore_<op>_yomitan_audio_….mp3` with the field naming it; the clip and picture roles
   were left out (no YouTube fetch). The note and the file were deleted afterwards, and none remain.
-  **Unverified:** a mine naming a real cue, the clip and picture, the repeat of an operation against
-  the real daemon (the fake covers it), and a real phone.
+  **Unverified:** the clip and picture, the repeat of an operation against the real daemon (the
+  fake covers it), and a real phone.
+- **The contract of sources, needs and views, against a real JuraCore** (`dev` at 8324322, the
+  faster-whisper engine on the GPU with large-v3, models read from a Hugging Face cache, a data
+  folder of its own, Anki at a closed port; the portal on a port and `SHISUKO_HOME` of its own,
+  `--mode local`, over TCP with `--core-socket none`; headless Chromium at 390x844, muted). The
+  poll's proof matched JuraCore's (a wrong secret `unverified`, a forgotten request 404), the
+  approval came through it, the token went after its own proof. On an uncached Japanese talk video:
+  the session opened from the descriptor with `need: {around}`, the first sync `full` at `c_1`,
+  then diffs against each cursor; the first line two seconds after play, the active line following
+  playback. A scrubber seek from 0:11 to 3:58 sent `need: {around: 238.6}`; 1.5 s later the sync read
+  `ready` with coverage [238.1, 254.0] and four new lines, the active one on screen. A word tapped in the lyrics view, looked up through the real Yomitan API,
+  mined with a JuraCore template: `POST /v1/actions/anki.mine` named the item JuraCore held at
+  that time (`<tag>:38`, page id 39, read back from JuraCore with the same range and text), and the
+  operation failed only at Anki (`anki_unavailable`), the toast saying "Anki is not running". The
+  same selection with an item JuraCore never made is `stale_item`; with a `cursor` it is refused
+  as an unknown field. Reopening the video resumed at its saved position, its lines from
+  JuraCore's results. Word colours stayed off: the deck needs a running Anki.
