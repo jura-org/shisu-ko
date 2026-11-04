@@ -137,6 +137,7 @@ class FakeCore:
         self.operations: dict[str, dict] = {}
         self.notes: list[dict] = []  # cards "added"
         self.log: list[dict] = []  # every request: method, path, headers, body
+        self.proofs: list[str] = []  # the kind of each proof answered: grant or request
 
     # ---- knobs for tests
 
@@ -175,16 +176,28 @@ class FakeCore:
             self.rebuild()
             return 200, {}
         if route == ("GET", "/v1/proof"):
-            # trust.md, "Proving the server": open, no token; a MAC keyed with the token's hash.
-            token = self.grants.get(query.get("grant"))
+            # trust.md, "Proving the server": open, no token; a MAC keyed with the credential's
+            # hash, for a grant (its token) or an access request still polled (its secret).
             nonce = query.get("nonce") or ""
-            if token is None or token not in self.tokens:
-                return error(404, "not_found", "no such grant")
+            if ("grant" in query) == ("request" in query):
+                raise BadRequest("name exactly one of grant and request")
             if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", nonce):
                 raise BadRequest("nonce")
-            key = hashlib.sha256(token.encode()).digest()
-            mac = hmac.new(key, f"juracore-proof-v1\n{query['grant']}\n{nonce}\n{self.port}".encode(), hashlib.sha256).hexdigest()
-            return 200, {"grant": query["grant"], "port": self.port, "mac": mac}
+            kind = "grant" if "grant" in query else "request"
+            name = query[kind]
+            if kind == "grant":
+                credential = self.grants.get(name)
+                if credential is None or credential not in self.tokens:
+                    return error(404, "not_found", "no such grant")
+            else:
+                req = self.requests.get(name)
+                if not req or req["status"] != "pending":
+                    return error(404, "not_found", "no such request")
+                credential = req["secret"]
+            self.proofs.append(kind)
+            key = hashlib.sha256(credential.encode()).digest()
+            mac = hmac.new(key, f"juracore-proof-v1\n{name}\n{nonce}\n{self.port}".encode(), hashlib.sha256).hexdigest()
+            return 200, {kind: name, "port": self.port, "mac": mac}
         if route == ("GET", "/v1/info"):
             return 200, {"service": "juracore", "version": "0.0.0-fake", "contract": self.contract,
                          "capabilities": self.capabilities}
@@ -514,7 +527,8 @@ class Squatter:
                     body = {"service": "juracore", "version": "0", "contract": "1.0", "capabilities": ALL_CAPABILITIES}
                 elif path == "/v1/proof":
                     q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
-                    body = {"grant": q.get("grant"), "port": self.server.server_address[1], "mac": "0" * 64}
+                    kind = "grant" if "grant" in q else "request"
+                    body = {kind: q.get(kind), "port": self.server.server_address[1], "mac": "0" * 64}
                 else:
                     body = {"cues": {"cursor": 1, "full": True, "drop_results": [], "remove": [], "add": []}}
                 data = json.dumps(body).encode()

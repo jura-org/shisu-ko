@@ -795,11 +795,12 @@ def default_core_socket() -> Path | None:
     return None if sys.platform == "win32" else juracore_data_dir() / SOCKET_NAME
 
 
-def proof_mac(token: str, grant: str, nonce: str, port: int) -> str:
-    """trust.md, "Proving the server": HMAC-SHA256 keyed with the token's SHA-256 (the hash the
-    daemon keeps), over "juracore-proof-v1\n<grant>\n<nonce>\n<port>", hex."""
-    key = hashlib.sha256(token.encode()).digest()
-    return hmac.new(key, f"{PROOF_CONTEXT}\n{grant}\n{nonce}\n{port}".encode(), hashlib.sha256).hexdigest()
+def proof_mac(credential: str, name: str, nonce: str, port: int) -> str:
+    """trust.md, "Proving the server": HMAC-SHA256 keyed with the credential's SHA-256 (the hash
+    the daemon keeps), over "juracore-proof-v1\n<name>\n<nonce>\n<port>", hex. The credential is
+    a token and its grant, or an access request's poll secret and the request's id."""
+    key = hashlib.sha256(credential.encode()).digest()
+    return hmac.new(key, f"{PROOF_CONTEXT}\n{name}\n{nonce}\n{port}".encode(), hashlib.sha256).hexdigest()
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -915,6 +916,7 @@ class Core:
         via_socket = self.socket_ready()
         if token and bearer is None and not via_socket and not self.proven:
             self.prove(token)  # raises: no token goes to a peer that did not prove itself
+        # A poll secret (`bearer`) is proved for by poll() itself, before every poll over TCP.
         if token:
             headers["Authorization"] = f"Bearer {token}"
         try:
@@ -960,8 +962,23 @@ class Core:
             log.warning("JuraCore: the token's grant is unknown, so it cannot be proved for; asking for access again")
             self.drop(token)
             raise CoreError("unauthorized", CORE_WAITING["waiting"], 401)
+        if self.proof("grant", grant, token) == "unknown":
+            # JuraCore knows no such grant (revoked, or an Allow once ended while it was down).
+            self.drop(token)
+            raise CoreError("unauthorized", CORE_WAITING["waiting"], 401)
+        with self.lock:
+            self.proven = True
+            if self.state == "unverified":
+                self.state = "online"
+        self.note()
+
+    def proof(self, kind: str, name: str, credential: str) -> str:
+        """One GET /v1/proof?<kind>=<name>&nonce= over TCP, with a fresh nonce: "ok" when the MAC
+        is the one only a holder of the credential's hash can make, "unknown" when JuraCore says
+        it holds no such grant or request (404 not_found). Anything else marks the peer
+        `unverified` and raises: the credential never goes to it."""
         nonce = secrets.token_hex(32)
-        query = urllib.parse.urlencode({"grant": grant, "nonce": nonce})
+        query = urllib.parse.urlencode({kind: name, "nonce": nonce})
         try:
             status, raw = self.transport(self.addr, "GET", f"/v1/proof?{query}", None, {}, 5.0)
         except UpstreamError as exc:
@@ -971,24 +988,20 @@ class Core:
             answer = json.loads(raw) if raw else {}
         except ValueError:
             answer = {}
-        if status == 404 and isinstance(answer, dict) and (answer.get("error") or {}).get("code") == "not_found":
-            # JuraCore knows no such grant (revoked, or an Allow once ended while it was down).
-            self.drop(token)
-            raise CoreError("unauthorized", CORE_WAITING["waiting"], 401)
-        mac = answer.get("mac") if isinstance(answer, dict) else None
-        ok = (status == 200 and answer.get("grant") == grant and answer.get("port") == self.addr[1]
-              and isinstance(mac, str) and hmac.compare_digest(mac, proof_mac(token, grant, nonce, self.addr[1])))
-        if not ok:
-            with self.lock:
-                self.proven = False
-                self.state = "unverified"
-            self.note()
-            raise CoreError("unverified", CORE_WAITING["unverified"], 503)
+        if not isinstance(answer, dict):
+            answer = {}
+        if status == 404 and (answer.get("error") or {}).get("code") == "not_found":
+            return "unknown"
+        mac = answer.get("mac")
+        port = self.addr[1]
+        if (status == 200 and answer.get(kind) == name and answer.get("port") == port and isinstance(mac, str)
+                and hmac.compare_digest(mac, proof_mac(credential, name, nonce, port))):
+            return "ok"
         with self.lock:
-            self.proven = True
-            if self.state == "unverified":
-                self.state = "online"
+            self.proven = False
+            self.state = "unverified"
         self.note()
+        raise CoreError("unverified", CORE_WAITING["unverified"], 503)
 
     def went_offline(self) -> None:
         with self.lock:
@@ -1027,7 +1040,9 @@ class Core:
             self.info_at = self.clock()
             if not ok:
                 self.state = "contract"
-            elif self.state in ("offline", "contract", "unverified"):
+            elif self.state in ("offline", "contract") or (self.state == "unverified" and self.socket_ready()):
+                # Over TCP, `unverified` stays until a proof holds (prove(), poll()): an /v1/info
+                # answer proves nothing, since anything on the port can give one.
                 self.state = "online" if self.token else "waiting"
         self.note()
         return self.info
@@ -1135,6 +1150,15 @@ class Core:
         self.save()
 
     def poll(self, pending: dict) -> None:
+        # Over TCP the secret goes only to a daemon that proved, for a fresh nonce, that it holds
+        # the secret's hash: a squatter on the port must not collect it and wait for the approval.
+        if not self.socket_ready():
+            if self.proof("request", pending["id"], pending["secret"]) == "unknown":
+                self.forget_request()  # a restarted JuraCore forgot it: ask anew
+                return
+            with self.lock:
+                if self.state == "unverified":
+                    self.state = "waiting"
         try:
             _, answer = self.call("GET", f"/v1/clients/request/{pending['id']}", auth=False,
                                   bearer=pending["secret"], timeout=10)

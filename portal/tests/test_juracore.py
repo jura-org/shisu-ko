@@ -707,6 +707,7 @@ def test_the_proof_matches_juracores_vector():
 def test_the_token_goes_over_tcp_only_after_a_proof_and_again_after_a_failed_connect(tmp_path, core):
     fake, port = core
     services = online(tmp_path, port)
+    fake.log.clear()  # the access request's own proof is the next test's
     page_sync(services)
     proofs = fake.sent("GET", "/v1/proof")
     assert len(proofs) == 1 and "Authorization" not in proofs[0]["headers"]
@@ -722,6 +723,52 @@ def test_the_token_goes_over_tcp_only_after_a_proof_and_again_after_a_failed_con
     page_sync(services)
     again = fake.sent("GET", "/v1/proof")
     assert len(again) == 2 and again[1]["query"]["nonce"] != nonce
+
+
+def test_each_poll_of_an_access_request_goes_after_a_proof_for_its_secret(tmp_path, core):
+    fake, port = core
+    fake.approve_after = 1
+    services = services_for(tmp_path, port)
+    services.core.step()  # info, the request
+    services.core.step()  # proof, poll: pending
+    services.core.step()  # proof, poll: approved
+    assert services.core.state == "online"
+    polls = [i for i, r in enumerate(fake.log) if r["path"].startswith("/v1/clients/request/")]
+    proofs = [i for i, r in enumerate(fake.log) if r["path"] == "/v1/proof"]
+    assert len(polls) == 2 and len(proofs) == 2 and all(p + 1 == q for p, q in zip(proofs, polls))
+    assert all(fake.log[i]["query"]["request"] == fake.log[polls[0]]["path"].rsplit("/", 1)[1] for i in proofs)
+    assert all("Authorization" not in fake.log[i]["headers"] for i in proofs)
+
+
+def test_a_request_juracore_forgot_is_asked_anew_at_the_proof(tmp_path, core):
+    fake, port = core
+    fake.decision = None
+    services = services_for(tmp_path, port)
+    services.core.step()
+    first = services.core.pending["id"]
+    fake.requests.clear()  # a restarted JuraCore
+    services.core.step()  # the proof answers 404: forgotten, and no secret was sent
+    assert services.core.pending is None and not fake.sent("GET", f"/v1/clients/request/{first}")
+    services.core.step()
+    assert services.core.pending and services.core.pending["id"] != first
+
+
+def test_a_squatter_never_gets_the_access_requests_secret(tmp_path, core):
+    fake, port = core
+    fake.decision = None
+    services = services_for(tmp_path, port)
+    services.core.step()  # asked the real JuraCore: a request is pending
+    secret = services.core.pending["secret"]
+    squatter = fake_core.Squatter()
+    try:
+        services.core.addr = ("127.0.0.1", squatter.port)
+        services.core.step()  # info answers, the proof does not hold: no poll
+        assert services.core.state == "unverified" and services.core.pending["secret"] == secret
+        assert not any(secret in h for h in squatter.seen) and squatter.paths.count("/v1/proof") == 1
+        assert not any(p.startswith("/v1/clients/request") for p in squatter.paths)
+    finally:
+        squatter.server.shutdown()
+        squatter.server.server_close()
 
 
 def test_a_squatter_on_the_port_never_gets_the_token(tmp_path, core, caplog):

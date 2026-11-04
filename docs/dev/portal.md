@@ -82,7 +82,9 @@ refused. `Core` in `portal.py` holds the access and every request.
    clip and picture itself, and the portal fetches neither.
 2. The request's id and secret go into `~/.shisu-ko/portal-juracore.json`, so a restart polls the
    same request rather than asking again. `GET /v1/clients/request/{id}` every 2 s, with the
-   secret as the bearer.
+   secret as the bearer; over TCP each poll goes only after `GET /v1/proof?request=&nonce=` matched
+   (below), so a program squatting on the port never collects the secret and waits for the
+   approval.
 3. `approved` carries the token once: it goes into the same file, with the grant and the scopes
    the viewer allowed. The file is written 0600, through a temporary file made 0600 before its
    first byte, then renamed (`write_private_json()`). It names the JuraCore it belongs to (`core`),
@@ -104,7 +106,11 @@ with `proof_mac()`: HMAC-SHA256 keyed with the token's SHA-256 over `juracore-pr
 the nonce and the port it connected to. Anything else is the state `unverified`: "JuraCore could
 not be verified" in the log, the page and the home screen, nothing sent, and only the proof asked
 again (never a new access request). A 404 for the grant (revoked while JuraCore was down) drops the
-token and asks again. The access request and its poll carry no token and go either way.
+token and asks again. The poll's secret is guarded the same way (`Core.proof()`): before each
+poll over TCP, `GET /v1/proof?request=<id>&nonce=`, the MAC keyed with the secret's SHA-256 over
+the request id; a mismatch is `unverified` with no poll sent, a 404 means JuraCore forgot the
+request (a restart) and the portal asks anew. The access request itself carries nothing secret
+and goes either way.
 
 `expired` (nobody answered in 10 minutes) asks again. `denied` stops: the home screen offers Ask
 again (`POST /api/juracore/ask`). A 401 on any request (a revocation, an Allow once that ran out, a
