@@ -140,6 +140,7 @@ const api = await listen(async (req, res) => {
   const pollPath = path.match(/^\/v1\/clients\/request\/(r_[0-9a-f]{32})$/);
   if (pollPath) {
     access.polls++;
+    access.order.push("poll");
     const request = access.requests.find((r) => r.id === pollPath[1]);
     if (!request || req.headers.authorization !== `Bearer ${request.secret}`) return json(res, { error: { code: "not_found", message: "no such request" } }, 404);
     if (request.status !== "pending") return json(res, { id: request.id, status: request.status });
@@ -158,9 +159,19 @@ const api = await listen(async (req, res) => {
   }
   // trust.md, "Proving the server": the daemon proves it holds the grant's token hash.
   if (path === "/v1/proof") {
-    access.order.push("proof");
     const grant = url.searchParams.get("grant");
+    const requestId = url.searchParams.get("request");
     const nonce = url.searchParams.get("nonce") || "";
+    if ((grant === null) === (requestId === null)) return json(res, { error: { code: "bad_request", message: "name exactly one of grant and request", details: { field: "grant" } } }, 400);
+    // A pending request's poll is proved by its secret's hash (trust.md).
+    if (requestId !== null) {
+      access.order.push("request-proof");
+      const request = access.requests.find((r) => r.id === requestId);
+      if (!request || !/^[A-Za-z0-9_-]{32,128}$/.test(nonce)) return json(res, { error: { code: "not_found", message: "no such request" } }, 404);
+      const key = createHash("sha256").update(request.secret).digest();
+      return json(res, { request: requestId, port: api.port, mac: createHmac("sha256", key).update(`juracore-proof-v1\n${requestId}\n${nonce}\n${api.port}`).digest("hex") });
+    }
+    access.order.push("proof");
     const held = access.grants.get(grant);
     if (!held || !/^[A-Za-z0-9_-]{32,128}$/.test(nonce)) return json(res, { error: { code: "not_found", message: "no such grant" } }, 404);
     const key = createHash("sha256").update(held).digest();
@@ -357,7 +368,10 @@ try {
   await poll(() => page.locator(".shisuko-subtext").textContent(), (value) => value.includes("これはテスト字幕です"), 10000);
   assert.ok(syncCount > 0, "content script must reach the fixture JuraCore");
   assert.equal(access.unauthorized, 0, "every call after the approval carries the token");
-  assert.equal(access.order[0], "proof", "the server proved itself before the first token went out");
+  // The poll that fetched the token was proved by the request's secret, and the token went only
+  // after the grant's own proof.
+  assert.deepEqual(access.order.slice(0, 2), ["request-proof", "poll"], "the poll proved the server before it sent its secret");
+  assert.equal(access.order.filter((step) => step !== "request-proof" && step !== "poll")[0], "proof", "the server proved itself before the first token went out");
 
   // The word colours from JuraCore's rows: テスト new with its heiban overbar, 字幕 learned.
   const marks = () => page.locator(".shisuko-subtext .shisuko-word").evaluateAll((spans) => spans.map((s) => [s.textContent, s.dataset.status || null, s.dataset.pitch || null]));

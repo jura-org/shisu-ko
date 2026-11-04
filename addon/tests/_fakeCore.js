@@ -122,10 +122,20 @@ function fakeCore(overrides = {}) {
     if (path === "/v1/info") return response(200, core.info);
     if (path === "/v1/proof") {
       const grant = u.searchParams.get("grant");
+      const requestId = u.searchParams.get("request");
       const nonce = u.searchParams.get("nonce");
       const port = Number(u.port || 80);
-      if (core.squat) return response(200, { grant, port, mac: "0".repeat(64) });
+      const unknown = [...u.searchParams.keys()].find((k) => !["grant", "request", "nonce"].includes(k));
+      if (unknown || (grant === null) === (requestId === null)) return error(400, "bad_request", "name exactly one of grant and request", { details: { field: unknown || "grant" } });
+      if (core.squat) return response(200, { ...(grant ? { grant } : { request: requestId }), port, mac: "0".repeat(64) });
       if (!/^[A-Za-z0-9_-]{32,128}$/.test(nonce || "")) return error(400, "bad_request", "bad nonce", { details: { field: "nonce" } });
+      // A pending request, proved by its secret's hash (trust.md): any id the poll still answers.
+      if (requestId !== null) {
+        const request = core.requests.get(requestId);
+        if (!request) return error(404, "not_found", "no such request");
+        core.requestProofs = (core.requestProofs || 0) + 1;
+        return response(200, { request: requestId, port: core.proofPort || port, mac: core.proofMac(request.secret, requestId, nonce, core.proofPort || port) });
+      }
       const token = core.grants.get(grant);
       if (!token) return error(404, "not_found", "no such grant");
       return response(200, { grant, port: core.proofPort || port, mac: core.proofMac(token, grant, nonce, core.proofPort || port) });

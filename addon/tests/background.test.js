@@ -390,6 +390,55 @@ test("a first sync asks JuraCore for access, waits while it is pending, and keep
   assert.equal(core.of("/v1/clients/request").length, 1, "asked once");
 });
 
+test("every poll of a pending request is proved first, keyed by its secret; a server that cannot prove it gets no secret", async () => {
+  const core = fakeCore({ decision: "pending" });
+  const bg = loadBackground({ fetch: core.fetch });
+  bg.setNow(1000);
+  await bg.dispatch({ type: "coreStatus" });
+  const pollsOf = () => core.calls.filter((c) => /^\/v1\/(proof|clients\/request\/r_)/.test(c.path));
+  for (let i = 1; i <= 2; i++) {
+    bg.setNow(1000 + i * bg.sandbox.ACCESS_POLL_MS);
+    await bg.dispatch({ type: "coreStatus" });
+  }
+  // Each poll right behind its own proof: request id and a fresh nonce, never the secret.
+  const order = pollsOf().map((c) => (c.path === "/v1/proof" ? "proof" : "poll"));
+  assert.deepEqual(order, ["proof", "poll", "proof", "poll"]);
+  const proofs = pollsOf().filter((c) => c.path === "/v1/proof");
+  for (const proof of proofs) {
+    assert.deepEqual(Object.keys(proof.query).sort(), ["nonce", "request"]);
+    assert.match(proof.query.request, /^r_[0-9a-f]{32}$/);
+    assert.match(proof.query.nonce, /^[0-9a-f]{32}$/);
+    assert.equal(proof.auth, null);
+  }
+  assert.notEqual(proofs[0].query.nonce, proofs[1].query.nonce);
+  // The background checks the MAC: the trust.md vector, keyed by a secret as by a token.
+  const vector = await bg.sandbox.proofMac(`jct_${"00112233445566778899aabbccddeeff".repeat(2)}`, `g_${"00112233445566778899aabbccddeeff"}`, "0123456789abcdef0123456789abcdef", 8780);
+  assert.equal(vector, "826387e3ea47d97838750881cd47fd5bc8d00e1467a7e74ca02e9d19e4bf1054");
+
+  // A squatter on the port answers the proof with a MAC it cannot make: the poll never goes out,
+  // so the secret stays here, and the popup says the server is not verified.
+  core.squat = true;
+  bg.setNow(1000 + 3 * bg.sandbox.ACCESS_POLL_MS);
+  const status = plain(await bg.dispatch({ type: "coreStatus" }));
+  assert.equal(status.access.state, "pending");
+  assert.equal(status.verified, false);
+  assert.equal(status.verifiedText, "JuraCore could not be verified");
+  assert.equal(pollsOf().filter((c) => c.path !== "/v1/proof").length, 2, "no poll, no secret, to a server that did not prove itself");
+  // A proof from another port (a relay to a daemon elsewhere) is refused the same way.
+  core.squat = false;
+  core.proofPort = 9999;
+  bg.setNow(1000 + 4 * bg.sandbox.ACCESS_POLL_MS);
+  assert.equal(plain(await bg.dispatch({ type: "coreStatus" })).verified, false);
+  assert.equal(pollsOf().filter((c) => c.path !== "/v1/proof").length, 2);
+  // The real daemon again: proved, polled, approved.
+  core.proofPort = null;
+  core.decide("approved");
+  bg.setNow(1000 + 5 * bg.sandbox.ACCESS_POLL_MS);
+  const approved = plain(await bg.dispatch({ type: "coreStatus" }));
+  assert.equal(approved.access.state, "approved");
+  assert.equal(approved.verified, true);
+});
+
 test("the token outlives the background: a restarted one asks nothing new", async () => {
   const core = fakeCore();
   const first = loadBackground({ fetch: core.fetch });

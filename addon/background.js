@@ -458,6 +458,15 @@ async function requestAccess() {
 async function pollAccess(access) {
   accessPolledAt = Date.now();
   const { id, secret } = access.request;
+  // The secret is a credential too: it goes only to a server that proved it holds its hash.
+  const proof = await proveRequest(id, secret);
+  if (proof.offline) return access;
+  if (proof.gone) return saveAccess({ state: "expired" });
+  if (!proof.ok) {
+    pollUnverified = true;
+    return access;
+  }
+  pollUnverified = false;
   const res = await coreRequest("GET", `/v1/clients/request/${id}`, { bearer: secret });
   if (res.offline) return access;
   // A request JuraCore no longer knows (a restart forgets pending requests) went the way of one
@@ -504,6 +513,9 @@ async function forgetToken() {
 // a daemon elsewhere gets that daemon's port). A proof holds until a request fails to connect
 // (coreRequest() drops it) or the background restarts: one request, not one per call.
 const GRANT_ID_RE = /^g_[0-9a-f]{32}$/;
+// Set when the server at the address failed to prove it holds a pending request's secret hash:
+// the poll did not go out, and the popup says why the request seems to hang.
+let pollUnverified = false;
 const PROOF_LABEL = "juracore-proof-v1";
 const UNVERIFIED_TEXT = "JuraCore could not be verified";
 let proven = null; // {base, grant} of the last server that proved itself
@@ -557,6 +569,26 @@ async function proveServer(access) {
   if (!sameInConstantTime(answer.mac.toLowerCase(), expected)) return { ok: false };
   proven = { base, grant };
   return { ok: true };
+}
+
+// The same proof for a pending access request, keyed by its secret (trust.md, "The access
+// request's poll proves the server too"), asked before every poll that sends the secret.
+// {ok: true}, {ok: false, offline}, {ok: false, gone} for a request the server does not know (the
+// poll would get the same 404), or {ok: false}; never sends the secret.
+async function proveRequest(id, secret) {
+  if (!REQUEST_ID_RE.test(String(id)) || !REQUEST_SECRET_RE.test(String(secret))) return { ok: false };
+  const base = coreBase(await getSettings());
+  const nonce = hex(crypto.getRandomValues(new Uint8Array(16)));
+  const res = await coreRequest("GET", `/v1/proof?request=${id}&nonce=${nonce}`);
+  if (!res.ok) {
+    if (res.offline) return { ok: false, offline: true };
+    return { ok: false, gone: res.status === 404 && res.error.code === "not_found" };
+  }
+  const answer = res.data && typeof res.data === "object" ? res.data : {};
+  const port = basePort(base);
+  if (answer.request !== id || answer.port !== port || typeof answer.mac !== "string") return { ok: false };
+  const expected = await proofMac(secret, id, nonce, port);
+  return { ok: sameInConstantTime(answer.mac.toLowerCase(), expected) };
 }
 
 // A request with the token, sent only to a server that proved itself. 401 drops the token
@@ -661,7 +693,7 @@ async function coreStatus(msg) {
   let access = await ensureAccess({ ask: true });
   // An approved token is only ever sent to a server that proves itself; the popup says when the
   // one at this address does not.
-  let verified = null;
+  let verified = access.state === "pending" && pollUnverified ? false : null;
   if (access.state === "approved" && access.token) {
     const proof = await proveServer(access);
     if (proof.offline) return { reachable: false, error: "JuraCore is not running" };
