@@ -43,10 +43,10 @@ Within two seconds the popup must read *JuraCore online* with the daemon's versi
 | Check | Proves |
 |---|---|
 | `juracore clients list` shows the request's origin as `moz-extension://…` / `chrome-extension://<id>` | the background's fetch carries the extension's `Origin` (the token is bound to it) |
-| A YouTube video shows subtitles, or the status line names what JuraCore lacks | session open, sync with cursor, capability gating |
+| A YouTube video shows subtitles, or the status line names what JuraCore lacks | source resolved, session open with its need and cue view, sync with the view's cursor, capability and kind gating |
 | No 403 `origin_denied` in the daemon log on GET requests | Firefox and Chrome send `Origin` on the background's GETs too; if one does not, every token-bound GET fails and this is the first thing to fix |
 | With Anki and AnkiConnect running, a Yomitan card gets its audio and picture | the enrichment registration and its heartbeat |
-| Alt+Shift+M fills the newest card once, even with the network slowed | `POST /v1/mine`, the 202 repeat with one operation id |
+| Alt+Shift+M fills the newest card once, even with the network slowed | `POST /v1/actions/anki.mine` on the line's view item, the 202 repeat with one operation id |
 | `juracore clients revoke <grant>`: the popup goes back to *Waiting for access* | 401 drops the token and asks again |
 | Word colours on: words coloured by the deck | `GET /v1/deck` with `since` |
 | The model field suggests the daemon's models | `GET /v1/models` under the `models` scope |
@@ -147,3 +147,26 @@ a watch page served by the harness, its video JuraCore's to fetch.
 | Start the daemon again | proved anew, popup *JuraCore online*, the tab back to "Transcribing…" |
 
 The extension has no events socket yet, so "prove before opening it" has nothing to guard today.
+
+## The contract of sources, needs and views (2026-11-04, JuraCore dev 0adb43c)
+
+The daemon built with `cargo build -p juracore`, the faster-whisper engine from the Nix store
+through `JURACORE_ENGINES`, yt-dlp, Deno and ffmpeg on `PATH`, models read from the old server's
+Hugging Face cache (`--hf-cache`, `--no-downloads`), a throwaway data dir, Anki at a dead port, on a
+free port set as the extension's JuraCore address. Chromium 156 through Playwright, headless and
+muted, a throwaway profile; the watch page a real one, its video an uncached 34-minute press
+conference.
+
+| Check | Result |
+|---|---|
+| Access | popup *Waiting for access*; `clients list` shows the Chrome extension's origin and the five scopes; `approve --always`; *JuraCore online*, "JuraCore 0.0.0 · contract 1.0" |
+| Session | `POST /v1/sources {kind: youtube, id}`, then a session with `need: {around}` and `views: {subs: {kind: cues}}`; the first sync `views: {subs: null}` answered `full`, then diffs against the cursor sent (`c_1`, `c_2`, …) |
+| First subtitle | 18.5 s after playback began (the audio fetched first); then a new line every few seconds with playback |
+| Transcript panel | 52 lines, 0:15 to 3:43 |
+| Seek to 25:00 in the same page | the next syncs sent `need: {around: 1500}` and read `transcribing`; the daemon decoded [1499.5, 1519.5]; the third answer brought `coverage` [1499.5, 1519.5] and a diff adding 5 items. A line on screen at the new playhead 2.5 s after the seek; the transcript jumps from 3:43 to 24:59 |
+| Mine | `POST /v1/actions/anki.mine`, `attach: {newest: true}`, the selection `{session, view: subs, item: "<tag>:52", cursor: "c_43", range: [1499.52, 1504.36], text}`, the line on screen. Answer 200, `state: failed`, `error: {code: anki_unavailable, message: "Anki(Unreachable(\"Connection refused …\"))"}`; the daemon logged the same operation id as failed; the toast is the no-Anki fallback, the picture and the clip saved to Downloads |
+
+Alt+Shift+M never reaches an extension in headless Chromium (a browser command, not a page key);
+the mine went through the message the background's `onCommand` sends for it. Headless YouTube's
+player stalls or fails within seconds of a seek or about 45 s after a load, so the checks ran
+inside that time.

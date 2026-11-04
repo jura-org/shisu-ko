@@ -77,8 +77,10 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   with WebCrypto in constant time against the port connected to; held until a request fails to
   connect), else nothing is sent and the tab and popup say "JuraCore could not be verified". A 401 drops the token and asks again; a deny, a request nobody answered or a
   429 is asked again only from the popup's "Ask again". `/v1/info`'s `contract` must be `1.x` and a
-  feature runs only on an advertised capability and a granted scope (`gate()`); a missing one is said,
-  never guessed around. Request bodies are rebuilt from the contract's keys (`mineBody()`,
+  feature runs only on an advertised capability, a word of `/v1/info`'s open lists
+  (`source_kinds`, `view_kinds`, `needs`, `actions`, written `source:youtube`, `view:cues`,
+  `need:around`, `action:anki.mine` in `capable()`) and a granted scope (`gate()`); a missing one is
+  said, never guessed around, and no version is ever compared. Request bodies are rebuilt from the contract's keys (`mineBody()`,
   `enrichmentBody()`): JuraCore refuses unknown fields. `addon/tests/_fakeCore.js` is the fake
   daemon the background tests and `scripts/browser-smoke.mjs`'s fixture follow.
 - The server listens on `127.0.0.1:8790`. Port 8765 belongs to AnkiConnect; never use it.
@@ -179,7 +181,7 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
 - `enabled` is the master switch (popup header toggle, Alt+Shift+S). Off means nothing happens on
   YouTube pages: no sync, no overlay, no native-caption hiding, no arrow keys, no mining (the
   background closes every session the moment the switch goes off, `closeAllSessions()`, and with
-  them their enrichment registrations; no `POST /v1/mine`), no known word marked, no status badge
+  them their enrichment registrations; no `POST /v1/actions/anki.mine`), no known word marked, no status badge
   switched, no `cardStatus` ask and no deck asked of JuraCore (`wordColoursOn()` includes `enabled`
   in `content.js` and `background.js`). Only the toggle command keeps working.
 - Anki sync after mining is the server's job; clients never call AnkiConnect `sync`. `AnkiWatcher`
@@ -197,10 +199,12 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   written. With JuraCore the same rules are JuraCore's: the extension registers the elected tab's
   session for enrichment (`PUT /v1/sessions/{id}/anki`, the popup's fields as `ankiForSync()`
   builds them; `DELETE` when it sends none; every sync is the heartbeat), and the viewer's own mine
-  is `POST /v1/mine` (`mineCue()` / `pumpMine()` in `content.js`): one 128-bit hex operation id per
-  user action, repeated with the same body while JuraCore answers 202, `attach: {newest: true}`
-  explicitly (or `create` from the popup's `mineTemplate`, never a built-in layout), the selection
-  naming the cue's `{result, id, revision}`; `stale_cue` refetches the full set. `addon/tests/settings.test.js` holds that no file in `addon/` names `updateNoteFields`,
+  is `POST /v1/actions/anki.mine` (`mineCue()` / `pumpMine()` in `content.js`): one 128-bit hex
+  operation id per user action, repeated with the same body while JuraCore answers 202, `attach:
+  {newest: true}` explicitly (or `create` from the popup's `mineTemplate`, never a built-in
+  layout), the selection naming the session, the cue's item id and the cursor of the answer it came
+  in, with the times and text the viewer saw (the background sets `view`); `stale_item` refetches
+  the whole list. `addon/tests/settings.test.js` holds that no file in `addon/` names `updateNoteFields`,
   `storeMediaFile` or `addNote`, and that `browser.downloads` is used by `saveMine()` alone: the
   no-Anki fallback, which saves JuraCore's clip of the line and the frame the tab drew at the mine
   (JuraCore's frame when the tab could not draw one) to `Downloads/shisu-ko-mining` when JuraCore
@@ -232,11 +236,18 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
 - Live streams run on the stream's media clock (`getProgressState().current`), never on
   `video.currentTime`. Every read or seek of the playhead goes through `playhead()` /
   `seekPlayhead()`.
-- A cue on the page is JuraCore's `{result, id}` (`cue.result`, `cue.rid`) under a page-local
-  numeric `cue.id` that is never reused (`state.nextCueId`, `state.cueKeys`): one session can mix
-  results, whose ids collide. The tab sends the `cues.cursor` of the last answer it applied and
-  applies the diff (`applyCues()`: `full` drops everything, then `drop_results`, `remove`, `add`);
-  coverage spans of two results that touch are one range (`coveredSpans()`).
+- The background resolves a video to JuraCore's source (`POST /v1/sources {kind: "youtube", id}`,
+  `resolveSource()`) before every session it opens: a grant reaches only the sources it resolved
+  since the daemon started. A session's need is the playhead (`{around, paused}`, `aroundNeed()`),
+  restated on every sync, and it reads one view, `cues` under the name `CUE_VIEW` ("subs"), which
+  `content.js` keeps a copy of (`popup-copies.test.js`).
+- A cue on the page is a view item: its opaque string id (`cue.key`, never parsed) under a
+  page-local numeric `cue.id` that is never reused (`state.nextCueId`, `state.cueKeys`). The tab
+  sends the view's cursor of the last answer it applied (an opaque string) and applies the diff
+  (`applyCues()`: `full` drops everything; else `remove`, then `add`, an id already held making
+  way); each cue keeps the cursor of the answer it came in, which its mine names. The client half
+  of the core's diff property is `content.test.js`'s "rebuilt from diffs" test. Coverage spans of
+  two results that touch are one range (`coveredSpans()`).
 - Runtime data lives in `~/.shisu-ko` (`SHISUKO_HOME` overrides it): `venv/`, `models/`, `cache/`,
   `config.json` (`write_config()`, `read_config()`, `resolve_default_model()`,
   `resolve_default_cookies()`: `model` and `cookies_from_browser`, the browser whose YouTube
@@ -357,7 +368,7 @@ its empty fields, with the media made ahead or, failing that, made then; `Miner.
 `Miner.clip()` cuts that cue's start to end, `grow_sentence()` grows Yomitan's fragment to that cue
 and no further, and cues are never rejoined by `seg`. In `content.js`, `ankiForSync()` builds the
 session's enrichment registration, which `registerEnrichment()` in `background.js` sends;
-`mineCue()` / `mineRequest()` / `pumpMine()` / `takeMine()` drive one `POST /v1/mine` operation.
+`mineCue()` / `mineRequest()` / `pumpMine()` / `takeMine()` drive one `POST /v1/actions/anki.mine` operation.
 
 **Word colours** (`docs/dev/word-colours.md`). `DeckIndexes` / `DeckIndex` in `server.py` read
 the deck (`DECK_TTL` 30 s, `notes_added()` on a new note, `note_mined()` for the automatic deck)

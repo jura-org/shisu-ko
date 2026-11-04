@@ -359,7 +359,7 @@ To mine by hand instead:
 - press Alt+Shift+M while watching,
 - click the pickaxe on any line in the transcript panel.
 
-The mine goes to JuraCore as one operation (`POST /v1/mine`, asked again with the same id until
+The mine goes to JuraCore as one operation (`POST /v1/actions/anki.mine`, asked again with the same id until
 JuraCore has a final answer, so a slow answer never writes twice), which answers with what it did:
 the fields it filled, or why it filled none (no card today, the card already has its audio and picture, the note
 type lacks the fields). Field names default to `Picture` and `SentenceAudio`, as used by common
