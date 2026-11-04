@@ -3,16 +3,45 @@
 const nodeCrypto = require("node:crypto");
 
 // A JuraCore daemon in memory, speaking the part of API v1 the extension uses (api/openapi.yaml in
-// the JuraCore repository): /v1/info, the access request and its poll, sessions and their sync
-// with a cursor diff, the enrichment registration, /v1/mine with operation records, the deck,
-// the models and the media. It is a fetch() for background.js's sandbox. Every request is
-// recorded in `calls`; a test changes the fields below to play another daemon.
+// the JuraCore repository): /v1/info with its kind lists, the access request and its poll, the
+// proof, YouTube sources, sessions with a need and named views and their sync with a per-view
+// cursor diff, the enrichment registration, POST /v1/actions/anki.mine with operation records,
+// the deck, the models and the media. It is a fetch() for background.js's sandbox. Every request
+// is recorded in `calls`; a test changes the fields below to play another daemon. Like the
+// daemon, it refuses a request body with a field it does not know.
 
 const ALL_CAPABILITIES = [
-  "clients", "settings", "sessions", "sources.youtube", "transcription", "events", "deck", "anki.status",
+  "clients", "settings", "sessions", "transcription", "events", "deck", "anki.status",
   "anki.templates", "anki.sync", "anki.enrichment", "mining.create", "mining.attach", "media.clip", "media.frame", "models", "ui",
 ];
-const RESULT = "youtube_abcdef1234.0123456789abcdef";
+const KIND_LISTS = { source_kinds: ["youtube", "file", "upload"], view_kinds: ["cues", "words", "align"], needs: ["around", "spans", "all"], actions: ["anki.mine"] };
+const TAG = "0123456789abcdef";
+const sourceOf = (videoId) => `src_${nodeCrypto.createHash("sha256").update(JSON.stringify({ id: videoId, kind: "youtube" })).digest("hex").slice(0, 32)}`;
+const SOURCE = sourceOf("abcdef1234");
+const RESULT = `${SOURCE}.${TAG}`;
+const cueItem = (n, start, end, text, result = RESULT) => ({ id: `${result.slice(-16)}:${n}`, start, end, text, result });
+
+// A view's order (api-v1.md, "Views"): start, then end, then id.
+const byPlace = (a, b) => a.start - b.start || a.end - b.end || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+// What a view answers, as the daemon does: `held` is the list as of the last cursor issued for the
+// view (null for none), `now` the list now. A cursor other than the last one issued gets `full`;
+// otherwise the ids gone or changed are removed and the new or changed added, in the view's order.
+function viewDiff(lastCursor, held, sentCursor, now, nextCursor) {
+  const items = now.slice().sort(byPlace);
+  if (sentCursor === null || sentCursor !== lastCursor || !held) return { cursor: nextCursor, full: true, remove: [], add: items };
+  const before = new Map(held.map((item) => [item.id, JSON.stringify(item)]));
+  const after = new Map(items.map((item) => [item.id, JSON.stringify(item)]));
+  const remove = [...before.keys()].filter((id) => after.get(id) !== before.get(id));
+  const add = items.filter((item) => before.get(item.id) !== after.get(item.id));
+  return { cursor: nextCursor, full: false, remove, add };
+}
+
+// The keys of a body the daemon takes; anything else is 400 bad_request naming the field.
+function unknownField(body, allowed) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return "body";
+  return Object.keys(body).find((key) => !allowed.includes(key)) || null;
+}
 
 function hex(n, counter) {
   return String(counter).padStart(n, "0");
@@ -37,7 +66,7 @@ function fakeCore(overrides = {}) {
   let counter = 0;
   const core = {
     online: true,
-    info: { service: "juracore", version: "0.1.0", contract: "1.0", capabilities: ALL_CAPABILITIES.slice() },
+    info: { service: "juracore", version: "0.1.0", contract: "1.0", capabilities: ALL_CAPABILITIES.slice(), ...structuredClone(KIND_LISTS) },
     // "approve": the first poll finds the request approved; "pending": it stays pending until a
     // test calls decide(); "deny": the first poll finds it denied.
     decision: "approve",
@@ -49,14 +78,16 @@ function fakeCore(overrides = {}) {
     // A squatter on the port: it answers the proof with a MAC it cannot make, and records every
     // Authorization header it is sent (`calls`).
     squat: false,
-    sessions: new Map(), // id -> {source, model, cursor, anki}
+    sessions: new Map(), // id -> {source, model, need, views, last: {view -> {cursor, held}}, anki}
+    sources: new Set(), // the source ids resolved
     results: { [RESULT]: { model: "large-v3", weights: "w1", revision: 1, language: "ja" } },
-    cues: [{ result: RESULT, id: 1, start: 0, end: 3, text: "これはテスト字幕です" }],
+    cues: [cueItem(1, 0, 3, "これはテスト字幕です")],
+    status: { state: "ready", error: null },
     // The mine's answer, given the body and how often this operation id was asked: {status, body}.
     mineAnswer: (body) => ({ status: 200, body: { operation_id: body.operation_id, kind: body.kind, state: "done", outcome: "attached", note_id: 404, fields: ["Picture", "SentenceAudio"], media: [], error: null, repeat: false } }),
     operations: new Map(), // operation id -> times asked
     deck: { token: "d.1", status: "ok", deck: "Mining", automatic: true, full: true, notes: [[1, "テスト", "", "new", "heiban"]], removed: [] },
-    models: { default: "large-v3", models: [{ name: "large-v3", state: "loaded", pinned: true, progress: null, error: null }] },
+    models: { default: "large-v3", models: [{ name: "large-v3", state: "loaded", held: 1, progress: null, error: null, downloaded: true }] },
     calls: [],
     ...overrides,
   };
@@ -127,11 +158,29 @@ function fakeCore(overrides = {}) {
     }
     if (core.squat) return error(500, "internal", "a squatter answers anything");
     if (!auth || !core.tokens.has(auth)) return error(401, "unauthorized", "no token, or one that was revoked");
+    const bad = (field) => error(400, "bad_request", `unknown or bad field ${field}`, { details: { field } });
+    if (path === "/v1/sources" && method === "POST") {
+      const field = unknownField(body, ["kind", "id"]);
+      if (field) return bad(field);
+      if (body.kind !== "youtube") return error(400, "bad_request", "no such source kind", { details: { field: "kind", kinds: core.info.source_kinds } });
+      if (!/^[A-Za-z0-9_-]{6,20}$/.test(String(body.id))) return bad("id");
+      const id = sourceOf(body.id);
+      core.sources.add(id);
+      return response(200, { id, kind: "youtube", origin: { kind: "youtube", id: body.id }, meta: { frames: true } });
+    }
     if (path === "/v1/sessions" && method === "POST") {
+      const field = unknownField(body, ["source", "language", "model", "track", "need", "priority", "views"]);
+      if (field) return bad(field);
+      if (!core.sources.has(body.source)) return error(404, "not_found", "no such source for this client");
       if (core.refuseModel && body.model === core.refuseModel) return error(400, "bad_request", `unknown model ${body.model}`, { details: { field: "model" } });
+      if (body.need && unknownField(body.need, ["around", "paused"])) return bad("need");
+      for (const [name, spec] of Object.entries(body.views || {})) {
+        if (!/^[A-Za-z0-9_-]{1,32}$/.test(name) || !spec || !core.info.view_kinds.includes(spec.kind)) return bad("views");
+      }
       const id = `s_${hex(32, ++counter)}`;
-      core.sessions.set(id, { source: body.source, model: body.model, cursor: 0, anki: null });
-      return response(201, { id, source: body.source, language: "ja", accepted: [{ model: "large-v3", weights: null }], words: false, created_at: 0 });
+      core.sessions.set(id, { source: body.source, model: body.model, need: body.need || null, views: body.views || {}, last: {}, anki: null });
+      return response(201, { id, source: body.source, language: "ja", accepted: [{ model: "large-v3", weights: null }], track: 0,
+        need: body.need || null, priority: "now", views: body.views || {}, created_at: 0 });
     }
     const session = path.match(/^\/v1\/sessions\/(s_[0-9a-f]{32})(\/sync|\/anki)?$/);
     if (session) {
@@ -150,18 +199,37 @@ function fakeCore(overrides = {}) {
         s.anki = body;
         return response(200, { registration: body, active: true, expires_in: 60 });
       }
-      // The sync: a cursor other than the last one issued gets the full set (api-v1.md).
-      const full = body.cursor === null || body.cursor !== s.cursor;
-      s.cursor += 1;
+      const field = unknownField(body, ["need", "priority", "views"]);
+      if (field) return bad(field);
+      if (body.need) {
+        if (unknownField(body.need, ["around", "paused"]) || !Number.isFinite(body.need.around)) return bad("need");
+        s.need = body.need;
+      }
+      const views = {};
+      for (const [name, sent] of Object.entries(body.views || {})) {
+        if (!(name in s.views)) return bad("views");
+        const last = s.last[name] || { cursor: null, held: null };
+        const cursor = `c_${++counter}`;
+        views[name] = viewDiff(last.cursor, last.held, sent, core.cues, cursor);
+        s.last[name] = { cursor, held: core.cues.map((item) => ({ ...item })) };
+      }
       return response(200, {
-        session: session[1], status: "ready", error: null, source: { title: null, duration: 3600, live: false },
-        language: { heard: null, paused: false }, busy: false, results: core.results,
-        cues: { cursor: s.cursor, full, drop_results: [], remove: [], add: full ? core.cues : [] },
+        session: session[1], status: core.status, progress: { covered: 3600, total: 3600 }, need: s.need, priority: "now",
+        source: { title: null, duration: 3600, live: false }, language: { heard: null, paused: false }, busy: false, results: core.results,
         coverage: [{ span: [0, 3600], result: RESULT, model: "large-v3" }], failed: [], speech: [], notices: [],
         ...(s.anki ? { enrichment: { active: true, expires_in: 60 } } : {}),
+        views,
       });
     }
-    if (path === "/v1/mine" && method === "POST") {
+    if (path === "/v1/actions/anki.mine" && method === "POST") {
+      const field = unknownField(body, ["operation_id", "kind", "selection", "create", "attach", "picture", "audio"]);
+      if (field) return bad(field);
+      const sel = body.selection || {};
+      if (unknownField(sel, ["session", "view", "item", "cursor", "range", "text"]) || ["session", "view", "item", "cursor", "range", "text"].some((k) => !(k in sel))) return bad("selection");
+      const s = core.sessions.get(sel.session);
+      if (!s) return error(404, "not_found", "no such session");
+      if (!(sel.view in s.views)) return bad("selection.view");
+      if (!core.cues.some((item) => item.id === sel.item)) return error(409, "stale_item", `item ${sel.item} is no longer in view ${sel.view}`, { details: { view: sel.view, item: sel.item } });
       const times = (core.operations.get(body.operation_id) || 0) + 1;
       core.operations.set(body.operation_id, times);
       const answer = core.mineAnswer(body, times);
@@ -172,8 +240,9 @@ function fakeCore(overrides = {}) {
       return response(200, core.deck);
     }
     if (path === "/v1/models") return response(200, core.models);
-    const media = path.match(/^\/v1\/sources\/(youtube:[A-Za-z0-9_-]{6,20})\/(clip|frame)$/);
+    const media = path.match(/^\/v1\/sources\/(src_[0-9a-f]{32})\/(clip|frame)$/);
     if (media) {
+      if (!core.sources.has(media[1])) return error(404, "not_found", "no such source for this client");
       if (media[2] === "clip") return response(200, "CLIP", u.searchParams.get("format") === "wav" ? "audio/wav" : "audio/mpeg");
       return response(200, "FRAME", "image/jpeg");
     }
@@ -182,4 +251,4 @@ function fakeCore(overrides = {}) {
   return core;
 }
 
-module.exports = { fakeCore, ALL_CAPABILITIES, RESULT };
+module.exports = { fakeCore, ALL_CAPABILITIES, KIND_LISTS, RESULT, SOURCE, TAG, cueItem, sourceOf, viewDiff };

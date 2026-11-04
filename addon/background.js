@@ -9,9 +9,12 @@
  *     answers it in JuraCore, and keep the token in storage.local. A token JuraCore no longer
  *     takes (401: revoked, or an "Allow once" that ran out) is dropped and asked for again.
  *  3. Own the settings object in browser.storage.local.
- *  4. One tab at a time: the elected tab's syncs open a session on its video, sync its playhead
- *     and register the session for Anki enrichment; every other tab stands by, its session closed.
- *  5. Mining is JuraCore's: the viewer's own mine is POST /v1/mine. With no Anki to write to, it
+ *  4. One tab at a time: the elected tab's syncs resolve its video to a source, open a session
+ *     on it whose need is the playhead and whose one view is the cues, sync the need and the
+ *     view's cursor, and register the session for Anki enrichment; every other tab stands by,
+ *     its session closed.
+ *  5. Mining is JuraCore's: the viewer's own mine is POST /v1/actions/anki.mine on an item of
+ *     the cue view. With no Anki to write to, it
  *     saves the line's audio and a frame to Downloads instead (saveMine).
  *  6. Word colours: JuraCore reads the Anki deck; the rows of GET /v1/deck are kept here and
  *     handed to the content script as [word, status, pitch] entries. No AnkiConnect call.
@@ -230,16 +233,23 @@ async function coreRequest(method, path, opts = {}) {
 
 // ------------------------------------------------------------------ the contract
 
-// The path pins the major version; /v1/info's `contract` names the minor, and `capabilities` what
-// this daemon has wired. The release version is never compared (api-v1.md, "Versions").
+// The path pins the major version; /v1/info's `contract` names the minor, `capabilities` what
+// this daemon has wired, and four open lists the kinds it has: `source_kinds`, `view_kinds`,
+// `needs` and `actions` (api-v1.md, "Versions"). The release version is never compared.
 const CONTRACT_RE = /^1\.\d+$/;
 const INFO_TTL_MS = 30000;
-// What the subtitles cannot do without. The rest is per feature: a missing one switches that
-// feature off with a line saying so, never the whole extension.
-const SUBTITLE_CAPABILITIES = ["sessions", "sources.youtube"];
+// A requirement is a capability, or a word of one of the open lists, written `<list>:<word>`.
+const KIND_LISTS = { source: "source_kinds", view: "view_kinds", need: "needs", action: "actions" };
+// What the subtitles cannot do without: a YouTube source, a session following a playhead, and a
+// view of cues. The rest is per feature: a missing one switches that feature off with a line
+// saying so, never the whole extension.
+const SUBTITLE_NEEDS = ["sessions", "source:youtube", "need:around", "view:cues"];
 const CAPABILITY_WORDS = {
   sessions: "open sessions",
-  "sources.youtube": "read YouTube videos",
+  "source:youtube": "read YouTube videos",
+  "need:around": "follow a playhead",
+  "view:cues": "give subtitle lines",
+  "action:anki.mine": "mine into Anki",
   transcription: "transcribe (it has no transcription engine)",
   deck: "read the Anki deck",
   "anki.enrichment": "add audio and pictures to Yomitan's cards",
@@ -252,6 +262,8 @@ const CAPABILITY_WORDS = {
 
 let infoCache = null; // {at, info} of the last /v1/info that answered
 
+const words = (list) => (Array.isArray(list) ? list.filter((c) => typeof c === "string") : []);
+
 async function coreInfo(maxAge = INFO_TTL_MS) {
   if (infoCache && Date.now() - infoCache.at < maxAge) return { ok: true, info: infoCache.info };
   const res = await coreRequest("GET", "/v1/info");
@@ -261,8 +273,9 @@ async function coreInfo(maxAge = INFO_TTL_MS) {
     service: raw.service === "juracore" ? "juracore" : null,
     version: typeof raw.version === "string" ? raw.version.slice(0, 40) : null,
     contract: typeof raw.contract === "string" ? raw.contract.slice(0, 20) : null,
-    capabilities: Array.isArray(raw.capabilities) ? raw.capabilities.filter((c) => typeof c === "string") : [],
+    capabilities: words(raw.capabilities),
   };
+  for (const list of Object.values(KIND_LISTS)) info[list] = words(raw[list]);
   infoCache = { at: Date.now(), info };
   forgetStart(); // the core the launch waited for is up
   return { ok: true, info };
@@ -272,8 +285,13 @@ function compatible(info) {
   return !!info && info.service === "juracore" && typeof info.contract === "string" && CONTRACT_RE.test(info.contract);
 }
 
-function capable(info, capability) {
-  return !!info && Array.isArray(info.capabilities) && info.capabilities.includes(capability);
+// Whether this JuraCore has a requirement: a capability, or `<list>:<word>` from an open list.
+function capable(info, requirement) {
+  if (!info) return false;
+  const colon = requirement.indexOf(":");
+  const list = colon > 0 ? KIND_LISTS[requirement.slice(0, colon)] : null;
+  if (list) return Array.isArray(info[list]) && info[list].includes(requirement.slice(colon + 1));
+  return Array.isArray(info.capabilities) && info.capabilities.includes(requirement);
 }
 
 function missingText(missing) {
@@ -635,6 +653,7 @@ async function coreStatus(msg) {
   if (!res.ok) return { reachable: false, error: res.error.message };
   const info = res.info;
   const shown = { version: info.version, contract: info.contract, capabilities: info.capabilities.slice() };
+  for (const list of Object.values(KIND_LISTS)) shown[list] = info[list].slice();
   if (!compatible(info)) {
     await setBadge(true);
     return { reachable: true, compatible: false, info: shown, error: `JuraCore speaks contract ${info.contract || "unknown"}; this Shisu-ko speaks 1.x` };
@@ -649,27 +668,36 @@ async function coreStatus(msg) {
     verified = proof.ok;
     access = await loadAccess(); // a proof refused for an unknown grant dropped the token
   }
-  const missing = [...SUBTITLE_CAPABILITIES, "transcription"].filter((c) => !capable(info, c));
+  const missing = [...SUBTITLE_NEEDS, "transcription"].filter((c) => !capable(info, c));
   return { reachable: true, compatible: true, info: shown, access: publicAccess(access), accessText: accessText(access), verified,
     verifiedText: verified === false ? UNVERIFIED_TEXT : null, missing, missingText: missing.length ? missingText(missing) : null };
 }
 
 // ------------------------------------------------------------------ sessions
 
-// One session per elected tab, on its video and model (POST /v1/sessions). The tab keeps the
-// cursor of the cues it holds and sends it with each sync; a session opened during the call
-// syncs from null, which JuraCore answers with the full set. Sessions outlive an event page in
-// storage.session, so a restarted background goes on with the same one.
+// One session per elected tab, on its video and model (POST /v1/sessions), reading one view: the
+// cues, named CUE_VIEW. The tab keeps the cursor of the last answer of that view it applied and
+// sends it with each sync; JuraCore answers what changed since, or the whole list for any cursor
+// it did not issue last. Sessions outlive an event page in storage.session, so a restarted
+// background goes on with the same one.
 const SESSIONS_KEY = "juracoreSessions";
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{6,20}$/;
 const SESSION_ID_RE = /^s_[0-9a-f]{32}$/;
+const SOURCE_ID_RE = /^src_[0-9a-f]{32}$/;
+// The session's one view. content.js keeps a copy to read the sync's answer
+// (addon/tests/popup-copies.test.js keeps the two equal).
+const CUE_VIEW = "subs";
+// A view's cursor and an item's id are the core's and opaque; only their size and character set
+// are checked before they are sent back.
+const CURSOR_RE = /^[\x21-\x7e]{1,128}$/;
+const ITEM_ID_RE = /^[\x21-\x7e]{1,200}$/;
 // The contract's ModelName (api/openapi.yaml), plus its ban on "..". popup.js keeps a copy for
 // its early hint (addon/tests/popup-copies.test.js keeps the two equal).
 const MODEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}(\/[A-Za-z0-9][A-Za-z0-9._-]{0,95})?$/;
 const MODEL_NAME_HINT = "Not a model name: use one JuraCore lists, such as large-v3, or a Hugging Face repo id such as owner/name";
 const FIELD_NAME_RE = /^[^\x00-\x1f\x7f"{}:<>]{0,64}$/;
 
-const tabSessions = new Map(); // tabId -> {id, videoId, model, anki: the registration sent (JSON) or null}
+const tabSessions = new Map(); // tabId -> {id, videoId, source, model, anki: the registration sent (JSON) or null}
 let sessionsLoaded = null;
 
 function loadSessions() {
@@ -677,7 +705,7 @@ function loadSessions() {
     const stored = await sessionGet(SESSIONS_KEY);
     for (const entry of Array.isArray(stored) ? stored : []) {
       if (entry && Number.isInteger(entry.tab) && SESSION_ID_RE.test(String(entry.id)) && !tabSessions.has(entry.tab)) {
-        tabSessions.set(entry.tab, { id: entry.id, videoId: entry.videoId, model: entry.model, anki: entry.anki || null });
+        tabSessions.set(entry.tab, { id: entry.id, videoId: entry.videoId, source: entry.source, model: entry.model, anki: entry.anki || null });
       }
     }
   })();
@@ -685,7 +713,7 @@ function loadSessions() {
 }
 
 function saveSessions() {
-  return sessionSet(SESSIONS_KEY, [...tabSessions].map(([tab, s]) => ({ tab, id: s.id, videoId: s.videoId, model: s.model, anki: s.anki })));
+  return sessionSet(SESSIONS_KEY, [...tabSessions].map(([tab, s]) => ({ tab, id: s.id, videoId: s.videoId, source: s.source, model: s.model, anki: s.anki })));
 }
 
 // The session's model request: the setting's name exactly, or JuraCore's default for none. null
@@ -696,12 +724,32 @@ function modelRequest(name) {
   return MODEL_NAME_RE.test(value) && !value.includes("..") ? value : null;
 }
 
-async function openSession(tabId, videoId, model) {
-  const res = await authedRequest("POST", "/v1/sessions", { body: { source: `youtube:${videoId}`, model } });
+// The playhead as the session's need: JuraCore works outward from it, ahead first, and a paused
+// player only lowers the urgency of its window.
+function aroundNeed(playhead, paused) {
+  const at = Number(playhead);
+  return { around: Number.isFinite(at) && at > 0 ? at : 0, paused: !!paused };
+}
+
+// A YouTube video as JuraCore's source id (POST /v1/sources). Asked again for every session: a
+// grant reaches only the sources it resolved since the daemon started, and the answer is cheap.
+async function resolveSource(videoId) {
+  const res = await authedRequest("POST", "/v1/sources", { body: { kind: "youtube", id: videoId } });
+  if (!res.ok) return res;
+  const id = res.data && res.data.id;
+  if (!SOURCE_ID_RE.test(String(id))) return { ok: false, error: { code: "internal", message: "JuraCore named the video with an id this Shisu-ko does not read" } };
+  return { ok: true, source: id };
+}
+
+async function openSession(tabId, videoId, model, need) {
+  const resolved = await resolveSource(videoId);
+  if (!resolved.ok) return resolved;
+  const body = { source: resolved.source, model, need, views: { [CUE_VIEW]: { kind: "cues" } } };
+  const res = await authedRequest("POST", "/v1/sessions", { body });
   if (!res.ok) return res;
   const id = res.data && res.data.id;
   if (!SESSION_ID_RE.test(String(id))) return { ok: false, error: { code: "internal", message: "JuraCore opened a session without a usable id" } };
-  const session = { id, videoId, model, anki: null };
+  const session = { id, videoId, source: resolved.source, model, anki: null };
   tabSessions.set(tabId, session);
   await saveSessions();
   return { ok: true, session };
@@ -773,7 +821,7 @@ async function registerEnrichment(session, wanted, gateResult) {
 // lost it), the sync itself, then the enrichment registration. Resolves {ok: true, data: the
 // SyncResponse, opened, ankiError, noEngine} or {ok: false, error, ...}; never rejects.
 async function syncTab(tabId, body) {
-  const g = await gate({ caps: SUBTITLE_CAPABILITIES, scope: "transcribe" });
+  const g = await gate({ caps: SUBTITLE_NEEDS, scope: "transcribe" });
   if (!g.ok) return g;
   const videoId = body && body.video_id;
   if (typeof videoId !== "string" || !VIDEO_ID_RE.test(videoId)) return { ok: false, error: "Not a YouTube video id" };
@@ -785,20 +833,19 @@ async function syncTab(tabId, body) {
     await closeTabSession(tabId);
     session = null;
   }
-  let cursor = Number.isSafeInteger(body.cursor) && body.cursor >= 0 ? body.cursor : null;
+  let cursor = typeof body.cursor === "string" && CURSOR_RE.test(body.cursor) ? body.cursor : null;
   let opened = false;
-  const playhead = Number(body.playhead);
-  const request = () => ({ playhead: Number.isFinite(playhead) && playhead > 0 ? playhead : 0, paused: !!body.paused, cursor });
+  const need = aroundNeed(body.playhead, body.paused);
   let res = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     if (!session) {
-      const open = await openSession(tabId, videoId, model);
+      const open = await openSession(tabId, videoId, model, need);
       if (!open.ok) return syncError(open, true);
       session = open.session;
       cursor = null;
       opened = true;
     }
-    res = await authedRequest("POST", `/v1/sessions/${session.id}/sync`, { body: request() });
+    res = await authedRequest("POST", `/v1/sessions/${session.id}/sync`, { body: { need, views: { [CUE_VIEW]: cursor } } });
     // JuraCore closed the session (idle, a restart): open a new one and sync from scratch, once.
     if (!res.ok && res.status === 404 && attempt === 0) {
       tabSessions.delete(tabId);
@@ -827,9 +874,7 @@ function syncError(res, opening) {
 // ------------------------------------------------------------------ mining
 
 const OPERATION_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
-const SOURCE_ID_RE = /^youtube:[A-Za-z0-9_-]{6,20}$/;
 const TEMPLATE_RE = /^[a-z0-9_-]{1,40}$/;
-const RESULT_ID_RE = /^[A-Za-z0-9_-]{1,40}\.[0-9a-f]{16}$/;
 // JuraCore waits up to 20 s for a final state before it answers 202; the request waits past that.
 const MINE_REQUEST_TIMEOUT_MS = 30000;
 // The answers that mean there is no Anki to mine into, or no mining at all: the line goes to
@@ -837,20 +882,19 @@ const MINE_REQUEST_TIMEOUT_MS = 30000;
 const NO_ANKI_CODES = new Set(["anki_unavailable", "not_implemented"]);
 
 // The content script's mine as JuraCore's MineRequest, rebuilt from the known keys alone, or null
-// for one that is not a mine.
+// for one that is not a mine. The selection is an item of the session's cue view, with the times
+// and text the viewer saw; the view is always CUE_VIEW, the one view this background opens.
 function mineBody(raw) {
   if (!raw || typeof raw !== "object" || !OPERATION_ID_RE.test(String(raw.operation_id))) return null;
   const sel = raw.selection;
-  if (!sel || !SOURCE_ID_RE.test(String(sel.source)) || !Array.isArray(sel.range) || sel.range.length !== 2) return null;
+  if (!sel || typeof sel !== "object" || !SESSION_ID_RE.test(String(sel.session))) return null;
+  if (typeof sel.item !== "string" || !ITEM_ID_RE.test(sel.item) || typeof sel.cursor !== "string" || !CURSOR_RE.test(sel.cursor)) return null;
+  if (!Array.isArray(sel.range) || sel.range.length !== 2) return null;
   const [start, end] = sel.range.map(Number);
   if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < start) return null;
   const text = typeof sel.text === "string" ? sel.text.slice(0, 2000) : "";
   if (!text) return null;
-  const selection = { source: sel.source, range: [start, end], text };
-  const cue = sel.cue;
-  if (cue && RESULT_ID_RE.test(String(cue.result)) && Number.isSafeInteger(cue.id) && cue.id >= 0 && Number.isSafeInteger(cue.revision) && cue.revision >= 0) {
-    selection.cue = { result: cue.result, id: cue.id, revision: cue.revision };
-  }
+  const selection = { session: sel.session, view: CUE_VIEW, item: sel.item, cursor: sel.cursor, range: [start, end], text };
   if (raw.kind === "create") {
     const create = raw.create || {};
     if (!TEMPLATE_RE.test(String(create.template))) return null;
@@ -865,15 +909,15 @@ function mineBody(raw) {
   return { operation_id: raw.operation_id, kind: "attach", selection, attach: target };
 }
 
-// One POST /v1/mine. The content script asks again with the same body while the answer is 202
-// (pending or uncertain): JuraCore keeps one record per operation id, so a repeat never writes
-// twice. {ok: true, status, data: the operation} or {ok: false, code, error, fallback, ...}.
+// One POST /v1/actions/anki.mine. The content script asks again with the same body while the
+// answer is 202 (pending or uncertain): JuraCore keeps one record per operation id, so a repeat
+// never writes twice. {ok: true, status, data: the operation} or {ok: false, code, error, fallback, ...}.
 async function mine(msg) {
   const body = mineBody(msg && msg.body);
   if (!body) return { ok: false, code: "bad_request", error: "Not a mine this Shisu-ko can send" };
-  const g = await gate({ caps: [body.kind === "create" ? "mining.create" : "mining.attach"], scope: "anki.write" });
+  const g = await gate({ caps: ["action:anki.mine", body.kind === "create" ? "mining.create" : "mining.attach"], scope: "anki.write" });
   if (!g.ok) return { ...g, fallback: g.core === "unsupported" || g.core === "scope" };
-  const res = await authedRequest("POST", "/v1/mine", { body, timeout: MINE_REQUEST_TIMEOUT_MS });
+  const res = await authedRequest("POST", "/v1/actions/anki.mine", { body, timeout: MINE_REQUEST_TIMEOUT_MS });
   if (res.ok) return { ok: true, status: res.status, data: res.data };
   const code = res.error.code;
   return {
@@ -932,8 +976,9 @@ function frameBytes(frame) {
 
 // One of JuraCore's media answers as {bytes, mime} or {error}: the clip or the frame of a source,
 // each behind its own capability and the `media` scope.
-async function fetchMedia(g, capability, path, fallbackMime) {
+async function fetchMedia(g, source, capability, path, fallbackMime) {
   if (!g.ok) return { error: g.error };
+  if (!source) return { error: "JuraCore did not name the video" };
   if (!capable(g.info, capability)) return { error: missingText([capability]) };
   if (!hasScope(g.access, "media")) return { error: `JuraCore did not allow Shisu-ko to ${SCOPE_WORDS.media}` };
   const res = await authedRequest("GET", path, { binary: true, timeout: CLIP_TIMEOUT_MS });
@@ -950,8 +995,10 @@ async function saveMine(msg) {
   const settings = await getSettings();
   const pad = Math.max(0, Math.min(2000, Number(settings.clipPaddingMs) || 0)) / 1000;
   const name = `${SAVE_FOLDER}/shisuko_${msg.videoId}_${Math.round(cue.start * 1000)}`;
-  const source = `youtube:${msg.videoId}`;
   const g = await gate({ ask: false });
+  // The clip and the frame are cut from JuraCore's source id, resolved for this video.
+  const resolved = g.ok && hasScope(g.access, "transcribe") ? await resolveSource(msg.videoId) : null;
+  const source = resolved && resolved.ok ? resolved.source : null;
   const saved = [];
   const missing = [];
   // Each file on its own: a refused clip leaves the picture saved, and the toast says both.
@@ -964,12 +1011,12 @@ async function saveMine(msg) {
     }
   }
   const drawn = frameBytes(msg.frame);
-  const picture = drawn ? { bytes: drawn, mime: "image/jpeg" } : await fetchMedia(g, "media.frame", `/v1/sources/${source}/frame?t=${cue.start.toFixed(3)}`, "image/jpeg");
+  const picture = drawn ? { bytes: drawn, mime: "image/jpeg" } : await fetchMedia(g, source, "media.frame", `/v1/sources/${source}/frame?t=${cue.start.toFixed(3)}`, "image/jpeg");
   if (picture.bytes) await save("picture", picture.bytes, "image/jpeg", `${name}.jpg`);
   else missing.push("no picture (the video cannot be drawn)");
   const format = settings.clipFormat === "wav" ? "wav" : "mp3";
   const start = Math.max(0, cue.start - pad);
-  const clip = await fetchMedia(g, "media.clip", `/v1/sources/${source}/clip?start=${start.toFixed(3)}&end=${(cue.end + pad).toFixed(3)}&format=${format}`, format === "wav" ? "audio/wav" : "audio/mpeg");
+  const clip = await fetchMedia(g, source, "media.clip", `/v1/sources/${source}/clip?start=${start.toFixed(3)}&end=${(cue.end + pad).toFixed(3)}&format=${format}`, format === "wav" ? "audio/wav" : "audio/mpeg");
   if (clip.bytes) await save("audio", clip.bytes, clip.mime, `${name}.${clip.mime === "audio/wav" ? "wav" : "mp3"}`);
   else missing.push(`no audio (${clip.error})`);
   if (!saved.length) return { ok: false, error: "Nothing saved: " + missing.join("; ") };
@@ -1128,7 +1175,7 @@ async function listModels() {
     .map((m) => ({
       name: m.name,
       state: MODEL_STATES.has(m.state) ? m.state : "available",
-      pinned: m.pinned === true,
+      held: Number.isSafeInteger(m.held) && m.held > 0 ? m.held : 0,
       progress: Number.isFinite(m.progress) ? Math.max(0, Math.min(1, m.progress)) : null,
       error: m.error && typeof m.error.message === "string" ? m.error.message : null,
     }));
@@ -1317,7 +1364,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       if (before !== null && before !== holder) closeTabSession(before).catch(() => {});
       // Standing by is not an error: the tab keeps its overlay and its status line, and asks
       // again on the next tick, which is what makes taking over immediate.
-      if (holder !== tabId) return Promise.resolve({ ok: true, data: { status: "standby" } });
+      if (holder !== tabId) return Promise.resolve({ ok: true, standby: true });
       return syncTab(tabId, msg.body);
     }
     case "closeSession":

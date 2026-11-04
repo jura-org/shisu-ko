@@ -175,7 +175,7 @@ test("the extension never calls AnkiConnect's sync, holds no alarms and no ankiA
 });
 
 // Mining is JuraCore's: it attaches the audio and the picture to the note Yomitan made, and takes
-// the viewer's own mine as POST /v1/mine. The extension never writes to Anki and has no matcher of
+// the viewer's own mine as POST /v1/actions/anki.mine. The extension never writes to Anki and has no matcher of
 // its own. Its one file save is the no-Anki fallback, saveMine() in
 // background.js, the only user of `downloads`. 0.21.1 stored `mineTarget` and
 // `mineFallbackDownload`; nothing reads them now.

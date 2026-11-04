@@ -34,7 +34,7 @@ const syncMsg = (paused = false) => ({
   body: { video_id: "abcdef1234", playhead: 0, paused, cursor: null, model: "", anki: null },
 });
 
-const status = (answer) => plain(answer).data.status;
+const status = (answer) => (plain(answer).standby ? "standby" : plain(answer).data.status.state);
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 
 const T0 = 1_000_000;
@@ -110,7 +110,7 @@ test("only the first syncing tab reaches JuraCore", async () => {
   assert.equal(status(await dispatch(syncMsg(), 1)), "ready");
   assert.equal(calls.length, 1);
   // The wire format a standby tab sees; content.js and the browser smoke test both read it.
-  assert.deepEqual(plain(await dispatch(syncMsg(), 2)), { ok: true, data: { status: "standby" } });
+  assert.deepEqual(plain(await dispatch(syncMsg(), 2)), { ok: true, standby: true });
   assert.equal(calls.length, 1); // nothing new went out
 });
 

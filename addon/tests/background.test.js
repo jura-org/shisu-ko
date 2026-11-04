@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { loadBackground, makeMemoryStorage } = require("./_loadBackground");
-const { fakeCore, RESULT } = require("./_fakeCore");
+const { fakeCore, RESULT, SOURCE, cueItem, sourceOf } = require("./_fakeCore");
 
 // Results returned from the vm sandbox are plain objects from a *different* realm, so
 // assert.deepEqual's reference-equality check on prototypes rejects them even when every field
@@ -484,13 +484,32 @@ test("a contract this build does not speak, or a JuraCore without sessions, is s
   assert.equal(plain(await bg.dispatch({ type: "coreStatus" })).compatible, false);
   assert.equal(core.of("/v1/clients/request").length, 0, "no access asked of a JuraCore Shisu-ko cannot speak to");
 
+  // A JuraCore of before the kind lists: none of them, and no sessions.
   const bare = fakeCore();
-  bare.info.capabilities = ["clients"];
+  bare.info = { service: "juracore", version: "0.0.1", contract: "1.0", capabilities: ["clients"] };
   const bg2 = loadBackground({ fetch: bare.fetch, storage: authorized(bare) });
   const unsupported = plain(await bg2.dispatch(SYNC(), 1));
   assert.equal(unsupported.core, "unsupported");
-  assert.match(unsupported.error, /JuraCore cannot open sessions or read YouTube videos yet/);
+  assert.match(unsupported.error, /JuraCore cannot open sessions or read YouTube videos or follow a playhead or give subtitle lines yet/);
   assert.equal(bare.of("/v1/sessions").length, 0);
+
+  // Each word the subtitles need is read from /v1/info's lists, not from a version.
+  for (const [list, word, text] of [["source_kinds", "youtube", "read YouTube videos"], ["needs", "around", "follow a playhead"], ["view_kinds", "cues", "give subtitle lines"]]) {
+    const lacking = fakeCore();
+    lacking.info[list] = lacking.info[list].filter((w) => w !== word);
+    const bg3 = loadBackground({ fetch: lacking.fetch, storage: authorized(lacking) });
+    const answer3 = plain(await bg3.dispatch(SYNC(), 1));
+    assert.equal(answer3.core, "unsupported", list);
+    assert.deepEqual(answer3.missing, [`${{ source_kinds: "source", needs: "need", view_kinds: "view" }[list]}:${word}`]);
+    assert.equal(answer3.error, `JuraCore cannot ${text} yet`);
+    assert.equal(lacking.of("/v1/sources").length + lacking.of("/v1/sessions").length, 0);
+  }
+  // A list this build does not know, or a word it has never heard of, changes nothing.
+  const newer = fakeCore();
+  newer.info.view_kinds.push("live");
+  newer.info.later_kinds = ["x"];
+  const bg4 = loadBackground({ fetch: newer.fetch, storage: authorized(newer) });
+  assert.equal(plain(await bg4.dispatch(SYNC(), 1)).ok, true);
 });
 
 test("a JuraCore with sessions but no transcription engine syncs, and says so", async () => {
@@ -516,24 +535,35 @@ test("JuraCore not running is offline, and /v1/info is asked again next time", a
   assert.equal(core.of("/v1/info").length, 3);
 });
 
-test("a sync opens a session on the tab's video, syncs the playhead and cursor, and keeps the session", async () => {
+test("a sync resolves the video to a source, opens a session on it with the playhead as its need and one cue view, and keeps it", async () => {
   const core = fakeCore();
   const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
   const first = plain(await bg.dispatch(SYNC(), 1));
   assert.equal(first.opened, true);
-  assert.equal(first.data.cues.full, true);
-  assert.equal(first.data.cues.add[0].text, "これはテスト字幕です");
-  assert.deepEqual(core.of("/v1/sessions")[0].body, { source: "youtube:abcdef1234", model: "default" });
+  assert.deepEqual(core.of("/v1/sources")[0].body, { kind: "youtube", id: "abcdef1234" });
+  assert.deepEqual(core.of("/v1/sessions")[0].body, { source: SOURCE, model: "default", need: { around: 12.5, paused: false }, views: { subs: { kind: "cues" } } });
   const [sync] = core.of(/\/sync$/);
-  assert.deepEqual(sync.body, { playhead: 12.5, paused: false, cursor: null });
-  const second = plain(await bg.dispatch(SYNC({ cursor: first.data.cues.cursor, paused: true }), 1));
+  assert.deepEqual(sync.body, { need: { around: 12.5, paused: false }, views: { subs: null } });
+  const diff = first.data.views.subs;
+  assert.equal(diff.full, true);
+  assert.equal(diff.add[0].text, "これはテスト字幕です");
+  assert.match(diff.cursor, /^c_/);
+  const second = plain(await bg.dispatch(SYNC({ cursor: diff.cursor, paused: true, playhead: 14 }), 1));
   assert.equal(second.opened, false);
-  assert.equal(second.data.cues.full, false);
-  assert.deepEqual(core.of(/\/sync$/)[1].body, { playhead: 12.5, paused: true, cursor: 1 });
+  assert.deepEqual(second.data.views.subs, { cursor: second.data.views.subs.cursor, full: false, remove: [], add: [] });
+  assert.deepEqual(core.of(/\/sync$/)[1].body, { need: { around: 14, paused: true }, views: { subs: diff.cursor } });
   assert.equal(core.of("/v1/sessions").length, 1, "one session for the video");
-  // A cursor JuraCore did not issue last gets the whole set again (api-v1.md).
-  const stale = plain(await bg.dispatch(SYNC({ cursor: 99 }), 1));
-  assert.equal(stale.data.cues.full, true);
+  // A cursor JuraCore did not issue last gets the whole list again (api-v1.md).
+  const stale = plain(await bg.dispatch(SYNC({ cursor: diff.cursor }), 1));
+  assert.equal(stale.data.views.subs.full, true);
+  // A cursor that is not one never leaves the browser: the sync asks for the whole list.
+  for (const cursor of [7, "", "c 1", "x".repeat(129), { c: 1 }]) {
+    await bg.dispatch(SYNC({ cursor }), 1);
+    assert.equal(core.of(/\/sync$/).at(-1).body.views.subs, null, JSON.stringify(cursor));
+  }
+  // A playhead that is not one is the start.
+  await bg.dispatch(SYNC({ playhead: "x" }), 1);
+  assert.deepEqual(core.of(/\/sync$/).at(-1).body.need, { around: 0, paused: false });
 });
 
 test("another video or another model closes the session and opens a new one, synced from scratch", async () => {
@@ -541,11 +571,12 @@ test("another video or another model closes the session and opens a new one, syn
   const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
   await bg.dispatch(SYNC(), 1);
   const firstId = [...core.sessions.keys()][0];
-  const moved = plain(await bg.dispatch(SYNC({ video_id: "zyxwvu9876", cursor: 1 }), 1));
+  const moved = plain(await bg.dispatch(SYNC({ video_id: "zyxwvu9876", cursor: "c_1" }), 1));
   assert.equal(moved.opened, true);
   assert.equal(core.sessions.has(firstId), false, "the old session is closed");
-  assert.equal(core.of(/\/sync$/).at(-1).body.cursor, null, "a new session syncs from null");
-  const modelled = plain(await bg.dispatch(SYNC({ video_id: "zyxwvu9876", model: " large-v3-turbo ", cursor: 1 }), 1));
+  assert.equal(core.of("/v1/sessions").at(-1).body.source, sourceOf("zyxwvu9876"));
+  assert.equal(core.of(/\/sync$/).at(-1).body.views.subs, null, "a new session syncs from null");
+  const modelled = plain(await bg.dispatch(SYNC({ video_id: "zyxwvu9876", model: " large-v3-turbo ", cursor: "c_1" }), 1));
   assert.equal(modelled.opened, true);
   assert.equal(core.of("/v1/sessions").at(-1).body.model, "large-v3-turbo");
   assert.equal(core.sessions.size, 1);
@@ -556,11 +587,13 @@ test("a session JuraCore closed by itself is opened again once, and the tab gets
   const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
   await bg.dispatch(SYNC(), 1);
   core.sessions.clear(); // idle close, or a daemon restart
-  const answer = plain(await bg.dispatch(SYNC({ cursor: 1 }), 1));
+  core.sources.clear(); // a restart forgets which sources the grant reached
+  const answer = plain(await bg.dispatch(SYNC({ cursor: "c_1" }), 1));
   assert.equal(answer.ok, true);
   assert.equal(answer.opened, true);
-  assert.equal(answer.data.cues.full, true);
+  assert.equal(answer.data.views.subs.full, true);
   assert.equal(core.of("/v1/sessions").length, 2);
+  assert.equal(core.of("/v1/sources").length, 2, "the video is resolved again before the session reopens");
 });
 
 test("a model name the contract refuses never leaves the browser; one JuraCore refuses comes back as the model's error", async () => {
@@ -586,7 +619,7 @@ test("the tab that loses the right, a closed tab and the master switch off each 
   bg.setNow(1000 + bg.sandbox.HOLD_TIMEOUT_MS + 1);
   await bg.dispatch(SYNC({ video_id: "zyxwvu9876" }), 2);
   await settle();
-  assert.deepEqual([...core.sessions.values()].map((s) => s.source), ["youtube:zyxwvu9876"]);
+  assert.deepEqual([...core.sessions.values()].map((s) => s.source), [sourceOf("zyxwvu9876")]);
   bg.closeTab(2);
   await settle();
   await settle();
@@ -613,7 +646,7 @@ test("the sessions outlive the event page: a restarted background syncs the same
   const first = loadBackground({ fetch: core.fetch, storage: authorized(core) });
   await first.dispatch(SYNC(), 1);
   const restarted = loadBackground({ fetch: core.fetch, storage: first.storage, session: first.session });
-  const answer = plain(await restarted.dispatch(SYNC({ cursor: 1 }), 1));
+  const answer = plain(await restarted.dispatch(SYNC({ cursor: "c_1" }), 1));
   assert.equal(answer.opened, false);
   assert.equal(core.of("/v1/sessions").length, 1);
 });
@@ -625,17 +658,17 @@ test("the enrichment registration is sent once per change, stopped when the tab 
   const puts = () => core.calls.filter((c) => c.path.endsWith("/anki") && c.method === "PUT");
   assert.equal(puts().length, 1);
   assert.deepEqual(puts()[0].body, ANKI);
-  await bg.dispatch(SYNC({ anki: ANKI, cursor: 1 }), 1);
+  await bg.dispatch(SYNC({ anki: ANKI, cursor: "c_1" }), 1);
   assert.equal(puts().length, 1, "the sync is the heartbeat; the same registration is not sent again");
-  await bg.dispatch(SYNC({ anki: { ...ANKI, auto: false }, cursor: 2 }), 1);
+  await bg.dispatch(SYNC({ anki: { ...ANKI, auto: false }, cursor: "c_2" }), 1);
   assert.equal(puts().length, 2);
   assert.equal(puts()[1].body.auto, false);
-  await bg.dispatch(SYNC({ anki: null, cursor: 3 }), 1);
+  await bg.dispatch(SYNC({ anki: null, cursor: "c_3" }), 1);
   assert.equal(core.calls.filter((c) => c.path.endsWith("/anki") && c.method === "DELETE").length, 1);
   core.refuseAnki = "fields.picture: not a field name";
-  const refused = plain(await bg.dispatch(SYNC({ anki: ANKI, cursor: 4 }), 1));
+  const refused = plain(await bg.dispatch(SYNC({ anki: ANKI, cursor: "c_4" }), 1));
   assert.equal(refused.ankiError, "fields.picture: not a field name");
-  const again = plain(await bg.dispatch(SYNC({ anki: ANKI, cursor: 5 }), 1));
+  const again = plain(await bg.dispatch(SYNC({ anki: ANKI, cursor: "c_5" }), 1));
   assert.equal(again.ankiError, "fields.picture: not a field name");
   assert.equal(puts().length, 3, "a refused body is not sent every second");
 });
@@ -653,7 +686,7 @@ test("a lapsed registration is sent again", async () => {
     body.enrichment = { active: false, expires_in: 0 };
     return { ...res, text: async () => JSON.stringify(body) };
   };
-  await bg.dispatch(SYNC({ anki: ANKI, cursor: 1 }), 1);
+  await bg.dispatch(SYNC({ anki: ANKI, cursor: "c_1" }), 1);
   assert.equal(core.calls.filter((c) => c.path.endsWith("/anki") && c.method === "PUT").length, 2);
 });
 
@@ -678,26 +711,38 @@ test("no registration without the enrichment capability or the anki.write scope"
 
 // ------------------------------------------------------------------ mining
 
-const MINE = (patch) => ({
+const ITEM = cueItem(1, 0, 3, "これはテスト字幕です").id;
+const MINE = (session, patch) => ({
   type: "mine",
   body: {
     operation_id: "0123456789abcdef0123456789abcdef",
     kind: "attach",
-    selection: { source: "youtube:abcdef1234", range: [61.2, 63.9], text: "領域まで", cue: { result: RESULT, id: 42, revision: 1 } },
+    selection: { session, item: ITEM, cursor: "c_2", range: [0, 3], text: "これはテスト字幕です" },
     attach: { newest: true },
     ...patch,
   },
 });
+const MINE_PATH = "/v1/actions/anki.mine";
 
-test("a mine is POST /v1/mine with the body rebuilt from the contract's keys", async () => {
+// A background with a session open on the test video, as a tab's sync leaves it: the session a
+// mine's selection names.
+async function minedSession(core, storage) {
+  const bg = loadBackground({ fetch: core.fetch, storage: storage || authorized(core) });
+  const synced = plain(await bg.dispatch(SYNC(), 1));
+  return { bg, session: synced.data && synced.data.session };
+}
+
+test("a mine is POST /v1/actions/anki.mine, its selection an item of the cue view, the body rebuilt from the contract's keys", async () => {
   const core = fakeCore();
-  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
-  const res = plain(await bg.dispatch({ ...MINE(), body: { ...MINE().body, extra: 1 } }, 1));
+  const { bg, session } = await minedSession(core);
+  const sent = MINE(session);
+  const res = plain(await bg.dispatch({ ...sent, body: { ...sent.body, extra: 1, selection: { ...sent.body.selection, view: "other", source: "x" } } }, 1));
   assert.equal(res.ok, true);
   assert.equal(res.status, 200);
   assert.equal(res.data.outcome, "attached");
-  const [call] = core.of("/v1/mine");
-  assert.deepEqual(call.body, MINE().body);
+  const [call] = core.of(MINE_PATH);
+  // The view is always the one the session was opened with, whatever the tab said.
+  assert.deepEqual(call.body, { ...sent.body, selection: { session, view: "subs", item: ITEM, cursor: "c_2", range: [0, 3], text: "これはテスト字幕です" } });
   assert.equal(call.auth, TOKEN);
 });
 
@@ -707,55 +752,71 @@ test("a pending mine is passed on as 202; the content script's repeat carries th
       ? { status: 202, body: { operation_id: body.operation_id, kind: "attach", state: "pending", outcome: null, note_id: 9, fields: [], media: [], error: null, repeat: false } }
       : { status: 200, body: { operation_id: body.operation_id, kind: "attach", state: "done", outcome: "attached", note_id: 9, fields: ["Picture"], media: [], error: null, repeat: true } },
   });
-  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
-  assert.equal(plain(await bg.dispatch(MINE(), 1)).status, 202);
-  const done = plain(await bg.dispatch(MINE(), 1));
+  const { bg, session } = await minedSession(core);
+  assert.equal(plain(await bg.dispatch(MINE(session), 1)).status, 202);
+  const done = plain(await bg.dispatch(MINE(session), 1));
   assert.equal(done.data.state, "done");
-  assert.equal(core.operations.get(MINE().body.operation_id), 2, "two asks, one operation");
+  assert.equal(core.operations.get(MINE(session).body.operation_id), 2, "two asks, one operation");
 });
 
-test("a create names its template; a mine with neither a template nor an explicit target is never sent", async () => {
+test("a create names its template; a mine with neither a template nor an explicit target, or no item of a session, is never sent", async () => {
   const core = fakeCore();
-  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
-  await bg.dispatch(MINE({ kind: "create", create: { template: "default", word: "領域" }, attach: undefined }), 1);
-  assert.deepEqual(core.of("/v1/mine")[0].body.create, { template: "default", word: "領域" });
+  const { bg, session } = await minedSession(core);
+  await bg.dispatch(MINE(session, { kind: "create", create: { template: "default", word: "領域" }, attach: undefined }), 1);
+  assert.deepEqual(core.of(MINE_PATH)[0].body.create, { template: "default", word: "領域" });
+  const sel = MINE(session).body.selection;
   for (const bad of [
     { kind: "create", create: { template: "Not A Template" } },
     { attach: {} },
     { attach: { newest: "yes" } },
     { operation_id: "short" },
-    { selection: { source: "youtube:abcdef1234", range: [5, 2], text: "x" } },
-    { selection: { source: "https://example.com", range: [1, 2], text: "x" } },
+    { selection: { ...sel, range: [5, 2] } },
+    { selection: { ...sel, session: "youtube:abcdef1234" } },
+    { selection: { ...sel, item: 42 } },
+    { selection: { ...sel, item: "" } },
+    { selection: { ...sel, cursor: null } },
+    { selection: { ...sel, text: "" } },
   ]) {
-    const res = plain(await bg.dispatch(MINE(bad), 1));
+    const res = plain(await bg.dispatch(MINE(session, bad), 1));
     assert.equal(res.ok, false, JSON.stringify(bad));
     assert.equal(res.code, "bad_request");
   }
-  assert.equal(core.of("/v1/mine").length, 1);
+  assert.equal(core.of(MINE_PATH).length, 1);
 });
 
-test("stale_cue comes back as its code; no Anki, no mining or no anki.write scope mean the Downloads fallback", async () => {
-  const answers = {
-    stale: { status: 409, body: { error: { code: "stale_cue", message: "cue 42 is no longer in its result", details: { result: RESULT, id: 42, revision: 1 } } } },
-    anki: { status: 503, body: { error: { code: "anki_unavailable", message: "AnkiConnect did not answer", retry_after: 5 } } },
-  };
-  for (const [name, answer] of Object.entries(answers)) {
-    const core = fakeCore({ mineAnswer: () => answer });
-    const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
-    const res = plain(await bg.dispatch(MINE(), 1));
-    assert.equal(res.ok, false, name);
-    assert.equal(res.code, answer.body.error.code);
-    assert.equal(res.fallback, name === "anki");
-  }
+test("stale_item comes back as its code; no Anki, no mining or no anki.write scope mean the Downloads fallback", async () => {
+  const anki = { status: 503, body: { error: { code: "anki_unavailable", message: "AnkiConnect did not answer", retry_after: 5 } } };
+  const ankiCore = fakeCore({ mineAnswer: () => anki });
+  const withAnki = await minedSession(ankiCore);
+  const res0 = plain(await withAnki.bg.dispatch(MINE(withAnki.session), 1));
+  assert.equal(res0.code, "anki_unavailable");
+  assert.equal(res0.fallback, true);
+  // The item gone from the view (another model's cues, the creator's subtitles): the fake core
+  // checks it as the daemon does, before any write.
+  const staleCore = fakeCore();
+  const stale = await minedSession(staleCore);
+  staleCore.cues = [cueItem(2, 0, 3, "別の字幕")];
+  const res1 = plain(await stale.bg.dispatch(MINE(stale.session), 1));
+  assert.equal(res1.code, "stale_item");
+  assert.equal(res1.fallback, false);
+  assert.equal(staleCore.operations.size, 0, "nothing written");
+
   const noMining = fakeCore();
   noMining.info.capabilities = noMining.info.capabilities.filter((c) => c !== "mining.attach");
-  const bg = loadBackground({ fetch: noMining.fetch, storage: authorized(noMining) });
-  const res = plain(await bg.dispatch(MINE(), 1));
+  const a = await minedSession(noMining);
+  const res = plain(await a.bg.dispatch(MINE(a.session), 1));
   assert.equal(res.fallback, true);
-  assert.equal(noMining.of("/v1/mine").length, 0, "a capability not advertised is not asked for");
+  assert.equal(noMining.of(MINE_PATH).length, 0, "a capability not advertised is not asked for");
+  const noAction = fakeCore();
+  noAction.info.actions = [];
+  const b = await minedSession(noAction);
+  const res2 = plain(await b.bg.dispatch(MINE(b.session), 1));
+  assert.equal(res2.fallback, true);
+  assert.deepEqual(res2.missing, ["action:anki.mine"]);
+  assert.equal(noAction.of(MINE_PATH).length, 0, "an action /v1/info does not list is not asked for");
   const narrow = fakeCore();
   const bg2 = loadBackground({ fetch: narrow.fetch, storage: authorized(narrow, null, ["transcribe", "media"]) });
-  const scoped = plain(await bg2.dispatch(MINE(), 1));
+  const scoped = plain(await bg2.dispatch(MINE(`s_${"1".repeat(32)}`), 1));
   assert.equal(scoped.core, "scope");
   assert.equal(scoped.fallback, true);
   assert.match(scoped.error, /did not allow Shisu-ko to mine into Anki/);
@@ -766,7 +827,7 @@ test("a mine waits past JuraCore's own 20 s before it calls the request timed ou
   const core = fakeCore();
   const setTimeout = (fn, ms) => { delays.push(ms); return 0; };
   const bg = loadBackground({ fetch: core.fetch, storage: authorized(core), setTimeout });
-  await bg.dispatch(MINE(), 1);
+  await bg.dispatch(MINE(`s_${"1".repeat(32)}`), 1);
   assert.ok(delays.includes(30000), `delays ${delays}`);
 });
 
@@ -775,17 +836,17 @@ test("a mine waits past JuraCore's own 20 s before it calls the request timed ou
 test("the model list is JuraCore's registry, each name checked against the contract's rule", async () => {
   const core = fakeCore({
     models: { default: "large-v3", models: [
-      { name: "large-v3", state: "loaded", pinned: true, progress: null, error: null },
-      { name: "kotoba-tech/kotoba-whisper-v2.0-faster", state: "downloading", pinned: false, progress: 0.25, error: null },
+      { name: "large-v3", state: "loaded", held: 2, progress: null, error: null, downloaded: true },
+      { name: "kotoba-tech/kotoba-whisper-v2.0-faster", state: "downloading", held: 0, progress: 0.25, error: null, downloaded: false },
       { name: "../evil", state: "loaded" }, { name: "a b" }, { name: 7 },
-      { name: "broken", state: "failed", progress: null, error: { code: "internal", message: "no such repo" } },
+      { name: "broken", state: "failed", held: -1, progress: null, error: { code: "internal", message: "no such repo" } },
     ] },
   });
   const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
   assert.deepEqual(plain(await bg.dispatch({ type: "models" })), { ok: true, default: "large-v3", models: [
-    { name: "large-v3", state: "loaded", pinned: true, progress: null, error: null },
-    { name: "kotoba-tech/kotoba-whisper-v2.0-faster", state: "downloading", pinned: false, progress: 0.25, error: null },
-    { name: "broken", state: "failed", pinned: false, progress: null, error: "no such repo" },
+    { name: "large-v3", state: "loaded", held: 2, progress: null, error: null },
+    { name: "kotoba-tech/kotoba-whisper-v2.0-faster", state: "downloading", held: 0, progress: 0.25, error: null },
+    { name: "broken", state: "failed", held: 0, progress: null, error: "no such repo" },
   ] });
   const old = fakeCore();
   old.info.capabilities = old.info.capabilities.filter((c) => c !== "models");
@@ -805,8 +866,10 @@ test("saveMine saves the line's frame and JuraCore's clip to Downloads through o
   const bg = loadBackground({ fetch: core.fetch, storage: authorized(core, { clipPaddingMs: 200, clipFormat: "mp3" }) });
   const res = await bg.dispatch({ type: "saveMine", videoId: "abcdef1234", cue: CUE, frame: FRAME });
   assert.deepEqual(plain(res), { ok: true, message: "No Anki to mine into: saved the picture and the audio to Downloads/shisu-ko-mining" });
-  // The clip is the cue with the padding around it, from JuraCore's source, with the token.
-  assert.deepEqual(media(core).map((c) => [c.path, c.query, c.auth]), [["/v1/sources/youtube:abcdef1234/clip", { start: "12.300", end: "15.200", format: "mp3" }, TOKEN]]);
+  // The clip is the cue with the padding around it, from JuraCore's source for the video (resolved
+  // first), with the token.
+  assert.deepEqual(core.of("/v1/sources")[0].body, { kind: "youtube", id: "abcdef1234" });
+  assert.deepEqual(media(core).map((c) => [c.path, c.query, c.auth]), [[`/v1/sources/${SOURCE}/clip`, { start: "12.300", end: "15.200", format: "mp3" }, TOKEN]]);
   assert.deepEqual(plain(bg.downloads.map((d) => d.filename)), ["shisu-ko-mining/shisuko_abcdef1234_12500.jpg", "shisu-ko-mining/shisuko_abcdef1234_12500.mp3"]);
   for (const d of bg.downloads) {
     assert.match(d.url, /^blob:test\//, "never a data: URL on Firefox");
@@ -1013,7 +1076,7 @@ test("the token goes out only after the server proved itself, once per connectio
   const core = fakeCore();
   const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
   assert.equal(plain(await bg.dispatch(SYNC(), 1)).ok, true);
-  await bg.dispatch(SYNC({ cursor: 1 }), 1);
+  await bg.dispatch(SYNC({ cursor: "c_1" }), 1);
   await bg.dispatch({ type: "models" });
   const [proof] = proofCalls(core);
   assert.equal(proofCalls(core).length, 1, "one proof, not one per call");
@@ -1055,18 +1118,18 @@ test("after a failed connect the server proves itself again, so a restarted (or 
   await bg.dispatch(SYNC(), 1);
   assert.equal(proofCalls(core).length, 1);
   core.online = false; // the daemon stops
-  assert.equal(plain(await bg.dispatch(SYNC({ cursor: 1 }), 1)).offline, true);
+  assert.equal(plain(await bg.dispatch(SYNC({ cursor: "c_1" }), 1)).offline, true);
   core.online = true; // and comes back
-  assert.equal(plain(await bg.dispatch(SYNC({ cursor: 1 }), 1)).ok, true);
+  assert.equal(plain(await bg.dispatch(SYNC({ cursor: "c_1" }), 1)).ok, true);
   assert.equal(proofCalls(core).length, 2);
   assert.notEqual(proofCalls(core)[0].query.nonce, proofCalls(core)[1].query.nonce, "a fresh nonce each time");
   // A squatter in the daemon's place after the next stop gets nothing.
   core.online = false;
-  await bg.dispatch(SYNC({ cursor: 2 }), 1);
+  await bg.dispatch(SYNC({ cursor: "c_2" }), 1);
   core.online = true;
   core.squat = true;
   const before = tokenBearing(core).length;
-  assert.equal(plain(await bg.dispatch(SYNC({ cursor: 2 }), 1)).core, "unverified");
+  assert.equal(plain(await bg.dispatch(SYNC({ cursor: "c_2" }), 1)).core, "unverified");
   assert.equal(tokenBearing(core).length, before);
 });
 

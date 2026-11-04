@@ -48,6 +48,9 @@
   const MINE_RETRY_MS = 1500;
   // A JuraCore card template id (CreateOptions.template in api/openapi.yaml).
   const TEMPLATE_RE = /^[a-z0-9_-]{1,40}$/;
+  // The session's view of cues, as background.js names it when it opens the session
+  // (addon/tests/popup-copies.test.js keeps the two equal).
+  const CUE_VIEW = "subs";
   // JuraCore's codes for "no Anki to mine into" and "no mining here": the line goes to Downloads.
   const NO_ANKI = new Set(["anki_unavailable", "not_implemented"]);
   // The deck index behind the word colours is asked for this often. The background answers from
@@ -147,17 +150,17 @@
     transcriptEl: null,
     transcriptList: null,
     cues: [],
-    // A cue's `id` here is this page's own number for it, never reused: JuraCore names a cue by its
-    // result and the id within that result (`result`, `rid`), and one session can mix results.
+    // A cue's `id` here is this page's own number for it, never reused: JuraCore names a cue by
+    // its item id in the view (`key`), an opaque string, and one session can mix results.
     cueById: new Map(), // local id -> cue, so no hot path scans the cue array
-    cueKeys: new Map(), // "result#rid" -> local id
+    cueKeys: new Map(), // item id -> local id
     nextCueId: 1,
     // Counts the times the cues and the cursor started over; a sync answer from before the last
     // one was asked with a cursor that means nothing now, however the video id compares.
     cueGeneration: 0,
-    // `cues.cursor` of the last answer applied, null for none: JuraCore answers what changed since.
+    // The cue view's cursor of the last answer applied, null for none: JuraCore answers what
+    // changed since, or everything for a cursor it did not issue last.
     cursor: null,
-    results: {}, // result id -> its cue revision, from the last answer (a mine's selection names it)
     covered: [],
     duration: 0,
     serverStatus: "idle",
@@ -1112,7 +1115,6 @@
     const left = state.videoId;
     state.videoId = id;
     dropCues();
-    state.results = {};
     state.duration = 0;
     state.serverStatus = id ? "connecting" : "idle";
     state.serverError = null;
@@ -1272,7 +1274,7 @@
     // browser. So nothing is written down here -- not the cues, not the cursor, not the covered
     // ranges, and least of all "JuraCore is reachable". A standby tab that recorded that would
     // be unable to tell waiting for its turn from a JuraCore that is not running.
-    if (result && result.ok && result.data && result.data.status === "standby") {
+    if (result && result.ok && result.standby === true) {
       state.standby = true;
       updateStatus();
       return;
@@ -1328,18 +1330,19 @@
     // the new name goes right after.
     if (!modelChanged) takeNotices(data.notices, modelForSync(s));
     if (typeof data.session === "string") state.serverSession = data.session;
-    state.serverStatus = typeof data.status === "string" ? data.status : "unknown";
-    state.serverError = data.error && typeof data.error === "object" ? errorText(data.error.message) : null;
+    // An unknown state reads as "not ready" (api-v1.md, "Versions"): shouldSync keeps asking.
+    const status = data.status && typeof data.status === "object" ? data.status : {};
+    state.serverStatus = typeof status.state === "string" ? status.state : "unknown";
+    state.serverError = status.error && typeof status.error === "object" ? errorText(status.error.message) : null;
     // JuraCore gave up on this video's language and stopped transcribing.
     state.languagePaused = !!(data.language && data.language.paused === true);
     state.heard = data.language && typeof data.language.heard === "string" ? data.language.heard : null;
     const source = data.source && typeof data.source === "object" ? data.source : {};
     if (typeof source.live === "boolean") state.serverLive = source.live;
     if (Number.isFinite(source.duration)) state.duration = source.duration;
-    takeResults(data.results);
-    applyCues(data.cues);
+    const diff = data.views && typeof data.views === "object" ? data.views[CUE_VIEW] : null;
+    applyCues(diff);
     if (Array.isArray(data.coverage)) state.covered = coveredSpans(data.coverage);
-    if (data.cues && Number.isSafeInteger(data.cues.cursor)) state.cursor = data.cues.cursor;
     updateStatus();
     render();
     if (modelChanged) sync(); // after this answer is applied, so the new request carries the right cursor
@@ -1358,36 +1361,20 @@
     }
   }
 
-  // Each result's cue revision: a mine's selection says which set it was made from.
-  function takeResults(results) {
-    if (!results || typeof results !== "object") return;
-    const next = {};
-    for (const [id, info] of Object.entries(results)) {
-      if (info && Number.isSafeInteger(info.revision)) next[id] = info.revision;
-    }
-    state.results = next;
-  }
-
-  const cueKey = (result, rid) => `${result}#${rid}`;
-
-  // A sync's `cues`, applied to what this tab holds: everything anew for a full set, else the
-  // results whose revision moved dropped, the cues a more preferred result now covers removed,
-  // and the new ones added.
-  function applyCues(set) {
-    if (!set || typeof set !== "object") return;
-    if (set.full) {
-      // dropCues() moves the generation and clears the cursor; neither matters inside this answer,
-      // whose cursor is taken right after.
-      dropCues();
+  // The view's diff (ViewDiff in api/openapi.yaml), applied to what this tab holds: with `full`,
+  // everything goes and `add` is the list; otherwise the ids in `remove` go, then `add` comes in
+  // (an item whose content changed is in both). Its cursor is the one the next sync sends. A diff
+  // that is not one changes nothing and keeps the cursor, so the next answer is against what is held.
+  function applyCues(diff) {
+    if (!diff || typeof diff !== "object" || typeof diff.cursor !== "string" || !diff.cursor) return;
+    if (diff.full) {
+      dropCues(); // moves the generation and clears the cursor; the cursor is taken below
     } else {
-      const drop = new Set((Array.isArray(set.drop_results) ? set.drop_results : []).filter((id) => typeof id === "string"));
-      const remove = new Set();
-      for (const ref of Array.isArray(set.remove) ? set.remove : []) {
-        if (ref && typeof ref.result === "string" && Number.isSafeInteger(ref.id)) remove.add(cueKey(ref.result, ref.id));
-      }
-      if (drop.size || remove.size) removeCues((cue) => drop.has(cue.result) || remove.has(cueKey(cue.result, cue.rid)));
+      const remove = new Set((Array.isArray(diff.remove) ? diff.remove : []).filter((id) => typeof id === "string"));
+      if (remove.size) removeCues((cue) => remove.has(cue.key));
     }
-    if (Array.isArray(set.add) && set.add.length) mergeCues(set.add);
+    if (Array.isArray(diff.add) && diff.add.length) mergeCues(diff.add, diff.cursor);
+    state.cursor = diff.cursor;
   }
 
   // Take the cues `gone` says out of everything that holds them; the transcript is drawn anew.
@@ -1401,7 +1388,7 @@
       }
       removed = true;
       state.cueById.delete(cue.id);
-      state.cueKeys.delete(cueKey(cue.result, cue.rid));
+      state.cueKeys.delete(cue.key);
       if (state.activeCueId === cue.id) setSubtitle(null);
     }
     if (!removed) return;
@@ -1412,29 +1399,36 @@
     renderTranscript();
   }
 
-  function mergeCues(incoming) {
+  // `cursor` is the answer the cues came in, which a mine of one names.
+  function mergeCues(incoming, cursor = null) {
+    // An id already held comes again only with other content: the old line makes way for it.
+    const replaced = new Set();
+    for (const raw of incoming) {
+      if (raw && typeof raw.id === "string" && state.cueKeys.has(raw.id)) replaced.add(raw.id);
+    }
+    if (replaced.size) removeCues((cue) => replaced.has(cue.key));
     const before = state.cues.length;
     let lastStart = before ? state.cues[before - 1].start : -Infinity;
     let inOrder = true;
     let added = false;
     for (const raw of incoming) {
-      if (!raw || typeof raw.text !== "string" || typeof raw.result !== "string" || !raw.result) continue;
-      const rid = Number(raw.id);
+      if (!raw || typeof raw.text !== "string" || typeof raw.id !== "string" || !raw.id) continue;
       // JuraCore's cue is exactly what a mined card gets: one cue, never a segment around it.
       const cue = {
         id: 0,
-        result: raw.result,
-        rid,
+        key: raw.id,
+        result: typeof raw.result === "string" ? raw.result : "",
+        cursor,
         start: Number(raw.start) || 0,
         end: Number(raw.end) || 0,
         text: raw.text.trim(),
       };
       // JSON.parse turns 1e999 into Infinity: a cue that never ends, or a seek target the video
       // element throws on. Nothing JuraCore has a reason to send, so it is dropped like a bad id.
-      if (!cue.text || !Number.isSafeInteger(rid) || rid < 0 || state.cueKeys.has(cueKey(cue.result, rid))) continue;
+      if (!cue.text || state.cueKeys.has(cue.key)) continue;
       if (!Number.isFinite(cue.start) || !Number.isFinite(cue.end) || cue.end < cue.start) continue;
       cue.id = state.nextCueId++;
-      state.cueKeys.set(cueKey(cue.result, rid), cue.id);
+      state.cueKeys.set(cue.key, cue.id);
       state.cueById.set(cue.id, cue);
       if (cue.start <= lastStart) inOrder = false;
       lastStart = cue.start;
@@ -2497,15 +2491,14 @@
   }
 
   // The request a mine of `cue` sends (MineRequest in api/openapi.yaml), or {error}. The selection
-  // is what the viewer saw (the line's text and times) and which cue of which result it was, at the
-  // revision this tab holds: JuraCore refuses a cue its result no longer has before writing
-  // anything. With a card template set in the popup, the mine creates a card from it, the word
-  // selected in the line (if any) as its word; without, it fills the newest card, explicitly.
-  // Pure but for the operation id.
+  // is the cue's item in the session's view, with the line's text and times as the viewer saw
+  // them: JuraCore refuses an item its view no longer holds before writing anything. With a card
+  // template set in the popup, the mine creates a card from it, the word selected in the line (if
+  // any) as its word; without, it fills the newest card, explicitly. The background adds the
+  // view's name. Pure but for the operation id.
   function mineRequest(cue, s) {
-    const selection = { source: `youtube:${state.videoId}`, range: [cue.start, cue.end], text: cue.text };
-    const revision = state.results[cue.result];
-    if (Number.isSafeInteger(revision)) selection.cue = { result: cue.result, id: cue.rid, revision };
+    if (!state.serverSession || !cue.cursor) return { error: "Nothing to mine yet: JuraCore has not answered for this video" };
+    const selection = { session: state.serverSession, item: cue.key, cursor: cue.cursor, range: [cue.start, cue.end], text: cue.text };
     const template = String(s.mineTemplate || "").trim();
     const operation_id = newOperationId();
     if (!template) return { operation_id, kind: "attach", selection, attach: { newest: true } };
@@ -2539,7 +2532,7 @@
     }
   }
 
-  // The viewer's own mine: one JuraCore operation (POST /v1/mine), asked again with the same body
+  // The viewer's own mine: one JuraCore operation (POST /v1/actions/anki.mine), asked again with the same body
   // while JuraCore answers that it is pending or uncertain (pumpMine). The frame is taken now,
   // while the video still shows the line, for the case JuraCore has no Anki to mine into.
   function mineCue(cue) {
@@ -2628,9 +2621,9 @@
     state.mining = null;
     if (res && res.fallback) {
       saveMine(m);
-    } else if (res && res.code === "stale_cue") {
-      // The line is no longer in its result (a model switch, the creator's subtitles applied):
-      // nothing was written, and the next sync fetches the whole set again.
+    } else if (res && res.code === "stale_item") {
+      // The line is no longer in the view (a model switch, the creator's subtitles applied):
+      // nothing was written, and the next sync fetches the whole list again.
       state.cursor = null;
       showToast("Nothing mined: the subtitles changed. Mine the line again once it is back", "warn", 6000);
     } else {

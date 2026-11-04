@@ -48,7 +48,7 @@ const SHISUKO_DEFAULT_SETTINGS = Object.freeze({
   // (PUT /v1/sessions/{id}/anki).
   autoMine: true,
   // A JuraCore card template ("default", say): with one, Alt+Shift+M and a line's button create a
-  // card from it (POST /v1/mine, kind create). Empty, they fill the newest card (kind attach,
+  // card from it (POST /v1/actions/anki.mine, kind create). Empty, they fill the newest card (kind attach,
   // newest), which is what Yomitan just made. There is no built-in template.
   mineTemplate: "",
   ankiImageField: "Picture",

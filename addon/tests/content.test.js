@@ -22,15 +22,25 @@ const plain = (value) => JSON.parse(JSON.stringify(value));
 const NOW = 1_000_000;
 
 // The result every test cue belongs to, as JuraCore names a result.
-const R = "youtube_abcdef1234.0123456789abcdef";
-// Cues as a sync's `add` carries them: a bare literal gets the test result.
-const withResult = (list) => list.map((c) => (c && typeof c === "object" && !("result" in c) ? { result: R, ...c } : c));
-function merge(api, list) {
-  api.mergeCues(withResult(list));
+const R = "src_0123456789abcdef0123456789abcdef.0123456789abcdef";
+// A cue item's id as a cues view composes it: the 16 hex of its result's id, a colon, the cue's id
+// there. The extension never parses it.
+const itemId = (n, result = R) => `${result.slice(-16)}:${n}`;
+// Cues as a view's `add` carries them: a bare literal gets the test result, and a numeric id
+// becomes that cue's item id.
+const withResult = (list) => list.map((c) => {
+  if (!c || typeof c !== "object") return c;
+  const result = "result" in c ? c.result : R;
+  return { ...c, result, ...(typeof c.id === "number" ? { id: itemId(c.id, result) } : {}) };
+});
+function merge(api, list, cursor = "c_1") {
+  api.mergeCues(withResult(list), cursor);
 }
-// The cue JuraCore calls `rid` within R, or null; the page's own ids are its business.
+// The cue number an item id of the test results ends in: what the tests call a cue's `rid`.
+const ridOf = (cue) => (cue ? Number(cue.key.slice(cue.key.indexOf(":") + 1)) : null);
+// The cue whose item id is cue `rid` of `result`, or null; the page's own ids are its business.
 function byRid(api, rid, result = R) {
-  return api.state.cues.find((c) => c.rid === Number(rid) && c.result === result) || null;
+  return api.state.cues.find((c) => c.key === itemId(rid, result)) || null;
 }
 // The transcript line of that cue.
 function lineOf(api, rid) {
@@ -126,7 +136,7 @@ test("mergeCues indexes cues by id, ignores repeats and keeps them in order", ()
     { id: 1, start: 1, end: 2, text: "に" }, // already known
     { id: 2, start: 2, end: 3, text: "さん" },
   ]);
-  assert.deepEqual(plain(api.state.cues.map((c) => c.rid)), [0, 1, 2]);
+  assert.deepEqual(plain(api.state.cues.map(ridOf)), [0, 1, 2]);
   assert.equal(byRid(api, 2).text, "さん");
   assert.equal(byRid(api, 0).text, "いち"); // id 0 is a real cue, not "no cue"
   assert.equal(byRid(api, 99), null);
@@ -143,7 +153,7 @@ test("mergeCues drops a cue whose times are not finite, or run backwards", () =>
   const { api } = loadContent();
   // JSON.parse turns 1e999 into Infinity; only a broken or hostile server sends it.
   merge(api, JSON.parse('[{"id":0,"start":0,"end":1e999,"text":"ends never"},{"id":1,"start":1e999,"end":1e999,"text":"seeks nowhere"},{"id":2,"start":-1e999,"end":2,"text":"before time"},{"id":3,"start":5,"end":4,"text":"backwards"},{"id":4,"start":5,"end":6,"text":"fine"},{"id":5,"start":7,"end":7,"text":"empty span"}]'));
-  assert.deepEqual(plain(api.state.cues.map((c) => c.rid)), [4, 5]);
+  assert.deepEqual(plain(api.state.cues.map(ridOf)), [4, 5]);
   assert.equal(api.findActiveCue(1e6), null);
   assert.equal(api.jumpTarget(api.state.cues, 6, 1), 6.85);
 });
@@ -154,10 +164,10 @@ test("findActiveCue picks the cue at the playhead and lingers past the last one"
     { id: 0, start: 0, end: 2, text: "いち" },
     { id: 1, start: 5, end: 7, text: "に" },
   ]);
-  assert.equal(api.findActiveCue(1).rid, 0);
-  assert.equal(api.findActiveCue(6).rid, 1);
+  assert.equal(ridOf(api.findActiveCue(1)), 0);
+  assert.equal(ridOf(api.findActiveCue(6)), 1);
   assert.equal(api.findActiveCue(4), null); // the blank between them is long enough to be a blank
-  assert.equal(api.findActiveCue(7.2).rid, 1); // lingerSeconds keeps the last cue up for a moment
+  assert.equal(ridOf(api.findActiveCue(7.2)), 1); // lingerSeconds keeps the last cue up for a moment
   assert.equal(api.findActiveCue(9), null);
 });
 
@@ -372,15 +382,17 @@ test("modelForSync sends the trimmed model name and nothing for the server defau
   assert.equal(api.modelForSync(null), "");
 });
 
-// A v1 SyncResponse (api/openapi.yaml), every field at a quiet default: `cues` is the cue set's
-// `add`, `full`, `cursor`, `drop` and `remove` the rest of it; anything else goes on the answer.
+// A v1 SyncResponse (api/openapi.yaml), every field at a quiet default: `cues` is the cue view's
+// `add`, `full`, `cursor` and `remove` the rest of its diff (`remove` as cue numbers of R, or item
+// ids); `status` the session's state, `error` its error; anything else goes on the answer.
 function v1(patch = {}) {
-  const { cues, full = false, cursor = 1, drop = [], remove = [], ...rest } = patch;
+  const { cues, full = false, cursor = 1, remove = [], status = "ready", error = null, ...rest } = patch;
   return {
-    session: `s_${"1".repeat(32)}`, status: "ready", error: null, source: { title: null, duration: 3600, live: false },
+    session: `s_${"1".repeat(32)}`, status: { state: status, error }, progress: { covered: 0, total: null }, need: { around: 0 }, priority: "now",
+    source: { title: null, duration: 3600, live: false },
     language: { heard: null, paused: false }, busy: false, results: { [R]: { model: "large-v3", weights: "w1", revision: 1, language: "ja" } },
-    cues: { cursor, full, drop_results: drop, remove, add: withResult(cues || []) },
     coverage: [], failed: [], speech: [], notices: [],
+    views: { subs: { cursor: `c_${cursor}`, full, remove: remove.map((r) => (typeof r === "number" ? itemId(r) : r)), add: withResult(cues || []) } },
     ...rest,
   };
 }
@@ -479,17 +491,17 @@ test("sync sends the cursor of the last answer applied, and a full set replaces 
   await api.sync();
   assert.equal(bodies[0].cursor, null);
   assert.equal(byRid(api, 0).text, "旧一");
-  assert.equal(api.state.cursor, 3);
+  assert.equal(api.state.cursor, "c_3");
   api.state.activeCueId = byRid(api, 2).id;
 
   await api.sync();
-  assert.equal(bodies[1].cursor, 3);
+  assert.equal(bodies[1].cursor, "c_3");
   assert.deepEqual(plain(api.state.cues.map((c) => c.text)), ["旧一", "旧二", "旧三", "旧四"]);
-  assert.equal(api.state.cursor, 4);
+  assert.equal(api.state.cursor, "c_4");
   const oldIds = api.state.cues.map((c) => c.id);
 
   await api.sync();
-  assert.equal(bodies[2].cursor, 4);
+  assert.equal(bodies[2].cursor, "c_4");
   assert.deepEqual(plain(api.state.cues.map((c) => c.text)), ["新一", "新二"]);
   assert.equal(api.state.cueById.size, 2);
   assert.equal(api.state.activeCueId, null);
@@ -497,31 +509,54 @@ test("sync sends the cursor of the last answer applied, and a full set replaces 
   for (const c of api.state.cues) assert.ok(!oldIds.includes(c.id));
   assert.equal(api.findActiveCue(0.5).text, "新一");
   assert.deepEqual(plain(api.state.covered), [[0, 20]]);
-  assert.equal(api.state.cursor, 1);
+  assert.equal(api.state.cursor, "c_1");
 });
 
-test("a diff drops the results whose revision moved and removes the cues another result covers", async () => {
+test("a diff removes the ids it names, then adds; a changed line comes back under its id; two results' cues are told apart", async () => {
   const { api, sandbox } = loadContent();
   await settled();
-  const B = "youtube_abcdef1234.fedcba9876543210";
+  const B = "src_0123456789abcdef0123456789abcdef.fedcba9876543210";
   serverAnswering(sandbox, [
     v1({ full: true, cursor: 1, cues: [cue(0, "一"), cue(1, "二"), cue(2, "三"), { result: B, id: 0, start: 20, end: 21, text: "別" }] }),
-    v1({ cursor: 2, remove: [{ result: R, id: 1 }] }),
-    v1({ cursor: 3, drop: [R], cues: [{ result: B, id: 1, start: 0, end: 1, text: "改" }] }),
+    v1({ cursor: 2, remove: [1] }),
+    // An item whose content changed is removed and added again under the same id.
+    v1({ cursor: 3, remove: [0, 2], cues: [{ ...cue(0, "改"), end: 1 }, { result: B, id: 1, start: 4, end: 5, text: "新" }] }),
+    // An id this tab does not hold, in `remove`, is nothing to do.
+    v1({ cursor: 4, remove: ["ffffffffffffffff:9", 7] }),
   ]);
   api.state.videoId = "abcdef1234";
   api.state.video = { currentTime: 0.5, paused: true };
   await api.sync();
   assert.equal(api.state.cues.length, 4);
-  // The same id in two results is two cues.
+  // The same cue number in two results is two cues.
   assert.equal(byRid(api, 0).text, "一");
   assert.equal(byRid(api, 0, B).text, "別");
   await api.sync();
   assert.deepEqual(plain(api.state.cues.map((c) => c.text)), ["一", "三", "別"]);
+  const before = byRid(api, 0).id;
   await api.sync();
-  assert.deepEqual(plain(api.state.cues.map((c) => c.text)), ["改", "別"]);
+  assert.deepEqual(plain(api.state.cues.map((c) => c.text)), ["改", "新", "別"]);
+  assert.notEqual(byRid(api, 0).id, before, "a changed line is a new line on the page");
+  assert.equal(byRid(api, 0).end, 1);
+  await api.sync();
+  assert.equal(api.state.cueKeys.size, 3);
+  assert.equal(api.state.cursor, "c_4");
+});
+
+test("a cue that arrives under an id already held replaces it, and a diff that is not one changes nothing", () => {
+  const { api } = loadContent();
+  api.applyCues({ cursor: "c_1", full: true, remove: [], add: withResult([cue(0, "一"), cue(1, "二")]) });
+  api.applyCues({ cursor: "c_2", full: false, remove: [], add: withResult([{ ...cue(1, "二改") }]) });
+  assert.deepEqual(plain(api.state.cues.map((c) => c.text)), ["一", "二改"]);
   assert.equal(api.state.cueKeys.size, 2);
-  assert.equal(api.state.cursor, 3);
+  for (const bad of [null, "x", { full: true, add: [] }, { cursor: 5, full: true, add: [] }, { cursor: "", full: true }]) {
+    api.applyCues(bad);
+    assert.equal(api.state.cues.length, 2, JSON.stringify(bad));
+    assert.equal(api.state.cursor, "c_2");
+  }
+  // Each cue keeps the cursor of the answer it came in: a mine of it names that answer.
+  assert.equal(byRid(api, 0).cursor, "c_1");
+  assert.equal(byRid(api, 1).cursor, "c_2");
 });
 
 test("coveredSpans joins spans that touch, whichever result serves them, and drops what is no span", () => {
@@ -585,10 +620,10 @@ test("a model changed while a request is out: that answer's verdict is left out 
   release();
   await first;
   assert.equal(api.state.modelError, null); // the old name's verdict, not put back
-  assert.equal(api.state.cursor, 3); // the rest of the answer still counts
+  assert.equal(api.state.cursor, "c_3"); // the rest of the answer still counts
   assert.equal(bodies.length, 2); // and the new name went out right after it
   assert.equal(bodies[1].model, "large-v3");
-  assert.equal(bodies[1].cursor, 3);
+  assert.equal(bodies[1].cursor, "c_3");
   await settled();
   assert.equal(api.state.modelError, "cannot load large-v3");
   assert.equal(bodies.length, 2);
@@ -2571,7 +2606,7 @@ test("a standby answer teaches the tab nothing about the server", async () => {
   await settled();
   const bodies = serverAnswering(sandbox, [
     v1({ full: true, cursor: 2, cues: [cue(0, "一"), cue(1, "二")], coverage: [span(0, 30)], source: { title: null, duration: 1200, live: false } }),
-    { ok: true, data: { status: "standby" } }, // the background refused this tab: it never left the browser
+    { ok: true, standby: true }, // the background refused this tab: it never left the browser
     v1({ cursor: 3, cues: [cue(2, "三")], coverage: [span(0, 45)], source: { title: null, duration: 1200, live: false } }),
   ]);
   api.state.videoId = "abcdef1234";
@@ -2588,7 +2623,7 @@ test("a standby answer teaches the tab nothing about the server", async () => {
     session: api.state.serverSession,
     status: api.state.serverStatus,
   };
-  assert.equal(before.cursor, 2);
+  assert.equal(before.cursor, "c_2");
 
   await api.sync();
   assert.equal(api.state.standby, true);
@@ -2609,10 +2644,10 @@ test("a standby answer teaches the tab nothing about the server", async () => {
   assert.equal(api.shouldSync(Object.assign({}, st, { paused: false }), NOW + 1000), true);
 
   await api.sync();
-  assert.equal(bodies[2].cursor, 2, "the tab asks on from where it was, not from the start");
+  assert.equal(bodies[2].cursor, "c_2", "the tab asks on from where it was, not from the start");
   assert.equal(api.state.standby, false);
   assert.equal(byRid(api, 2).text, "三");
-  assert.equal(api.state.cursor, 3);
+  assert.equal(api.state.cursor, "c_3");
 });
 
 test("a request refused after standby clears the flag: the tab holds the right again, and the error shows", async () => {
@@ -2621,11 +2656,11 @@ test("a request refused after standby clears the flag: the tab holds the right a
   await settled();
   serverAnswering(sandbox, [
     v1({ full: true, cues: [cue(0, "一")], coverage: [span(0, 30)] }),
-    { ok: true, data: { status: "standby" } },
+    { ok: true, standby: true },
     refused("cache is broken"), // the viewer clicked into the tab: the election let this one through
     refused("cache is broken"),
     v1({ cursor: 2, coverage: [span(0, 30)] }),
-    { ok: true, data: { status: "standby" } },
+    { ok: true, standby: true },
     { ok: false, offline: true, error: "JuraCore is not running" },
   ]);
   const el = statusElement();
@@ -2670,7 +2705,7 @@ test("sync keeps the server's language verdict and drops it with the cues", asyn
   await settled();
   serverAnswering(sandbox, [
     v1({ language: { heard: "en", paused: true } }),
-    { ok: true, data: { status: "standby" } },
+    { ok: true, standby: true },
     v1(),
     v1({ status: "pending", full: true }), // a new session: nothing heard yet
   ]);
@@ -2738,7 +2773,7 @@ test("the master switch stops the mine, transcript and known-word commands, and 
   const { api, sandbox, sent, onCommand } = loadContent();
   subtitleBox(api, sandbox);
   merge(api, [{ id: 0, start: 4, end: 7, text: "これはテスト字幕です" }]);
-  api.state.results = { [R]: 1 };
+  api.state.serverSession = SESSION;
   api.state.videoId = "abcdef1234";
   api.state.video = { currentTime: 5, paused: false };
   const mines = () => sent.filter((m) => m.type === "mine");
@@ -2758,7 +2793,7 @@ test("the master switch stops the mine, transcript and known-word commands, and 
   api.state.settings.enabled = true;
   onCommand({ type: "command", name: "mine-current" });
   assert.equal(mines().length, 1);
-  assert.equal(mines()[0].body.selection.cue.id, 0);
+  assert.equal(mines()[0].body.selection.item, itemId(0));
   onCommand({ type: "command", name: "toggle-transcript" });
   assert.deepEqual(saves()[1], { showTranscript: true });
   onCommand({ type: "command", name: "mark-known" });
@@ -2806,10 +2841,10 @@ test("a sync answer from before a detour to another video is not applied to this
   };
   api.state.videoId = "A";
   api.state.video = { currentTime: 1000, paused: false };
-  api.state.cursor = 500;
+  api.state.cursor = "c_500";
   api.state.serverSession = "sA";
   const first = api.sync();
-  assert.equal(bodies[0].cursor, 500);
+  assert.equal(bodies[0].cursor, "c_500");
   api.onVideoChanged("B");
   api.onVideoChanged("A"); // both syncs are dropped: A's request is still out
   assert.equal(bodies.length, 1);
@@ -2915,7 +2950,7 @@ function panel(loaded) {
   Object.assign(api.state, { root: stubElement("div"), transcriptEl: stubElement("div"), transcriptList: list, subBox: stubElement("div"), subText: stubElement("span") });
   api.state.settings.showTranscript = true;
   // The JuraCore ids of the lines, in their order (dataset.id is the page's own id).
-  return { list, counts, ids: () => list.children.map((line) => api.state.cueById.get(Number(line.dataset.id)).rid), reset: () => { counts.created = 0; counts.replaced = 0; } };
+  return { list, counts, ids: () => list.children.map((line) => ridOf(api.state.cueById.get(Number(line.dataset.id)))), reset: () => { counts.created = 0; counts.replaced = 0; } };
 }
 
 const at = (id, start) => ({ id, start, end: start + 1, text: `c${id}` });
@@ -2961,7 +2996,7 @@ test("cues transcribed behind the rendered lines are inserted in place, never re
   const loaded = loadContent();
   const { api } = loaded;
   const { list, counts, ids, reset } = panel(loaded);
-  const order = () => plain(api.state.cues.map((c) => c.rid));
+  const order = () => plain(api.state.cues.map(ridOf));
   merge(api, [at(0, 0), at(1, 10), at(2, 20), at(3, 5400), at(4, 5410)]); // watched the start, jumped to 1:30:00
   reset();
   api.setSubtitle(byRid(api, 4));
@@ -2991,7 +3026,7 @@ test("cues transcribed behind the rendered lines are inserted in place, never re
   assert.equal(counts.created, 4);
   assert.equal(counts.replaced, 0);
   assert.deepEqual(ids(), order());
-  for (const cue of api.state.cues) assert.equal(api.state.lineById.get(cue.id), list.children[order().indexOf(cue.rid)]);
+  for (const cue of api.state.cues) assert.equal(api.state.lineById.get(cue.id), list.children[order().indexOf(ridOf(cue))]);
   reset();
   // Dropped cues (another video, a new session) still rebuild: the placeholder, then the first lines.
   api.onVideoChanged("zyxwvu9876");
@@ -3029,7 +3064,7 @@ test("a click or hover the viewer did not make (isTrusted false) mines, seeks an
   let paused = 0;
   api.state.video = { currentTime: 5, paused: false, ended: false, pause: () => { paused++; }, play: async () => {} };
   // A mine is a JuraCore operation: state.mining holds it until JuraCore gives it a final state.
-  api.state.results = { [R]: 1 };
+  api.state.serverSession = SESSION;
   const mines = () => sent.filter((m) => m.type === "mine");
   const click = (isTrusted, target) => ({ isTrusted, target, preventDefault: () => {}, stopPropagation: () => {} });
 
@@ -3037,7 +3072,7 @@ test("a click or hover the viewer did not make (isTrusted false) mines, seeks an
   assert.equal(api.state.mining, null);
   assert.equal(mines().length, 0);
   api.onMineClick(click(true));
-  assert.equal(api.state.mining.body.selection.cue.id, 0);
+  assert.equal(api.state.mining.body.selection.item, itemId(0));
   assert.equal(mines().length, 1);
 
   const line = { dataset: { id: String(byRid(api, 0).id), start: "4" } };
@@ -3048,7 +3083,7 @@ test("a click or hover the viewer did not make (isTrusted false) mines, seeks an
   assert.equal(api.state.mining, null);
   assert.equal(api.state.video.currentTime, 5);
   api.onTranscriptClick(click(true, target));
-  assert.equal(api.state.mining.body.selection.cue.id, 0);
+  assert.equal(api.state.mining.body.selection.item, itemId(0));
 
   api.onSubtitleEnter({ isTrusted: false });
   assert.equal(paused, 0);
@@ -3540,7 +3575,7 @@ test("leaving a box outside the player for the page resumes; for a dictionary po
 // ------------------------------------------------------------------ mining through JuraCore
 
 // JuraCore mines. The tab hands the popup's Anki settings to the background with every sync (the
-// session's enrichment registration), sends the viewer's own mine as one operation (POST /v1/mine),
+// session's enrichment registration), sends the viewer's own mine as one operation (POST /v1/actions/anki.mine),
 // asks again with the same body while JuraCore has no final answer, and toasts the outcome.
 
 test("ankiForSync builds the enrichment registration from the popup's fields and clip settings, trimmed and clamped", () => {
@@ -3564,6 +3599,9 @@ test("an operation id is 128 random bits as hex, new for every mine", () => {
   assert.notEqual(api.newOperationId(), a);
 });
 
+// The session a tab's mines name: the one its last sync answer was from.
+const SESSION = `s_${"1".repeat(32)}`;
+
 // A tab with one line on screen, the background answering each mine from `answers` (the last one
 // again once they run out) and every save with its message; `clock` moves the page's Date.
 async function mining(answers, settings) {
@@ -3581,8 +3619,8 @@ async function mining(answers, settings) {
     return { ok: true };
   };
   Object.assign(api.state.settings, settings || {});
-  merge(api, [{ id: 7, start: 4, end: 7, text: "これはテスト字幕です" }]);
-  api.state.results = { [R]: 3 };
+  merge(api, [{ id: 7, start: 4, end: 7, text: "これはテスト字幕です" }], "c_3");
+  api.state.serverSession = SESSION;
   api.state.videoId = "abcdef1234";
   api.state.video = { currentTime: 5, paused: true, videoWidth: 1920, videoHeight: 1080 };
   api.state.activeCueId = byRid(api, 7).id;
@@ -3595,25 +3633,27 @@ const op = (state, patch) => ({ operation_id: "x".repeat(32), kind: "attach", st
 const done = (patch) => ({ ok: true, status: 200, data: op("done", { outcome: "attached", note_id: 9, fields: ["Picture", "SentenceAudio"], ...patch }) });
 const pending = (state = "pending") => ({ ok: true, status: 202, data: op(state) });
 
-test("a mine is one JuraCore operation: the newest card, explicitly, and the line at the revision held", async () => {
+test("a mine is one JuraCore operation: the newest card, explicitly, and the line's item in the session's view", async () => {
   const { api, mines } = await mining([done()]);
   api.mineCurrent(); // Alt+Shift+M
   await settled();
   const [body] = mines();
   assert.match(body.operation_id, /^[0-9a-f]{32}$/);
+  // The background names the view; the item, the answer it came in, and what the viewer saw.
   assert.deepEqual(plain({ ...body, operation_id: null }), {
     operation_id: null, kind: "attach",
-    selection: { source: "youtube:abcdef1234", range: [4, 7], text: "これはテスト字幕です", cue: { result: R, id: 7, revision: 3 } },
+    selection: { session: SESSION, item: itemId(7), cursor: "c_3", range: [4, 7], text: "これはテスト字幕です" },
     attach: { newest: true },
   });
   assert.equal(api.state.mining, null);
   assert.equal(api.state.toastEl.textContent, "Added Picture + SentenceAudio to the newest Anki card");
   assert.equal(api.state.toastEl.className, "shisuko-toast shisuko-toast-ok");
-  // A result this tab holds no revision for: the line goes as what the viewer saw, without a cue.
-  api.state.results = {};
+  // No session answered yet (the tab never synced): nothing to name, so nothing is sent.
+  api.state.serverSession = null;
   api.mineCurrent();
   await settled();
-  assert.equal("cue" in mines()[1].selection, false);
+  assert.equal(mines().length, 1);
+  assert.equal(api.state.toastEl.textContent, "Nothing to mine yet: JuraCore has not answered for this video");
 });
 
 test("a pending or uncertain mine is asked again with the same body, only every MINE_RETRY_MS", async () => {
@@ -3689,9 +3729,9 @@ test("a mine Anki refused for another reason is said, and nothing is saved", asy
   assert.equal(api.state.mining, null);
 });
 
-test("a stale cue mines nothing, says so, and has the next sync fetch the whole set", async () => {
-  const { api } = await mining([{ ok: false, status: 409, code: "stale_cue", error: "cue 7 is no longer in its result" }]);
-  api.state.cursor = 12;
+test("a stale item mines nothing, says so, and has the next sync fetch the whole list", async () => {
+  const { api } = await mining([{ ok: false, status: 409, code: "stale_item", error: "item 0123456789abcdef:7 is no longer in view subs" }]);
+  api.state.cursor = "c_12";
   api.mineCurrent();
   await settled();
   assert.equal(api.state.mining, null);

@@ -191,7 +191,7 @@ const CHROME_STORE_URL = "chrome-extension://ecenifonpkaiccmmknpbllbebbfigjnm/";
 // coreStatus answers, as background.js gives them.
 const offline = { reachable: false, error: "JuraCore is not running" };
 const ALL_SCOPES = ["transcribe", "media", "anki.read", "anki.write", "models"];
-const INFO = { version: "0.1.0", contract: "1.0", capabilities: ["sessions", "sources.youtube", "transcription", "models"] };
+const INFO = { version: "0.1.0", contract: "1.0", capabilities: ["sessions", "transcription", "models"], source_kinds: ["youtube"], view_kinds: ["cues"], needs: ["around"], actions: ["anki.mine"] };
 const coreWith = (access, extra = {}) => ({ reachable: true, compatible: true, info: INFO, access: { state: "none", scopes: [], kind: null, expiresIn: null, retryIn: null, error: null, ...access },
   accessText: extra.accessText || "", missing: [], missingText: null, ...extra });
 const online = coreWith({ state: "approved", scopes: ALL_SCOPES, kind: "always" });
@@ -487,10 +487,10 @@ async function modelPopup(models) {
 
 test("the model hint says what JuraCore says about the name in the field, or its default", async () => {
   const popup = await modelPopup({ ok: true, default: "large-v3", models: [
-    { name: "large-v3", state: "loaded", pinned: true, progress: null, error: null },
-    { name: "owner/fetching", state: "downloading", pinned: false, progress: 0.426, error: null },
-    { name: "medium", state: "loading", pinned: false, progress: null, error: null },
-    { name: "broken", state: "failed", pinned: false, progress: null, error: "no such repo" },
+    { name: "large-v3", state: "loaded", held: 1, progress: null, error: null },
+    { name: "owner/fetching", state: "downloading", held: 0, progress: 0.426, error: null },
+    { name: "medium", state: "loading", held: 0, progress: null, error: null },
+    { name: "broken", state: "failed", held: 0, progress: null, error: "no such repo" },
   ] });
   const field = popup.el("model");
   const hint = popup.el("model-hint");

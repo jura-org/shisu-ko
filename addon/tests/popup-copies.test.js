@@ -66,6 +66,10 @@ test("popup.js and background.js hold the contract's model name rule", () => {
   }
 });
 
+test("content.js reads the cue view background.js opens the session with", () => {
+  assert.equal(jsConst(CONTENT, "CUE_VIEW", "content.js"), jsConst(BACKGROUND, "CUE_VIEW", "background.js"));
+});
+
 test("popup.js and content.js hold the contract's card template rule", () => {
   for (const [file, source] of [["popup.js", POPUP], ["content.js", CONTENT], ["background.js", BACKGROUND]]) {
     const js = jsRegexPattern(jsConst(source, "TEMPLATE_RE", file));
@@ -113,8 +117,8 @@ test("the popup's early hint agrees with the contract's rule on model names", ()
 test("the model hint reads JuraCore's entry for the name in the field, or its default's", () => {
   const { modelEntryFor, setModels } = loadPopupHelpers();
   const list = { ok: true, default: "large-v3", models: [
-    { name: "large-v3", state: "loaded", pinned: true, progress: null, error: null },
-    { name: "Owner/Model", state: "failed", pinned: false, progress: null, error: "no such repo" },
+    { name: "large-v3", state: "loaded", held: 1, progress: null, error: null },
+    { name: "Owner/Model", state: "failed", held: 0, progress: null, error: "no such repo" },
   ] };
   setModels(list);
   assert.equal(modelEntryFor("").name, "large-v3");
