@@ -543,6 +543,76 @@ test("a diff removes the ids it names, then adds; a changed line comes back unde
   assert.equal(api.state.cursor, "c_4");
 });
 
+// The client half of JuraCore's property test (the core's own holds the server half): whatever the
+// view does between syncs, and whichever answers are lost on the way back, every answer the tab
+// applies leaves it holding exactly the server's list. The server is the fake core's viewDiff, the
+// daemon's rule: a diff against the last answer issued, the whole list for any other cursor.
+test("the cue list rebuilt from diffs equals the server's after every applied answer, with answers lost", async () => {
+  const { viewDiff } = require("./_fakeCore");
+  let seed = 0x5eed;
+  const random = () => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return seed / 2147483648;
+  };
+  const pick = (list) => list[Math.floor(random() * list.length)];
+  const comparable = (items) => items.map((c) => ({ id: c.id, start: c.start, end: c.end, text: c.text }))
+    .sort((a, b) => a.start - b.start || a.end - b.end || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  let checked = 0;
+  let lost = 0;
+  for (let run = 0; run < 60; run++) {
+    const { api, sandbox } = loadContent();
+    await settled();
+    let next = 0;
+    const results = [R, "src_0123456789abcdef0123456789abcdef.fedcba9876543210"];
+    const fresh = () => {
+      const start = Math.round(random() * 600) / 10;
+      return { id: itemId(next++, pick(results)), start, end: start + 0.5 + Math.round(random() * 40) / 10, text: `行${next}`, result: R };
+    };
+    let list = Array.from({ length: Math.floor(random() * 5) }, fresh);
+    const view = { cursor: null, held: null, issued: 0 };
+    let lose = false;
+    sandbox.browser.runtime.sendMessage = async (msg) => {
+      if (msg.type !== "syncTab") return { ok: true };
+      const cursor = `c_${++view.issued}`;
+      const diff = viewDiff(view.cursor, view.held, msg.body.cursor, list, cursor);
+      view.cursor = cursor;
+      view.held = list.map((item) => ({ ...item }));
+      // The answer was issued and its cursor remembered, but it never reached the tab.
+      if (lose) return { ok: false, offline: true, error: "JuraCore is not running" };
+      return { ok: true, data: v1({ cursor: 0, coverage: [span(0, 120)], views: { subs: diff } }) };
+    };
+    api.state.videoId = "abcdef1234";
+    api.state.video = { currentTime: 0, paused: true };
+    for (let step = 0; step < 40; step++) {
+      for (let change = Math.floor(random() * 4); change > 0; change--) {
+        const roll = random();
+        if (roll < 0.4 || !list.length) list.push(fresh());
+        else if (roll < 0.65) list.splice(Math.floor(random() * list.length), 1);
+        else {
+          // Content changed under the same id: other words, or other times.
+          const i = Math.floor(random() * list.length);
+          list[i] = random() < 0.5 ? { ...list[i], text: `${list[i].text}改` } : { ...list[i], end: list[i].end + 0.25 };
+        }
+      }
+      lose = random() < 0.3;
+      await api.sync();
+      if (lose) {
+        lost++;
+        continue;
+      }
+      assert.deepEqual(plain(comparable(api.state.cues.map((c) => ({ ...c, id: c.key })))), comparable(list), `run ${run}, step ${step}`);
+      assert.equal(api.state.cueKeys.size, list.length);
+      assert.equal(api.state.cueById.size, list.length);
+      for (let i = 1; i < api.state.cues.length; i++) {
+        const [a, b] = [api.state.cues[i - 1], api.state.cues[i]];
+        assert.ok(a.start < b.start || (a.start === b.start && a.end <= b.end), "the page's list stays in time order");
+      }
+      checked++;
+    }
+  }
+  assert.ok(checked > 1000 && lost > 400, `${checked} answers checked, ${lost} lost`);
+});
+
 test("a cue that arrives under an id already held replaces it, and a diff that is not one changes nothing", () => {
   const { api } = loadContent();
   api.applyCues({ cursor: "c_1", full: true, remove: [], add: withResult([cue(0, "一"), cue(1, "二")]) });
