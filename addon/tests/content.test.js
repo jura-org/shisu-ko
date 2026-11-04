@@ -2480,6 +2480,13 @@ function view(patch) {
 // The verdict for one such view, in this realm: statusText builds its object inside the sandbox.
 const says = (api, patch) => plain(api.statusText(view(patch)));
 
+test("statusText reads JuraCore's transcribing as a session at work, and an unknown state as nothing to say", () => {
+  const { api } = loadContent();
+  assert.deepEqual(says(api, { status: "transcribing" }), { text: "Transcribing…", isError: false });
+  assert.deepEqual(says(api, { status: "transcribing", ahead: 105 }), { text: "Transcribing… (ready to 1:45)", isError: false });
+  assert.deepEqual(says(api, { status: "something-new" }), { text: null, isError: false });
+});
+
 // The cases the refactor could most easily have broken, pinned before the new ones.
 test("statusText still says what upstream said about the work in progress", () => {
   const { api } = loadContent();

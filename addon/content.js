@@ -1689,6 +1689,9 @@
             text = "Shisu-ko: " + truncate(view.error || "error", STATUS_ERROR_MAX_CHARS);
             isError = true;
             break;
+          // JuraCore's `transcribing`: the audio is here and the need (the 5 s ahead of the
+          // playhead) is not served yet. To the viewer that reads as a ready session still at work.
+          case "transcribing":
           case "ready": {
             const t = view.t;
             const ahead = view.ahead;
