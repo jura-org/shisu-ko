@@ -626,9 +626,6 @@ test("a cue that arrives under an id already held replaces it, and a diff that i
     assert.equal(api.state.cues.length, 2, JSON.stringify(bad));
     assert.equal(api.state.cursor, "c_2");
   }
-  // Each cue keeps the cursor of the answer it came in: a mine of it names that answer.
-  assert.equal(byRid(api, 0).cursor, "c_1");
-  assert.equal(byRid(api, 1).cursor, "c_2");
 });
 
 test("coveredSpans joins spans that touch, whichever result serves them, and drops what is no span", () => {
@@ -3712,27 +3709,30 @@ const op = (state, patch) => ({ operation_id: "x".repeat(32), kind: "attach", st
 const done = (patch) => ({ ok: true, status: 200, data: op("done", { outcome: "attached", note_id: 9, fields: ["Picture", "SentenceAudio"], ...patch }) });
 const pending = (state = "pending") => ({ ok: true, status: 202, data: op(state) });
 
-test("a mine is one JuraCore operation: the newest card, explicitly, and the line's item in the session's view", async () => {
-  const { api, mines } = await mining([done()]);
+test("a mine is one JuraCore operation: the newest card, explicitly, in the popup's fields, and the line's item", async () => {
+  const { api, mines, sent } = await mining([done()], { ankiSentenceField: "Sentence" });
   api.mineCurrent(); // Alt+Shift+M
   await settled();
   const [body] = mines();
   assert.match(body.operation_id, /^[0-9a-f]{32}$/);
-  // The background names the view; the item, the answer it came in, and what the viewer saw.
+  // The item, the session it was read in, and what the viewer saw; no cursor. The background
+  // anchors it on the video's source and the view's definition.
   assert.deepEqual(plain({ ...body, operation_id: null }), {
     operation_id: null, kind: "attach",
-    selection: { session: SESSION, item: itemId(7), cursor: "c_3", range: [4, 7], text: "これはテスト字幕です" },
-    attach: { newest: true },
+    selection: { item: itemId(7), range: [4, 7], text: "これはテスト字幕です", session: SESSION },
+    attach: { newest: true, fields: { word: "", sentence: "Sentence", sentence_audio: "SentenceAudio", picture: "Picture" } },
   });
+  assert.equal(sent.find((m) => m.type === "mine").videoId, "abcdef1234");
   assert.equal(api.state.mining, null);
   assert.equal(api.state.toastEl.textContent, "Added Picture + SentenceAudio to the newest Anki card");
   assert.equal(api.state.toastEl.className, "shisuko-toast shisuko-toast-ok");
-  // No session answered yet (the tab never synced): nothing to name, so nothing is sent.
+  // No session held (it closed, or the tab never synced): the line still goes, anchored on its
+  // source alone.
   api.state.serverSession = null;
   api.mineCurrent();
   await settled();
-  assert.equal(mines().length, 1);
-  assert.equal(api.state.toastEl.textContent, "Nothing to mine yet: JuraCore has not answered for this video");
+  assert.equal(mines().length, 2);
+  assert.equal("session" in mines()[1].selection, false);
 });
 
 test("the session's status is decided by done and working; the state only names a known step", () => {

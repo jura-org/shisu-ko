@@ -713,6 +713,7 @@ async function coreStatus(msg) {
 // it did not issue last. Sessions outlive an event page in storage.session, so a restarted
 // background goes on with the same one.
 const SESSIONS_KEY = "juracoreSessions";
+const SOURCES_KEY = "juracoreSources";
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{6,20}$/;
 const SESSION_ID_RE = /^s_[0-9a-f]{32}$/;
 const SOURCE_ID_RE = /^src_[0-9a-f]{32}$/;
@@ -720,7 +721,9 @@ const SOURCE_ID_RE = /^src_[0-9a-f]{32}$/;
 // (addon/tests/popup-copies.test.js keeps the two equal).
 const CUE_VIEW = "subs";
 // A view's cursor and an item's id are the core's and opaque; only their size and character set
-// are checked before they are sent back.
+// are checked before they are sent back. A mine names its view by this definition, never by the
+// session's name for it, so the selection holds after the session is gone.
+const CUE_VIEW_SPEC = Object.freeze({ kind: "cues" });
 const CURSOR_RE = /^[\x21-\x7e]{1,128}$/;
 const ITEM_ID_RE = /^[\x21-\x7e]{1,200}$/;
 // The contract's ModelName (api/openapi.yaml), plus its ban on "..". popup.js keeps a copy for
@@ -735,6 +738,10 @@ let sessionsLoaded = null;
 function loadSessions() {
   sessionsLoaded = sessionsLoaded || (async () => {
     const stored = await sessionGet(SESSIONS_KEY);
+    const sources = await sessionGet(SOURCES_KEY);
+    for (const [videoId, source] of Array.isArray(sources) ? sources : []) {
+      if (VIDEO_ID_RE.test(String(videoId)) && !videoSources.has(videoId)) rememberSource(videoId, source);
+    }
     for (const entry of Array.isArray(stored) ? stored : []) {
       if (entry && Number.isInteger(entry.tab) && SESSION_ID_RE.test(String(entry.id)) && !tabSessions.has(entry.tab)) {
         tabSessions.set(entry.tab, { id: entry.id, videoId: entry.videoId, source: entry.source, model: entry.model, anki: entry.anki || null });
@@ -744,7 +751,8 @@ function loadSessions() {
   return sessionsLoaded;
 }
 
-function saveSessions() {
+async function saveSessions() {
+  await sessionSet(SOURCES_KEY, [...videoSources]);
   return sessionSet(SESSIONS_KEY, [...tabSessions].map(([tab, s]) => ({ tab, id: s.id, videoId: s.videoId, source: s.source, model: s.model, anki: s.anki })));
 }
 
@@ -763,25 +771,41 @@ function aroundNeed(playhead, paused) {
   return { around: Number.isFinite(at) && at > 0 ? at : 0, paused: !!paused };
 }
 
-// A YouTube video as JuraCore's source id (POST /v1/sources). Asked again for every session: a
-// grant reaches only the sources it resolved since the daemon started, and the answer is cheap.
+// Each video's source id as JuraCore last named it, kept with the sessions: a mine's selection is
+// anchored on it, and outlives the session it was read in.
+const videoSources = new Map(); // video id -> src_ id
+
+function rememberSource(videoId, source) {
+  if (!SOURCE_ID_RE.test(String(source))) return false;
+  videoSources.delete(videoId); // the newest last: the oldest goes first past the cap
+  videoSources.set(videoId, source);
+  while (videoSources.size > 64) videoSources.delete(videoSources.keys().next().value);
+  return true;
+}
+
+// A YouTube video as JuraCore's source id (POST /v1/sources): for the no-Anki fallback's media, and
+// for a mine whose source the daemon forgot (a restart forgets which sources a grant reached).
 async function resolveSource(videoId) {
   const res = await authedRequest("POST", "/v1/sources", { body: { kind: "youtube", id: videoId } });
   if (!res.ok) return res;
   const id = res.data && res.data.id;
-  if (!SOURCE_ID_RE.test(String(id))) return { ok: false, error: { code: "internal", message: "JuraCore named the video with an id this Shisu-ko does not read" } };
+  if (!rememberSource(videoId, id)) return { ok: false, error: { code: "internal", message: "JuraCore named the video with an id this Shisu-ko does not read" } };
+  await saveSessions();
   return { ok: true, source: id };
 }
 
+// The session opens on the video's descriptor, which JuraCore resolves in the same call and
+// answers as `resolved`: after a restart one request opens it again.
 async function openSession(tabId, videoId, model, need) {
-  const resolved = await resolveSource(videoId);
-  if (!resolved.ok) return resolved;
-  const body = { source: resolved.source, model, need, views: { [CUE_VIEW]: { kind: "cues" } } };
+  const body = { source: { kind: "youtube", id: videoId }, model, need, views: { [CUE_VIEW]: { kind: "cues" } } };
   const res = await authedRequest("POST", "/v1/sessions", { body });
   if (!res.ok) return res;
-  const id = res.data && res.data.id;
-  if (!SESSION_ID_RE.test(String(id))) return { ok: false, error: { code: "internal", message: "JuraCore opened a session without a usable id" } };
-  const session = { id, videoId, source: resolved.source, model, anki: null };
+  const data = res.data && typeof res.data === "object" ? res.data : {};
+  const source = data.resolved && typeof data.resolved === "object" ? data.resolved.id : data.source;
+  if (!SESSION_ID_RE.test(String(data.id)) || !rememberSource(videoId, source)) {
+    return { ok: false, error: { code: "internal", message: "JuraCore opened a session without a usable id" } };
+  }
+  const session = { id: data.id, videoId, source, model, anki: null };
   tabSessions.set(tabId, session);
   await saveSessions();
   return { ok: true, session };
@@ -913,20 +937,34 @@ const MINE_REQUEST_TIMEOUT_MS = 30000;
 // Downloads instead (saveMine), as it did when the old server said `unreachable` or `off`.
 const NO_ANKI_CODES = new Set(["anki_unavailable", "not_implemented"]);
 
+// The note's fields by role for an explicit attach (AttachTarget.fields): the popup's names, rebuilt
+// from the known roles, "" for one not filled. JuraCore takes no built-in layout.
+function attachFields(raw) {
+  const fields = {};
+  for (const role of ["word", "sentence", "sentence_audio", "picture"]) {
+    const value = raw && typeof raw[role] === "string" ? raw[role].trim() : "";
+    fields[role] = FIELD_NAME_RE.test(value) ? value : "";
+  }
+  return fields;
+}
+
 // The content script's mine as JuraCore's MineRequest, rebuilt from the known keys alone, or null
-// for one that is not a mine. The selection is an item of the session's cue view, with the times
-// and text the viewer saw; the view is always CUE_VIEW, the one view this background opens.
+// for one that is not a mine. The selection is an item of the video's cue view, anchored on the
+// view's definition (and the session, while one is held, which JuraCore reads as it is when it
+// still lives), with the times and text the viewer saw; its `source` is added by anchorMine().
 function mineBody(raw) {
   if (!raw || typeof raw !== "object" || !OPERATION_ID_RE.test(String(raw.operation_id))) return null;
   const sel = raw.selection;
-  if (!sel || typeof sel !== "object" || !SESSION_ID_RE.test(String(sel.session))) return null;
-  if (typeof sel.item !== "string" || !ITEM_ID_RE.test(sel.item) || typeof sel.cursor !== "string" || !CURSOR_RE.test(sel.cursor)) return null;
+  if (!sel || typeof sel !== "object") return null;
+  if (typeof sel.item !== "string" || !ITEM_ID_RE.test(sel.item)) return null;
+  if (sel.session !== undefined && sel.session !== null && !SESSION_ID_RE.test(String(sel.session))) return null;
   if (!Array.isArray(sel.range) || sel.range.length !== 2) return null;
   const [start, end] = sel.range.map(Number);
   if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < start) return null;
   const text = typeof sel.text === "string" ? sel.text.slice(0, 2000) : "";
   if (!text) return null;
-  const selection = { session: sel.session, view: CUE_VIEW, item: sel.item, cursor: sel.cursor, range: [start, end], text };
+  const selection = { view: { ...CUE_VIEW_SPEC }, item: sel.item, range: [start, end], text };
+  if (sel.session) selection.session = sel.session;
   if (raw.kind === "create") {
     const create = raw.create || {};
     if (!TEMPLATE_RE.test(String(create.template))) return null;
@@ -938,18 +976,44 @@ function mineBody(raw) {
   // Attaching names its note or asks for the newest explicitly; nothing picks one unasked.
   const target = Number.isSafeInteger(attach.note_id) && attach.note_id > 0 ? { note_id: attach.note_id } : attach.newest === true ? { newest: true } : null;
   if (!target) return null;
+  target.fields = attachFields(attach.fields);
   return { operation_id: raw.operation_id, kind: "attach", selection, attach: target };
+}
+
+// The mine anchored on the video's source id, first in the selection as the contract writes it.
+function anchorMine(body, source) {
+  return { ...body, selection: { source, ...body.selection } };
 }
 
 // One POST /v1/actions/anki.mine. The content script asks again with the same body while the
 // answer is 202 (pending or uncertain): JuraCore keeps one record per operation id, so a repeat
-// never writes twice. {ok: true, status, data: the operation} or {ok: false, code, error, fallback, ...}.
+// never writes twice (the source id of a video never changes, so the body does not either).
+// {ok: true, status, data: the operation} or {ok: false, code, error, fallback, ...}.
 async function mine(msg) {
-  const body = mineBody(msg && msg.body);
+  const videoId = msg && msg.videoId;
+  if (typeof videoId !== "string" || !VIDEO_ID_RE.test(videoId)) return { ok: false, code: "bad_request", error: "Not a mine this Shisu-ko can send" };
+  const body = mineBody(msg.body);
   if (!body) return { ok: false, code: "bad_request", error: "Not a mine this Shisu-ko can send" };
   const g = await gate({ caps: ["action:anki.mine", body.kind === "create" ? "mining.create" : "mining.attach"], scope: "anki.write" });
   if (!g.ok) return { ...g, fallback: g.core === "unsupported" || g.core === "scope" };
-  const res = await authedRequest("POST", "/v1/actions/anki.mine", { body, timeout: MINE_REQUEST_TIMEOUT_MS });
+  await loadSessions();
+  let res = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    // A source this background never saw named, or one JuraCore forgot (404 after a restart): the
+    // video is resolved again, once, and the same body sent with it.
+    let source = videoSources.get(videoId);
+    if (!source || attempt === 1) {
+      const resolved = await resolveSource(videoId);
+      if (!resolved.ok) {
+        res = resolved;
+        break;
+      }
+      source = resolved.source;
+    }
+    res = await authedRequest("POST", "/v1/actions/anki.mine", { body: anchorMine(body, source), timeout: MINE_REQUEST_TIMEOUT_MS });
+    if (!res.ok && res.status === 404 && res.error.code === "not_found" && attempt === 0) continue;
+    break;
+  }
   if (res.ok) return { ok: true, status: res.status, data: res.data };
   const code = res.error.code;
   return {
@@ -1029,6 +1093,7 @@ async function saveMine(msg) {
   const name = `${SAVE_FOLDER}/shisuko_${msg.videoId}_${Math.round(cue.start * 1000)}`;
   const g = await gate({ ask: false });
   // The clip and the frame are cut from JuraCore's source id, resolved for this video.
+  // Resolved afresh: a source id kept from before a daemon restart is one the grant no longer reaches.
   const resolved = g.ok && hasScope(g.access, "transcribe") ? await resolveSource(msg.videoId) : null;
   const source = resolved && resolved.ok ? resolved.source : null;
   const saved = [];

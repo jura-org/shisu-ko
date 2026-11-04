@@ -195,12 +195,21 @@ const api = await listen(async (req, res) => {
     const body = await requestBody(req);
     const field = unknownField(body, ["source", "language", "model", "track", "need", "priority", "views"]);
     if (field) return refused(res, field);
-    if (!sources.has(body.source)) return json(res, { error: { code: "not_found", message: "no such source" } }, 404);
+    // The source as an id the grant reached, or a descriptor resolved here and answered as `resolved`.
+    let source = body.source;
+    let resolved = null;
+    if (source && typeof source === "object") {
+      if (unknownField(source, ["kind", "id"]) || source.kind !== "youtube" || !/^[A-Za-z0-9_-]{6,20}$/.test(String(source.id))) return refused(res, "source");
+      resolved = { id: sourceOf(source.id), kind: "youtube", origin: { kind: "youtube", id: source.id }, meta: { frames: true } };
+      sources.set(resolved.id, source.id);
+      source = resolved.id;
+    }
+    if (!sources.has(source)) return json(res, { error: { code: "not_found", message: "no such source" } }, 404);
     if (!body.need || typeof body.need.around !== "number" || unknownField(body.need, ["around", "paused"])) return refused(res, "need");
     const id = `s_${hex(32)}`;
-    sessions.set(id, { source: body.source, views: body.views || {}, last: {} });
-    return json(res, { id, source: body.source, language: "ja", accepted: [{ model: "smoke", weights: null }], track: 0, need: body.need,
-      priority: "now", views: body.views || {}, created_at: Date.now() }, 201);
+    sessions.set(id, { source, views: body.views || {}, last: {} });
+    return json(res, { id, source, language: "ja", accepted: [{ model: "smoke", weights: null }], track: 0, need: body.need,
+      priority: "now", views: body.views || {}, created_at: Date.now(), ...(resolved ? { resolved } : {}) }, 201);
   }
   const sessionPath = path.match(/^\/v1\/sessions\/(s_[0-9a-f]{32})(\/sync|\/anki)?$/);
   if (sessionPath) {
@@ -246,11 +255,15 @@ const api = await listen(async (req, res) => {
   if (path === "/v1/actions/anki.mine" && req.method === "POST") {
     const body = await requestBody(req);
     mining.bodies.push(body);
-    const field = unknownField(body, ["operation_id", "kind", "selection", "create", "attach", "picture", "audio"]) || unknownField(body.selection, ["session", "view", "item", "cursor", "range", "text"]);
+    const field = unknownField(body, ["operation_id", "kind", "selection", "create", "attach", "picture", "audio"]) || unknownField(body.selection, ["source", "session", "view", "item", "range", "text"])
+      || (body.attach && unknownField(body.attach, ["note_id", "newest", "fields"]));
     if (field) return refused(res, field);
-    const session = sessions.get(body.selection.session);
-    if (!session || session.closed) return json(res, { error: { code: "not_found", message: "no such session" } }, 404);
-    if (!cuesFor(session.source).some((c) => c.id === body.selection.item)) {
+    // The anchor is the source and the view's definition; a session given is optional.
+    const sel = body.selection;
+    if (!sources.has(sel.source)) return json(res, { error: { code: "not_found", message: "no such source" } }, 404);
+    if (!sel.view || sel.view.kind !== "cues") return refused(res, "selection.view");
+    if (body.kind === "attach" && !body.attach.fields) return refused(res, "attach.fields");
+    if (!cuesFor(sel.source).some((c) => c.id === sel.item)) {
       return json(res, { error: { code: "stale_item", message: "the item is no longer in its view", details: { view: body.selection.view, item: body.selection.item } } }, 409);
     }
     const times = (mining.asked.get(body.operation_id) || 0) + 1;
@@ -453,12 +466,12 @@ try {
   // explicitly, with the line it was about. The fixture answers the first ask 202 pending; the
   // repeat carries the same operation id, and the done answer is the toast.
   await page.locator(".shisuko-line-mine").first().click({ force: true });
-  const sessionOf = (body) => sessions.get(body.selection.session);
-  const mined = await poll(() => mining.bodies.find((body) => sessionOf(body)?.source === sourceOf(videoId)), Boolean, 10000);
+  const mined = await poll(() => mining.bodies.find((body) => body.selection.source === sourceOf(videoId)), Boolean, 10000);
   assert.match(mined.operation_id, /^[0-9a-f]{32}$/);
-  assert.match(mined.selection.cursor, /^c_/);
-  assert.deepEqual({ ...mined, operation_id: "x", selection: { ...mined.selection, cursor: "c" } }, { operation_id: "x", kind: "attach", attach: { newest: true },
-    selection: { session: mined.selection.session, view: "subs", item: "0123456789abcdef:1", cursor: "c", range: [0, 3600], text: "これはテスト字幕です" } });
+  assert.equal(sessions.get(mined.selection.session)?.source, sourceOf(videoId), "the session it was read in, as a hint");
+  assert.deepEqual({ ...mined, operation_id: "x" }, { operation_id: "x", kind: "attach",
+    attach: { newest: true, fields: { word: "", sentence: "", sentence_audio: "SentenceAudio", picture: "Picture" } },
+    selection: { source: sourceOf(videoId), view: { kind: "cues" }, item: "0123456789abcdef:1", range: [0, 3600], text: "これはテスト字幕です", session: mined.selection.session } });
   await poll(() => page.locator(".shisuko-toast").textContent(), (value) => value === "Added Picture + SentenceAudio to the newest Anki card", 10000);
   assert.equal(mining.asked.get(mined.operation_id), 2, "asked again after the 202, with the same id");
   await page.waitForTimeout(2500);
@@ -603,7 +616,7 @@ try {
   await seek(6.5, "ArrowRight", 7.85);
   await regression.locator(".shisuko-line").nth(1).hover();
   await regression.locator(".shisuko-line-mine").nth(1).click();
-  const selected = await poll(() => mining.bodies.find((body) => sessions.get(body.selection.session)?.source === sourceOf(regressionVideoId)), Boolean, 10000);
+  const selected = await poll(() => mining.bodies.find((body) => body.selection.source === sourceOf(regressionVideoId)), Boolean, 10000);
   assert.equal(selected.selection.item, "0123456789abcdef:11", "the row's own cue (狙った字幕)");
   assert.deepEqual(selected.selection.range, [4.5, 6]);
   assert.equal(mining.registrations.filter((r) => r.source === sourceOf(regressionVideoId)).at(-1).body.audio.pad_ms, 0);

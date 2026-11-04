@@ -181,16 +181,26 @@ function fakeCore(overrides = {}) {
     if (path === "/v1/sessions" && method === "POST") {
       const field = unknownField(body, ["source", "language", "model", "track", "need", "priority", "views"]);
       if (field) return bad(field);
-      if (!core.sources.has(body.source)) return error(404, "not_found", "no such source for this client");
+      let resolved = null;
+      let source = body.source;
+      if (source && typeof source === "object") {
+        // A descriptor, resolved here as POST /v1/sources does.
+        if (unknownField(body.source, ["kind", "id"]) || body.source.kind !== "youtube" || !/^[A-Za-z0-9_-]{6,20}$/.test(String(body.source.id))) return bad("source");
+        const id = sourceOf(body.source.id);
+        core.sources.add(id);
+        resolved = { id, kind: "youtube", origin: { kind: "youtube", id: body.source.id }, meta: { frames: true } };
+        source = id;
+      }
+      if (!core.sources.has(source)) return error(404, "not_found", "no such source for this client");
       if (core.refuseModel && body.model === core.refuseModel) return error(400, "bad_request", `unknown model ${body.model}`, { details: { field: "model" } });
       if (body.need && unknownField(body.need, ["around", "paused"])) return bad("need");
       for (const [name, spec] of Object.entries(body.views || {})) {
         if (!/^[A-Za-z0-9_-]{1,32}$/.test(name) || !spec || !core.info.view_kinds.includes(spec.kind)) return bad("views");
       }
       const id = `s_${hex(32, ++counter)}`;
-      core.sessions.set(id, { source: body.source, model: body.model, need: body.need || null, views: body.views || {}, last: {}, anki: null });
-      return response(201, { id, source: body.source, language: "ja", accepted: [{ model: "large-v3", weights: null }], track: 0,
-        need: body.need || null, priority: "now", views: body.views || {}, created_at: 0 });
+      core.sessions.set(id, { source, model: body.model, need: body.need || null, views: body.views || {}, last: {}, anki: null });
+      return response(201, { id, source, language: "ja", accepted: [{ model: "large-v3", weights: null }], track: 0,
+        need: body.need || null, priority: "now", views: body.views || {}, created_at: 0, ...(resolved ? { resolved } : {}) });
     }
     const session = path.match(/^\/v1\/sessions\/(s_[0-9a-f]{32})(\/sync|\/anki)?$/);
     if (session) {
@@ -235,11 +245,28 @@ function fakeCore(overrides = {}) {
       const field = unknownField(body, ["operation_id", "kind", "selection", "create", "attach", "picture", "audio"]);
       if (field) return bad(field);
       const sel = body.selection || {};
-      if (unknownField(sel, ["session", "view", "item", "cursor", "range", "text"]) || ["session", "view", "item", "cursor", "range", "text"].some((k) => !(k in sel))) return bad("selection");
-      const s = core.sessions.get(sel.session);
-      if (!s) return error(404, "not_found", "no such session");
-      if (!(sel.view in s.views)) return bad("selection.view");
-      if (!core.cues.some((item) => item.id === sel.item)) return error(409, "stale_item", `item ${sel.item} is no longer in view ${sel.view}`, { details: { view: sel.view, item: sel.item } });
+      const selField = unknownField(sel, ["source", "session", "view", "item", "range", "text"]);
+      if (selField) return bad(`selection.${selField}`);
+      if (["source", "view", "item", "range", "text"].some((k) => !(k in sel))) return bad("selection");
+      if (!core.sources.has(sel.source)) return error(404, "not_found", "no such source for this client");
+      // The anchor (api-v1.md, "Selection"): a live session given is read as it is; one gone falls
+      // back to the view's definition, and a view named by a session that is gone is 404.
+      const live = sel.session ? core.sessions.get(sel.session) : null;
+      if (typeof sel.view === "string") {
+        if (!sel.session) return bad("selection.view");
+        if (!live) return error(404, "not_found", "no such session");
+        if (!(sel.view in live.views)) return bad("selection.view");
+      } else if (!sel.view || !core.info.view_kinds.includes(sel.view.kind)) {
+        return bad("selection.view");
+      }
+      if (!core.cues.some((item) => item.id === sel.item)) return error(409, "stale_item", `item ${sel.item} is no longer in its view`, { details: { item: sel.item } });
+      if (body.kind === "attach") {
+        const attach = body.attach || {};
+        if (unknownField(attach, ["note_id", "newest", "fields"])) return bad("attach");
+        const registered = [...core.sessions.values()].some((x) => x.source === sel.source && x.anki);
+        if (!attach.fields && !registered) return bad("attach.fields");
+        if (attach.fields && unknownField(attach.fields, ["word", "sentence", "sentence_audio", "picture"])) return bad("attach.fields");
+      }
       const times = (core.operations.get(body.operation_id) || 0) + 1;
       core.operations.set(body.operation_id, times);
       const answer = core.mineAnswer(body, times);

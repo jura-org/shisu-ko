@@ -1387,7 +1387,7 @@
       const remove = new Set((Array.isArray(diff.remove) ? diff.remove : []).filter((id) => typeof id === "string"));
       if (remove.size) removeCues((cue) => remove.has(cue.key));
     }
-    if (Array.isArray(diff.add) && diff.add.length) mergeCues(diff.add, diff.cursor);
+    if (Array.isArray(diff.add) && diff.add.length) mergeCues(diff.add);
     state.cursor = diff.cursor;
   }
 
@@ -1413,8 +1413,7 @@
     renderTranscript();
   }
 
-  // `cursor` is the answer the cues came in, which a mine of one names.
-  function mergeCues(incoming, cursor = null) {
+  function mergeCues(incoming) {
     // An id already held comes again only with other content: the old line makes way for it.
     const replaced = new Set();
     for (const raw of incoming) {
@@ -1432,7 +1431,6 @@
         id: 0,
         key: raw.id,
         result: typeof raw.result === "string" ? raw.result : "",
-        cursor,
         start: Number(raw.start) || 0,
         end: Number(raw.end) || 0,
         text: raw.text.trim(),
@@ -2511,17 +2509,18 @@
   }
 
   // The request a mine of `cue` sends (MineRequest in api/openapi.yaml), or {error}. The selection
-  // is the cue's item in the session's view, with the line's text and times as the viewer saw
-  // them: JuraCore refuses an item its view no longer holds before writing anything. With a card
-  // template set in the popup, the mine creates a card from it, the word selected in the line (if
-  // any) as its word; without, it fills the newest card, explicitly. The background adds the
-  // view's name. Pure but for the operation id.
+  // is the cue's item, with the line's text and times as the viewer saw them, and the session it
+  // was read in when there is one; the background anchors it on the video's source and the view's
+  // definition, so it holds after the session closed. JuraCore refuses an item its view no longer
+  // holds before writing anything. With a card template set in the popup, the mine creates a card
+  // from it, the word selected in the line (if any) as its word; without, it fills the newest
+  // card, explicitly, in the popup's fields. Pure but for the operation id.
   function mineRequest(cue, s) {
-    if (!state.serverSession || !cue.cursor) return { error: "Nothing to mine yet: JuraCore has not answered for this video" };
-    const selection = { session: state.serverSession, item: cue.key, cursor: cue.cursor, range: [cue.start, cue.end], text: cue.text };
+    const selection = { item: cue.key, range: [cue.start, cue.end], text: cue.text };
+    if (state.serverSession) selection.session = state.serverSession;
     const template = String(s.mineTemplate || "").trim();
     const operation_id = newOperationId();
-    if (!template) return { operation_id, kind: "attach", selection, attach: { newest: true } };
+    if (!template) return { operation_id, kind: "attach", selection, attach: { newest: true, fields: ankiForSync(s).fields } };
     if (!TEMPLATE_RE.test(template)) return { error: `The card template ${truncate(template, 40)} is not a template name (lower-case letters, digits, - and _)` };
     const create = { template };
     const word = selectedText();
@@ -2593,7 +2592,7 @@
     m.sentAt = now;
     let res;
     try {
-      res = await sendMessage({ type: "mine", body: m.body });
+      res = await sendMessage({ type: "mine", videoId: m.videoId, body: m.body });
     } finally {
       m.inFlight = false;
     }

@@ -584,13 +584,13 @@ test("JuraCore not running is offline, and /v1/info is asked again next time", a
   assert.equal(core.of("/v1/info").length, 3);
 });
 
-test("a sync resolves the video to a source, opens a session on it with the playhead as its need and one cue view, and keeps it", async () => {
+test("a sync opens a session on the video's descriptor, the playhead its need and one cue view, and keeps it", async () => {
   const core = fakeCore();
   const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
   const first = plain(await bg.dispatch(SYNC(), 1));
   assert.equal(first.opened, true);
-  assert.deepEqual(core.of("/v1/sources")[0].body, { kind: "youtube", id: "abcdef1234" });
-  assert.deepEqual(core.of("/v1/sessions")[0].body, { source: SOURCE, model: "default", need: { around: 12.5, paused: false }, views: { subs: { kind: "cues" } } });
+  assert.equal(core.of("/v1/sources").length, 0, "the session resolves the video itself");
+  assert.deepEqual(core.of("/v1/sessions")[0].body, { source: { kind: "youtube", id: "abcdef1234" }, model: "default", need: { around: 12.5, paused: false }, views: { subs: { kind: "cues" } } });
   const [sync] = core.of(/\/sync$/);
   assert.deepEqual(sync.body, { need: { around: 12.5, paused: false }, views: { subs: null } });
   const diff = first.data.views.subs;
@@ -623,7 +623,8 @@ test("another video or another model closes the session and opens a new one, syn
   const moved = plain(await bg.dispatch(SYNC({ video_id: "zyxwvu9876", cursor: "c_1" }), 1));
   assert.equal(moved.opened, true);
   assert.equal(core.sessions.has(firstId), false, "the old session is closed");
-  assert.equal(core.of("/v1/sessions").at(-1).body.source, sourceOf("zyxwvu9876"));
+  assert.deepEqual(core.of("/v1/sessions").at(-1).body.source, { kind: "youtube", id: "zyxwvu9876" });
+  assert.ok(core.sessions.get([...core.sessions.keys()].at(-1)).source === sourceOf("zyxwvu9876"));
   assert.equal(core.of(/\/sync$/).at(-1).body.views.subs, null, "a new session syncs from null");
   const modelled = plain(await bg.dispatch(SYNC({ video_id: "zyxwvu9876", model: " large-v3-turbo ", cursor: "c_1" }), 1));
   assert.equal(modelled.opened, true);
@@ -642,7 +643,7 @@ test("a session JuraCore closed by itself is opened again once, and the tab gets
   assert.equal(answer.opened, true);
   assert.equal(answer.data.views.subs.full, true);
   assert.equal(core.of("/v1/sessions").length, 2);
-  assert.equal(core.of("/v1/sources").length, 2, "the video is resolved again before the session reopens");
+  assert.equal(core.of("/v1/sources").length, 0, "one call reopens it: the descriptor resolves again in it");
 });
 
 test("a model name the contract refuses never leaves the browser; one JuraCore refuses comes back as the model's error", async () => {
@@ -761,13 +762,16 @@ test("no registration without the enrichment capability or the anki.write scope"
 // ------------------------------------------------------------------ mining
 
 const ITEM = cueItem(1, 0, 3, "これはテスト字幕です").id;
+const FIELDS = { word: "", sentence: "", sentence_audio: "SentenceAudio", picture: "Picture" };
+// The content script's mine of the test cue, read in `session` (or in none).
 const MINE = (session, patch) => ({
   type: "mine",
+  videoId: "abcdef1234",
   body: {
     operation_id: "0123456789abcdef0123456789abcdef",
     kind: "attach",
-    selection: { session, item: ITEM, cursor: "c_2", range: [0, 3], text: "これはテスト字幕です" },
-    attach: { newest: true },
+    selection: { item: ITEM, range: [0, 3], text: "これはテスト字幕です", ...(session ? { session } : {}) },
+    attach: { newest: true, fields: FIELDS },
     ...patch,
   },
 });
@@ -781,18 +785,43 @@ async function minedSession(core, storage) {
   return { bg, session: synced.data && synced.data.session };
 }
 
-test("a mine is POST /v1/actions/anki.mine, its selection an item of the cue view, the body rebuilt from the contract's keys", async () => {
+test("a mine is POST /v1/actions/anki.mine, anchored on the video's source and the cue view's definition, the body rebuilt from the contract's keys", async () => {
   const core = fakeCore();
   const { bg, session } = await minedSession(core);
   const sent = MINE(session);
-  const res = plain(await bg.dispatch({ ...sent, body: { ...sent.body, extra: 1, selection: { ...sent.body.selection, view: "other", source: "x" } } }, 1));
+  const res = plain(await bg.dispatch({ ...sent, body: { ...sent.body, extra: 1, selection: { ...sent.body.selection, view: "other", source: "x", cursor: "c_2" },
+    attach: { newest: true, fields: { ...FIELDS, sentence: " Sentence ", Extra: "x", picture: "bad:name" } } } }, 1));
   assert.equal(res.ok, true);
   assert.equal(res.status, 200);
   assert.equal(res.data.outcome, "attached");
   const [call] = core.of(MINE_PATH);
-  // The view is always the one the session was opened with, whatever the tab said.
-  assert.deepEqual(call.body, { ...sent.body, selection: { session, view: "subs", item: ITEM, cursor: "c_2", range: [0, 3], text: "これはテスト字幕です" } });
+  // The source is the one JuraCore named for the video, the view its definition, never a name or
+  // a cursor, whatever the tab said; the fields only the four roles, each a field name or "".
+  assert.deepEqual(call.body, { operation_id: sent.body.operation_id, kind: "attach",
+    selection: { source: SOURCE, view: { kind: "cues" }, item: ITEM, range: [0, 3], text: "これはテスト字幕です", session },
+    attach: { newest: true, fields: { word: "", sentence: "Sentence", sentence_audio: "SentenceAudio", picture: "" } } });
   assert.equal(call.auth, TOKEN);
+});
+
+test("a mine after its session closed, and after a daemon restart, still reaches the line", async () => {
+  const core = fakeCore({ mineAnswer: () => ({ status: 503, body: { error: { code: "anki_unavailable", message: "AnkiConnect did not answer" } } }) });
+  const { bg, session } = await minedSession(core);
+  // The tab leaves the video: its session (and its enrichment registration) close.
+  await bg.dispatch({ type: "closeSession" }, 1);
+  assert.equal(core.sessions.size, 0);
+  const closed = plain(await bg.dispatch(MINE(session), 1));
+  assert.equal(closed.code, "anki_unavailable", "the line was found; only Anki is missing");
+  assert.equal(core.of(MINE_PATH)[0].body.selection.session, session, "a session gone falls back to the view's definition");
+  // A restart forgets which sources the grant reached: the mine resolves the video once more.
+  core.sources.clear();
+  const restarted = plain(await bg.dispatch(MINE(session), 1));
+  assert.equal(restarted.code, "anki_unavailable");
+  assert.equal(core.of(MINE_PATH).length, 3, "the 404, then the same body again");
+  assert.equal(core.of("/v1/sources").length, 1);
+  // A background that never saw the video resolves it before the first ask.
+  const fresh = loadBackground({ fetch: core.fetch, storage: authorized(core) });
+  assert.equal(plain(await fresh.dispatch(MINE(null), 1)).code, "anki_unavailable");
+  assert.equal(core.of("/v1/sources").length, 2);
 });
 
 test("a pending mine is passed on as 202; the content script's repeat carries the same operation id", async () => {
@@ -806,13 +835,15 @@ test("a pending mine is passed on as 202; the content script's repeat carries th
   const done = plain(await bg.dispatch(MINE(session), 1));
   assert.equal(done.data.state, "done");
   assert.equal(core.operations.get(MINE(session).body.operation_id), 2, "two asks, one operation");
+  assert.deepEqual(core.of(MINE_PATH)[0].body, core.of(MINE_PATH)[1].body, "the same body both times");
 });
 
-test("a create names its template; a mine with neither a template nor an explicit target, or no item of a session, is never sent", async () => {
+test("a create names its template; a mine with neither a template nor an explicit target, or no item, is never sent", async () => {
   const core = fakeCore();
   const { bg, session } = await minedSession(core);
   await bg.dispatch(MINE(session, { kind: "create", create: { template: "default", word: "領域" }, attach: undefined }), 1);
   assert.deepEqual(core.of(MINE_PATH)[0].body.create, { template: "default", word: "領域" });
+  assert.equal("attach" in core.of(MINE_PATH)[0].body, false);
   const sel = MINE(session).body.selection;
   for (const bad of [
     { kind: "create", create: { template: "Not A Template" } },
@@ -823,13 +854,13 @@ test("a create names its template; a mine with neither a template nor an explici
     { selection: { ...sel, session: "youtube:abcdef1234" } },
     { selection: { ...sel, item: 42 } },
     { selection: { ...sel, item: "" } },
-    { selection: { ...sel, cursor: null } },
     { selection: { ...sel, text: "" } },
   ]) {
     const res = plain(await bg.dispatch(MINE(session, bad), 1));
     assert.equal(res.ok, false, JSON.stringify(bad));
     assert.equal(res.code, "bad_request");
   }
+  assert.equal(plain(await bg.dispatch({ ...MINE(session), videoId: "../x" }, 1)).code, "bad_request");
   assert.equal(core.of(MINE_PATH).length, 1);
 });
 
