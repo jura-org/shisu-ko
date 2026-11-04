@@ -75,7 +75,10 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   (`publicAccess()`). The token goes only to a server that proved itself (`proveServer()`: `GET
   /v1/proof` with the grant id kept from the approval and a fresh nonce, no token; the MAC checked
   with WebCrypto in constant time against the port connected to; held until a request fails to
-  connect), else nothing is sent and the tab and popup say "JuraCore could not be verified". A 401 drops the token and asks again; a deny, a request nobody answered or a
+  connect), else nothing is sent and the tab and popup say "JuraCore could not be verified". The
+  access request's secret is held the same way: every poll is preceded by `GET
+  /v1/proof?request=<id>&nonce=` and goes out only when the MAC, keyed by the secret's SHA-256,
+  matches (`proveRequest()`); a proof the server does not know is a request gone. A 401 drops the token and asks again; a deny, a request nobody answered or a
   429 is asked again only from the popup's "Ask again". `/v1/info`'s `contract` must be `1.x` and a
   feature runs only on an advertised capability, a word of `/v1/info`'s open lists
   (`source_kinds`, `view_kinds`, `needs`, `actions`, written `source:youtube`, `view:cues`,
@@ -202,9 +205,12 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   is `POST /v1/actions/anki.mine` (`mineCue()` / `pumpMine()` in `content.js`): one 128-bit hex
   operation id per user action, repeated with the same body while JuraCore answers 202, `attach:
   {newest: true}` explicitly (or `create` from the popup's `mineTemplate`, never a built-in
-  layout), the selection naming the session, the cue's item id and the cursor of the answer it came
-  in, with the times and text the viewer saw (the background sets `view`); `stale_item` refetches
-  the whole list. `addon/tests/settings.test.js` holds that no file in `addon/` names `updateNoteFields`,
+  layout, and with the popup's field names as `attach.fields`, since the registration ends with the
+  session), the selection anchored on the video's source id and the view's definition `{kind:
+  "cues"}`, the cue's item id, the times and text the viewer saw, and the session only as a hint
+  (`mineBody()` / `anchorMine()`; no cursor), so a mine holds after its session closed; a 404 for
+  the source after a daemon restart resolves the video again once. `stale_item` refetches the
+  whole list. `addon/tests/settings.test.js` holds that no file in `addon/` names `updateNoteFields`,
   `storeMediaFile` or `addNote`, and that `browser.downloads` is used by `saveMine()` alone: the
   no-Anki fallback, which saves JuraCore's clip of the line and the frame the tab drew at the mine
   (JuraCore's frame when the tab could not draw one) to `Downloads/shisu-ko-mining` when JuraCore
@@ -236,16 +242,17 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
 - Live streams run on the stream's media clock (`getProgressState().current`), never on
   `video.currentTime`. Every read or seek of the playhead goes through `playhead()` /
   `seekPlayhead()`.
-- The background resolves a video to JuraCore's source (`POST /v1/sources {kind: "youtube", id}`,
-  `resolveSource()`) before every session it opens: a grant reaches only the sources it resolved
-  since the daemon started. A session's need is the playhead (`{around, paused}`, `aroundNeed()`),
-  restated on every sync, and it reads one view, `cues` under the name `CUE_VIEW` ("subs"), which
-  `content.js` keeps a copy of (`popup-copies.test.js`).
+- A session opens on the video's descriptor (`{kind: "youtube", id}`), which JuraCore resolves in
+  the same call and answers as `resolved`; each video's source id is kept with the sessions
+  (`videoSources`) for its mines. A session's need is the playhead (`{around, paused}`,
+  `aroundNeed()`), restated on every sync, and it reads one view, `cues` under the name `CUE_VIEW`
+  ("subs"), which `content.js` keeps a copy of (`popup-copies.test.js`). The status line decides on
+  the sync's `status.done` and `status.working` (`statusOf()`); `state` only names a known step.
 - A cue on the page is a view item: its opaque string id (`cue.key`, never parsed) under a
   page-local numeric `cue.id` that is never reused (`state.nextCueId`, `state.cueKeys`). The tab
   sends the view's cursor of the last answer it applied (an opaque string) and applies the diff
   (`applyCues()`: `full` drops everything; else `remove`, then `add`, an id already held making
-  way); each cue keeps the cursor of the answer it came in, which its mine names. The client half
+  way). The client half
   of the core's diff property is `content.test.js`'s "rebuilt from diffs" test. Coverage spans of
   two results that touch are one range (`coveredSpans()`).
 - Runtime data lives in `~/.shisu-ko` (`SHISUKO_HOME` overrides it): `venv/`, `models/`, `cache/`,

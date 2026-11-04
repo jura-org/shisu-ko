@@ -170,3 +170,23 @@ Alt+Shift+M never reaches an extension in headless Chromium (a browser command, 
 the mine went through the message the background's `onCommand` sends for it. Headless YouTube's
 player stalls or fails within seconds of a seek or about 45 s after a load, so the checks ran
 inside that time.
+
+## Sessions from a descriptor, anchored mines, the poll proof (2026-11-04, JuraCore dev 8324322)
+
+The same rig: the daemon built from dev with `cargo build -p juracore`, a fresh data dir, Anki at
+a dead port, a settings file with `language_patience_seconds`. Chromium 156 through Playwright
+and Firefox 159 through `web-ext run` (its temporary profile, headless, muted through prefs, no
+native host), both driven headless; Firefox over WebDriver BiDi, the popup opened as a trusted tab
+from the browser window's chrome scope (`MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1`), the background's
+`fetch` recorded through `runtime.getBackgroundPage()`.
+
+| Check | Chromium | Firefox |
+|---|---|---|
+| Access | `GET /v1/proof?request=` then the poll with the secret, the MAC recomputed apart from the extension and equal; the poll that fetched the token proved too; then the grant's proof | the same, two proof-and-poll pairs (pending, approved) |
+| Session | `POST /v1/sessions` with `source: {kind: youtube, id}`, no separate resolve; status `{state, done, working}` | the same |
+| Seek far past anything decoded | a line on screen at the new playhead 1.5 to 3.8 s after the seek; `transcribing`/`working` until the sync that brought the window's lines, then `ready`/`done` | 5.2 s, the same sequence |
+| Mine | selection `{source, view: {kind: cues}, item, range, text, session}`, `attach: {newest, fields}`; `failed`, `anki_unavailable` | the same |
+| Mine after the session closed | `DELETE /v1/sessions/<id>` (the background's own `closeAllSessions()`), then the line on screen mined naming that session: `failed`, `anki_unavailable`, no contract error; a sync of the old id answers 404 | `DELETE … 204`, then the mine: the same |
+
+The daemon logs each failed mine with its error code now. Alt+Shift+M reaches no extension in a
+headless browser; the mines went through the message the background's `onCommand` sends for it.
