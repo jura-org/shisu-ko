@@ -27,18 +27,28 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SCOPES = {"transcribe", "media", "anki.read", "anki.write", "models", "settings"}
-ALL_CAPABILITIES = ["clients", "sessions", "sources.youtube", "transcription", "deck", "anki.status", "anki.decks",
+ALL_CAPABILITIES = ["clients", "sessions", "transcription", "deck", "anki.status", "anki.decks",
                     "anki.note_types", "anki.templates", "mining.create", "mining.attach", "media.clip", "media.frame"]
-RESULT = "youtube_dQw4w9WgXcQ.0123456789abcdef"
+# /v1/info's open sets, as this build of JuraCore lists them.
+KINDS = {"source_kinds": ["youtube", "file", "upload"], "view_kinds": ["cues", "words"],
+         "needs": ["around", "spans", "all"], "actions": ["anki.mine"]}
+SOURCE = "src_5f1c09a2b7d34e6f8a90b1c2d3e4f5a6"  # every video's source here: the fake hashes nothing
+TAG = "0123456789abcdef"
+RESULT = f"{SOURCE}.{TAG}"
+VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
+VIEW_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 # The keys each request body may hold (the contract's additionalProperties: false).
 BODY_KEYS = {
     "access": {"name", "description", "scopes", "addon_id"},
-    "session": {"source", "language", "model", "words"},
-    "sync": {"playhead", "paused", "cursor", "words"},
-    "mine": {"operation_id", "kind", "selection", "create", "attach"},
-    "selection": {"source", "range", "text", "cue"},
-    "cue": {"result", "id", "revision"},
+    "session": {"source", "language", "model", "track", "need", "priority", "views"},
+    "youtube": {"kind", "id", "url"},
+    "need.around": {"around", "paused"},
+    "sync": {"need", "priority", "views"},
+    "view.cues": {"kind", "words"},
+    "view.words": {"kind"},
+    "mine": {"operation_id", "kind", "selection", "create", "attach", "picture", "audio"},
+    "selection": {"source", "session", "view", "item", "range", "text"},
     "create": {"template", "word", "reading", "meaning", "force", "fields", "highlight", "tags", "media"},
     "media": {"filename", "data"},
     "template": {"id", "name", "deck", "note_type", "fields", "tags", "audio", "duplicate_scope"},
@@ -98,8 +108,31 @@ def check_keys(kind: str, body) -> None:
 
 
 def cue(cid: int, start: float, end: float, text: str, result: str = RESULT) -> dict:
-    return {"result": result, "id": cid, "start": start, "end": end, "text": text,
+    """A cue item: its id is the result's tag and the cue id there (CueItem)."""
+    return {"id": f"{result.rsplit('.', 1)[1]}:{cid}", "start": start, "end": end, "text": text, "result": result,
             "words": [{"start": start, "end": end, "text": text}]}
+
+
+def check_need(need) -> dict:
+    """Need: the fake serves `around` only, as the portal states it."""
+    if not isinstance(need, dict) or "around" not in need:
+        raise BadRequest("need: around please")
+    check_keys("need.around", need)
+    if not isinstance(need["around"], (int, float)) or isinstance(need["around"], bool) or need["around"] < 0:
+        raise BadRequest("need.around")
+    if "paused" in need and not isinstance(need["paused"], bool):
+        raise BadRequest("need.paused")
+    return need
+
+
+def check_view(spec) -> dict:
+    """ViewSpec: a kind this build has, and only that kind's parameters."""
+    if not isinstance(spec, dict) or spec.get("kind") not in ("cues", "words"):
+        raise BadRequest("view kind: cues or words")
+    check_keys(f"view.{spec['kind']}", spec)
+    if "words" in spec and not isinstance(spec["words"], bool):
+        raise BadRequest("view words: a boolean")
+    return spec
 
 
 class FakeCore:
@@ -121,7 +154,8 @@ class FakeCore:
         self.cues = [cue(1, 1.0, 3.0, "今日は雨が降っています"), cue(2, 3.5, 6.0, "領域まで行きましょう"),
                      cue(3, 6.5, 9.0, "猫が好きです")]
         self.coverage = [{"span": [0.0, 60.0], "result": RESULT, "model": "large-v3"}]
-        self.status = "ready"
+        self.status = "ready"  # status.state
+        self.done, self.working = True, False
         self.error = None
         self.notices = []
         self.templates: dict[str, dict] = {}
@@ -137,6 +171,7 @@ class FakeCore:
         self.operations: dict[str, dict] = {}
         self.notes: list[dict] = []  # cards "added"
         self.log: list[dict] = []  # every request: method, path, headers, body
+        self.kinds = {k: list(v) for k, v in KINDS.items()}
         self.proofs: list[str] = []  # the kind of each proof answered: grant or request
 
     # ---- knobs for tests
@@ -149,8 +184,8 @@ class FakeCore:
         """A model switch or the creator's subtitles: the result's revision moves, its cues get new ids."""
         with self.lock:
             self.results[RESULT]["revision"] += 1
-            top = max(c["id"] for c in self.cues)
-            self.cues = [{**c, "id": top + i + 1} for i, c in enumerate(self.cues)]
+            top = max(int(c["id"].split(":")[1]) for c in self.cues)
+            self.cues = [{**c, "id": f"{TAG}:{top + i + 1}"} for i, c in enumerate(self.cues)]
 
     def sent(self, method: str, path: str) -> list[dict]:
         """The requests with this method whose path is `path`, or starts with it when it ends in /."""
@@ -163,7 +198,7 @@ class FakeCore:
         route = (method, path)
         # The browser check's controls: not JuraCore's, never asked by the portal.
         if route == ("GET", "/_fake/state"):
-            return 200, {"notes": self.notes, "mines": [r["body"] for r in self.sent("POST", "/v1/mine")],
+            return 200, {"notes": self.notes, "mines": [r["body"] for r in self.sent("POST", "/v1/actions/anki.mine")],
                          "sessions": len(self.sessions), "templates": self.templates,
                          "origins": [r["headers"].get("Origin") for r in self.log if r["path"].startswith("/v1/")]}
         if route == ("POST", "/_fake/revoke"):
@@ -200,7 +235,7 @@ class FakeCore:
             return 200, {kind: name, "port": self.port, "mac": mac}
         if route == ("GET", "/v1/info"):
             return 200, {"service": "juracore", "version": "0.0.0-fake", "contract": self.contract,
-                         "capabilities": self.capabilities}
+                         "capabilities": self.capabilities, **{k: list(v) for k, v in self.kinds.items()}}
         if route == ("POST", "/v1/clients/request"):
             check_keys("access", body)
             if not body.get("scopes") or set(body["scopes"]) - SCOPES:
@@ -235,12 +270,7 @@ class FakeCore:
         scopes = self.authorize(headers)
         if route == ("POST", "/v1/sessions"):
             need(scopes, "transcribe")
-            check_keys("session", body)
-            sid = "s_" + secrets.token_hex(16)
-            self.sessions[sid] = {"source": body["source"], "words": bool(body.get("words")), "cursor": 0, "sent": None}
-            return 201, {"id": sid, "source": body["source"], "language": "ja",
-                         "accepted": [{"model": "large-v3", "weights": None}], "words": bool(body.get("words")),
-                         "created_at": int(time.time() * 1000)}
+            return 201, self.open_session(body)
         m = re.fullmatch(r"/v1/sessions/(s_[0-9a-f]{32})(/sync)?", path)
         if m:
             need(scopes, "transcribe")
@@ -299,7 +329,7 @@ class FakeCore:
                     return error(400, "bad_request", f"{body['note_type']} has no field {name!r}", {"field": f"fields.{role}"})
             self.templates[body["id"]] = body
             return 200, body
-        if route == ("POST", "/v1/mine"):
+        if route == ("POST", "/v1/actions/anki.mine"):
             need(scopes, "anki.write")
             return self.mine(body)
         return error(404, "not_found", "no such route")
@@ -311,35 +341,99 @@ class FakeCore:
             raise Refused(401, "unauthorized", "no token, or an unknown one")
         return self.tokens[token]
 
+    def open_session(self, body: dict) -> dict:
+        """POST /v1/sessions: a source id this grant reaches, or a YouTube descriptor resolved here."""
+        check_keys("session", body)
+        source = body["source"]
+        resolved = None
+        if isinstance(source, dict):
+            check_keys("youtube", source)
+            if source.get("kind") not in self.kinds["source_kinds"]:
+                return error(400, "bad_request", f"source kind {source.get('kind')!r}",
+                             {"field": "source.kind", "kinds": self.kinds["source_kinds"]})
+            if source["kind"] != "youtube" or not VIDEO_ID_RE.match(str(source.get("id"))):
+                raise BadRequest("source: a YouTube id")
+            resolved = {"id": SOURCE, "kind": "youtube", "origin": {"kind": "youtube", "id": source["id"]},
+                        "meta": {"frames": True}}
+        elif source != SOURCE:
+            return error(404, "not_found", "no such source")
+        need_ = check_need(body["need"]) if "need" in body else None
+        views = body.get("views") or {}
+        if not isinstance(views, dict) or len(views) > 8 or not all(VIEW_NAME_RE.match(n) for n in views):
+            raise BadRequest("views")
+        for spec in views.values():
+            check_view(spec)
+        sid = "s_" + secrets.token_hex(16)
+        self.sessions[sid] = {"source": SOURCE, "need": need_, "views": views, "cursors": {}, "sent": {}}
+        opened = {"id": sid, "source": SOURCE, "language": body.get("language") or "ja",
+                  "accepted": [{"model": "large-v3", "weights": None}], "track": 0, "need": need_,
+                  "priority": "now" if need_ else "background", "views": views, "created_at": int(time.time() * 1000)}
+        if resolved:
+            opened["resolved"] = resolved
+        return opened
+
     def sync(self, sid: str, sess: dict, body: dict) -> dict:
-        view = {(c["result"], c["id"]): c for c in self.cues}
-        sent = sess["sent"]
-        full = sent is None or body.get("cursor") != sess["cursor"]
-        changed = [] if full else [r for r, rev in sess["revisions"].items() if self.results.get(r, {}).get("revision") != rev]
-        if full:
-            add, remove = list(view.values()), []
-        else:
-            add = [c for k, c in view.items() if k not in sent or k[0] in changed]
-            remove = [{"result": r, "id": i} for (r, i) in sent if (r, i) not in view and r not in changed]
-        sess["cursor"] += 1
-        sess["sent"] = set(view)
-        sess["revisions"] = {r: info["revision"] for r, info in self.results.items()}
-        words = sess["words"]
-        cues = [c if words else {k: v for k, v in c.items() if k not in ("words", "src")} for c in add]
-        answer = {"session": sid, "status": self.status, "error": self.error,
-                  "source": {"title": "Fixture video", "duration": 120.0, "live": False},
-                  "language": {"heard": None, "paused": False}, "busy": False, "results": self.results,
-                  "cues": {"cursor": sess["cursor"], "full": full, "drop_results": changed, "remove": remove, "add": cues},
-                  "coverage": self.coverage, "failed": [], "speech": [], "notices": self.notices}
+        if "need" in body:
+            sess["need"] = check_need(body["need"])
+        asked = body.get("views") or {}
+        if not isinstance(asked, dict):
+            raise BadRequest("views")
+        diffs = {}
+        for name, cursor in asked.items():
+            spec = sess["views"].get(name)
+            if spec is None:
+                return error(400, "bad_request", f"the session reads no view {name!r}", {"field": "views"})
+            if cursor is not None and not isinstance(cursor, str):
+                raise BadRequest("views: a cursor or null")
+            diffs[name] = self.diff(sess, name, spec, cursor)
+        status = {"state": self.status, "done": self.done, "working": self.working, "error": self.error}
         if self.status == "error":
-            answer.update({"retrying": True, "retry_in": 8.0})
-        return answer
+            status.update({"retrying": True, "retry_in": 8.0})
+        return {"session": sid, "status": status, "progress": {"covered": 60.0, "total": 120.0},
+                "need": sess["need"], "priority": "now",
+                "source": {"title": "Fixture video", "duration": 120.0, "live": False},
+                "language": {"heard": None, "paused": False}, "busy": False, "results": self.results,
+                "coverage": self.coverage, "failed": [], "speech": [], "notices": self.notices, "views": diffs}
+
+    def diff(self, sess: dict, name: str, spec: dict, cursor) -> dict:
+        """One view's ViewDiff: full for any cursor but the last one issued, else what changed."""
+        items = {c["id"]: c if spec.get("words") else {k: v for k, v in c.items() if k not in ("words", "src")}
+                 for c in self.cues}
+        last = sess["cursors"].get(name)
+        sent = sess["sent"].get(name)
+        full = sent is None or cursor is None or cursor != last
+        if full:
+            add, remove = list(items.values()), []
+        else:
+            add = [c for i, c in items.items() if i not in sent or sent[i] != c]
+            remove = [i for i in sent if i not in items or sent[i] != items[i]]
+        number = int((last or "c_0")[2:]) + 1
+        sess["cursors"][name] = f"c_{number}"
+        sess["sent"][name] = dict(items)
+        return {"cursor": f"c_{number}", "full": full, "remove": remove,
+                "add": sorted(add, key=lambda c: (c["start"], c["end"], c["id"]))}
 
     def mine(self, body: dict):
         check_keys("mine", body)
-        check_keys("selection", body["selection"])
-        if "cue" in body["selection"]:
-            check_keys("cue", body["selection"]["cue"])
+        selection = body["selection"]
+        check_keys("selection", selection)
+        if not all(k in selection for k in ("source", "view", "item", "range", "text")):
+            raise BadRequest("selection: source, view, item, range and text")
+        view = selection["view"]
+        if isinstance(view, str):
+            if "session" not in selection:
+                return error(400, "bad_request", "a view name needs its session", {"field": "selection.view"})
+            if selection["session"] not in self.sessions:
+                return error(404, "not_found", "no such session")
+        else:
+            check_view(view)
+        if selection["source"] != SOURCE:
+            return error(404, "not_found", "no such source")
+        rng = selection["range"]
+        if not (isinstance(rng, list) and len(rng) == 2 and all(isinstance(x, (int, float)) for x in rng)):
+            raise BadRequest("selection.range")
+        if not isinstance(selection["text"], str) or not 1 <= len(selection["text"]) <= 2000:
+            raise BadRequest("selection.text")
         if body["kind"] != "create" or "create" not in body:
             raise BadRequest("the fake only creates")
         check_keys("create", body["create"])
@@ -353,10 +447,9 @@ class FakeCore:
             return error(409, "operation_conflict", "this operation id was used with another request")
         if held:
             return self.operation_status(held, repeat=True)
-        ref = body["selection"].get("cue")
-        if ref and not any(c["result"] == ref["result"] and c["id"] == ref["id"] for c in self.cues):
-            return error(409, "stale_cue", f"cue {ref['id']} is no longer in its result",
-                         {"result": ref["result"], "id": ref["id"], "revision": ref["revision"]})
+        item = selection["item"]
+        if not any(c["id"] == item for c in self.cues):
+            return error(409, "stale_item", f"item {item} is no longer in its view", {"item": item})
         if self.anki_down:
             return error(503, "anki_unavailable", "AnkiConnect did not answer", retry_after=5)
         template = self.templates.get(body["create"]["template"])
@@ -524,13 +617,14 @@ class Squatter:
                 squatter.paths.append(urllib.parse.urlsplit(self.path).path)
                 path = urllib.parse.urlsplit(self.path).path
                 if path == "/v1/info":
-                    body = {"service": "juracore", "version": "0", "contract": "1.0", "capabilities": ALL_CAPABILITIES}
+                    body = {"service": "juracore", "version": "0", "contract": "1.0", "capabilities": ALL_CAPABILITIES,
+                            **KINDS}
                 elif path == "/v1/proof":
                     q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
                     kind = "grant" if "grant" in q else "request"
                     body = {kind: q.get(kind), "port": self.server.server_address[1], "mac": "0" * 64}
                 else:
-                    body = {"cues": {"cursor": 1, "full": True, "drop_results": [], "remove": [], "add": []}}
+                    body = {"views": {"subs": {"cursor": "c_1", "full": True, "remove": [], "add": []}}}
                 data = json.dumps(body).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")

@@ -261,7 +261,7 @@
       case "decoding":
         return { text: S.decodingAudio, error: false };
       case "error": {
-        const when = d.retrying === false ? S.gaveUp : Number.isFinite(d.retry_in) ? S.retryingIn(Math.round(d.retry_in)) : S.retryingLower;
+        const when = d.retrying === false || d.working === false ? S.gaveUp : Number.isFinite(d.retry_in) ? S.retryingIn(Math.round(d.retry_in)) : S.retryingLower;
         return { text: S.serverError(when, d.error), error: true };
       }
       case "ready": {
@@ -273,12 +273,18 @@
         return { text: S.readyTo(formatTime(ahead), d.busy), error: false };
       }
       default:
+        // A state this page has no words for (JuraCore's set is open): named as it is, and
+        // `working` alone says whether more is on its way.
+        if (d.status && d.working === false && !d.done) return { text: S.serverState(d.status), error: true };
         return { text: d.status ? S.serverState(d.status) : S.waitingForServer, error: false };
     }
   }
 
   // What the watch view says about the server: only what changes what the viewer does next.
   // {text, busy} or null; null means healthy, and nothing is shown.
+  // The session states the page has words for; JuraCore may send others (its set is open).
+  const KNOWN_STATES = ["pending", "downloading", "decoding", "transcribing", "ready", "error", "evicted", "connecting"];
+
   function watchStatus(view) {
     const S = STRINGS;
     // The heartbeat keeps going in every one of these states; the words only say what happens next.
@@ -289,15 +295,18 @@
     if (d.transcription === false) return { text: S.noTranscription, busy: false };
     if (d.language_paused) return { text: S.languagePaused, busy: false };
     if (d.status === "error") {
-      // Only a server that says it gave up makes the error final. One that says nothing (before
-      // server-side backoff) retries the fetch when a later heartbeat arrives, so it is retrying too.
-      if (d.retrying === false) return { text: S.unavailable, busy: false };
+      // Only a server that says it gave up makes the error final (no retry, or JuraCore not
+      // working toward the need). One that says nothing retries the fetch when a later heartbeat
+      // arrives, so it is retrying too.
+      if (d.retrying === false || d.working === false) return { text: S.unavailable, busy: false };
       const left = retryLeft(view);
       return { text: left === null ? S.retrying : S.retryingCountdown(left), busy: true };
     }
     if (d.model_loading || ["pending", "downloading", "decoding", "connecting"].includes(d.status)) {
       return { text: S.transcribing, busy: true };
     }
+    // A state the page does not know: JuraCore's closed facts decide.
+    if (d.status && !KNOWN_STATES.includes(d.status) && d.working === true) return { text: S.transcribing, busy: true };
     if (d.status === "ready") {
       const duration = d.duration || 0;
       if (coveredUntil(d.covered, view.t) === null && !(duration && view.t >= duration - 1)) {
@@ -1102,8 +1111,11 @@
   //
   // /api/sync's `cues` is what changed since the cursor the page sent: {cursor, full, remove, add}
   // in page ids, which the portal never reuses within a session. `full` replaces everything held.
-  // Which held ids go, and which of `add` are new; a cue already held is never replaced (an id
-  // names one line for good).
+  // Which held ids go, and which of `add` are new; a cue already held is replaced only when it is
+  // removed and added in the same diff (JuraCore's way of saying its content changed). The cursor
+  // is JuraCore's view cursor, an opaque string the page echoes.
+  const VIEW_CURSOR_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+
   function cueDiff(heldIds, diff) {
     const add = Array.isArray(diff && diff.add) ? diff.add : [];
     const remove = new Set();
@@ -1114,7 +1126,8 @@
       for (const id of Array.isArray(diff && diff.remove) ? diff.remove : []) if (heldIds.has(Number(id))) remove.add(Number(id));
     }
     const fresh = add.filter((c) => c && (remove.has(Number(c.id)) || !heldIds.has(Number(c.id))));
-    return { remove, add: fresh, cursor: Number.isSafeInteger(diff && diff.cursor) ? diff.cursor : null };
+    const cursor = diff && typeof diff.cursor === "string" && VIEW_CURSOR_RE.test(diff.cursor) ? diff.cursor : null;
+    return { remove, add: fresh, cursor };
   }
 
   function hasKanji(text) {

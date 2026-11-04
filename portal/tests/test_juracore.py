@@ -184,24 +184,39 @@ def test_the_core_must_be_on_this_computer():
 # ---------------------------------------------------------------- sessions and cues
 
 
-def test_sync_opens_a_session_with_word_timings_and_names_cues_by_page_id(tmp_path, core):
+def test_sync_opens_a_session_from_the_videos_descriptor_and_names_cues_by_page_id(tmp_path, core):
     fake, port = core
     services = online(tmp_path, port)
     first = page_sync(services)
     opened = fake.sent("POST", "/v1/sessions")[0]["body"]
-    assert opened == {"source": f"youtube:{VIDEO}", "model": "default", "words": True}
+    # One call: the descriptor (JuraCore resolves it), the playhead as the need, one cue view.
+    assert opened == {"source": {"kind": "youtube", "id": VIDEO}, "model": "default", "need": {"around": 2.0},
+                      "views": {"subs": {"kind": "cues", "words": True}}}
+    assert services.sessions[(VIEWER, VIDEO)].source == fake_core.SOURCE  # the resolved source id
     assert first["cues"]["full"] and [c["id"] for c in first["cues"]["add"]] == [1, 2, 3]
     assert first["cues"]["add"][0]["words"][0]["text"] == "今日は雨が降っています"
     assert "result" not in first["cues"]["add"][0]  # the page never sees JuraCore's ids
     assert first["covered"] == [[0.0, 60.0]] and first["status"] == "ready" and first["transcription"]
+    assert first["done"] is True and first["working"] is False
     assert first["title"] == "Fixture video" and first["language"] == "ja"
     sync_body = fake.sent("POST", "/v1/sessions/")[-1]["body"]
-    assert sync_body == {"playhead": 2.0, "paused": False, "cursor": None}
+    assert sync_body == {"need": {"around": 2.0}, "views": {"subs": None}}
+    assert first["cues"]["cursor"] == "c_1"  # JuraCore's view cursor, passed on as it is
     # The page echoes the cursor and its session: only what changed comes back.
-    second = page_sync(services, session=first["session"], cursor=first["cues"]["cursor"])
+    second = page_sync(services, session=first["session"], cursor=first["cues"]["cursor"], paused=True)
     assert not second["cues"]["full"] and second["cues"]["add"] == [] and second["cues"]["remove"] == []
-    assert fake.sent("POST", "/v1/sessions/")[-1]["body"]["cursor"] == first["cues"]["cursor"]
+    assert fake.sent("POST", "/v1/sessions/")[-1]["body"] == {"need": {"around": 2.0, "paused": True},
+                                                              "views": {"subs": "c_1"}}
     assert len(fake.sent("POST", "/v1/sessions")) == 1  # one session for the page
+
+
+def test_an_item_whose_content_changed_is_replaced_under_its_page_id(tmp_path, core):
+    fake, port = core
+    services = online(tmp_path, port)
+    first = page_sync(services)
+    fake.cues[1] = {**fake.cues[1], "text": "領域まで行こう"}  # the same item id, new content
+    after = page_sync(services, session=first["session"], cursor=first["cues"]["cursor"])
+    assert after["cues"]["remove"] == [2] and [(c["id"], c["text"]) for c in after["cues"]["add"]] == [(2, "領域まで行こう")]
 
 
 def test_a_lost_answer_costs_one_full_resend(tmp_path, core):
@@ -217,8 +232,12 @@ def test_a_cursor_from_another_session_is_never_sent(tmp_path, core):
     fake, port = core
     services = online(tmp_path, port)
     page_sync(services)
-    page_sync(services, session="0000000000000000", cursor=1)
-    assert fake.sent("POST", "/v1/sessions/")[-1]["body"]["cursor"] is None
+    page_sync(services, session="0000000000000000", cursor="c_1")
+    assert fake.sent("POST", "/v1/sessions/")[-1]["body"]["views"] == {"subs": None}
+    # Nor a cursor that is no cursor.
+    key = services.sessions[(VIEWER, VIDEO)].key
+    page_sync(services, session=key, cursor="c 1; drop")
+    assert fake.sent("POST", "/v1/sessions/")[-1]["body"]["views"] == {"subs": None}
 
 
 def test_a_rebuild_removes_the_old_lines_and_adds_the_new(tmp_path, core):
@@ -245,11 +264,20 @@ def test_an_errored_session_passes_on_the_retry(tmp_path, core):
     fake, port = core
     services = online(tmp_path, port)
     fake.status, fake.error = "error", {"code": "internal", "message": "Sign in to confirm you're not a bot"}
+    fake.done, fake.working = False, True
     answer = page_sync(services)
     assert answer["status"] == "error" and answer["retrying"] is True and answer["retry_in"] == 8.0
-    assert answer["error"] == "Sign in to confirm you're not a bot"
-    fake.status, fake.error = "ready", None
+    assert answer["error"] == "Sign in to confirm you're not a bot" and answer["working"] is True
+    fake.status, fake.error, fake.done, fake.working = "ready", None, True, False
     assert "retrying" not in page_sync(services)
+
+
+def test_a_state_the_portal_does_not_know_is_passed_on_with_its_facts(tmp_path, core):
+    fake, port = core
+    services = online(tmp_path, port)
+    fake.status, fake.done, fake.working = "queued", False, True  # a newer core's word
+    answer = page_sync(services)
+    assert (answer["status"], answer["done"], answer["working"]) == ("queued", False, True)
 
 
 def test_a_missing_capability_is_said_not_waited_for(tmp_path, core):
@@ -264,6 +292,17 @@ def test_a_missing_capability_is_said_not_waited_for(tmp_path, core):
         page_sync(services)
     status, body = portal.core_failure(caught.value, services.core)
     assert status == 501 and body["missing"] == "sessions"
+
+
+@pytest.mark.parametrize("names, word", [("source_kinds", "youtube"), ("view_kinds", "cues"), ("needs", "around")])
+def test_a_kind_juracore_does_not_list_is_said_not_asked_for(tmp_path, core, names, word):
+    fake, port = core
+    fake.kinds[names] = [k for k in fake.kinds[names] if k != word]
+    services = online(tmp_path, port)
+    with pytest.raises(portal.CoreError) as caught:
+        page_sync(services)
+    status, body = portal.core_failure(caught.value, services.core)
+    assert status == 501 and body["missing"] == f"{names}:{word}" and not fake.sent("POST", "/v1/sessions")
 
 
 def test_the_page_leaving_closes_its_session(tmp_path, core):
@@ -400,23 +439,25 @@ def mine_body(sync, **change):
             "reading": "りょういき", "definition": "territory", "job_id": "a1b2c3d4e5f6a1b2c3d4e5f6", **change}
 
 
-def test_a_mine_is_one_create_operation_with_the_cue_and_its_revision(tmp_path, core):
+def test_a_mine_is_one_create_operation_on_the_lines_view_item(tmp_path, core):
     fake, port = core
     services = online(tmp_path, port)
     own_template(services)
     sync = page_sync(services)
     status, answer = services.mine(mine_body(sync))
     assert status == 200 and answer["ok"] and answer["word"] == "領域"
-    sent = fake.sent("POST", "/v1/mine")[0]["body"]
+    sent = fake.sent("POST", "/v1/actions/anki.mine")[0]["body"]
+    sid = services.sessions[(VIEWER, VIDEO)].sid
+    # Anchored on the source and the view's definition, the session beside them; no cursor.
     assert sent == {"operation_id": "a1b2c3d4e5f6a1b2c3d4e5f6", "kind": "create",
-                    "selection": {"source": f"youtube:{VIDEO}", "range": [3.5, 6.0], "text": "領域まで行きましょう",
-                                  "cue": {"result": fake_core.RESULT, "id": 2, "revision": 1}},
+                    "selection": {"source": fake_core.SOURCE, "session": sid, "view": {"kind": "cues", "words": True},
+                                  "item": f"{fake_core.TAG}:2", "range": [3.5, 6.0], "text": "領域まで行きましょう"},
                     "create": {"template": "shisu-ko-portal", "word": "領域", "reading": "りょういき",
                                "meaning": "territory", "highlight": [0, 2]}}
     # The page asks again with the same job (its answer was lost): the same body, no second card.
     status, again = services.mine(mine_body(sync))
     assert status == 200 and again["note"] == answer["note"] and len(fake.notes) == 1
-    assert fake.sent("POST", "/v1/mine")[-1]["body"] == sent
+    assert fake.sent("POST", "/v1/actions/anki.mine")[-1]["body"] == sent
 
 
 def test_a_pending_mine_asks_again_with_the_same_body(tmp_path, core, monkeypatch):
@@ -426,12 +467,12 @@ def test_a_pending_mine_asks_again_with_the_same_body(tmp_path, core, monkeypatc
     services = online(tmp_path, port)
     own_template(services)
     status, answer = services.mine(mine_body(page_sync(services)))
-    posts = fake.sent("POST", "/v1/mine")
+    posts = fake.sent("POST", "/v1/actions/anki.mine")
     assert status == 200 and answer["ok"] and len(posts) == 3 and len(fake.notes) == 1
     assert all(p["body"] == posts[0]["body"] for p in posts)
 
 
-def test_a_mine_after_a_rebuild_is_a_stale_cue_and_writes_nothing(tmp_path, core):
+def test_a_mine_after_a_rebuild_is_a_stale_item_and_writes_nothing(tmp_path, core):
     fake, port = core
     services = online(tmp_path, port)
     own_template(services)
@@ -440,13 +481,13 @@ def test_a_mine_after_a_rebuild_is_a_stale_cue_and_writes_nothing(tmp_path, core
     with pytest.raises(portal.CoreError) as caught:
         services.mine(mine_body(sync))
     status, body = portal.core_failure(caught.value, services.core)
-    assert status == 409 and body["stale"] and fake.notes == []
+    assert status == 409 and body["stale"] and body["code"] == "stale_item" and fake.notes == []
     # Once synced, a line the session no longer holds is stale before JuraCore is asked.
     page_sync(services, session=sync["session"], cursor=sync["cues"]["cursor"])
-    asked = len(fake.sent("POST", "/v1/mine"))
+    asked = len(fake.sent("POST", "/v1/actions/anki.mine"))
     with pytest.raises(portal.CoreError, match="mine it again"):
         services.mine(mine_body(sync, job_id="b" * 24))
-    assert len(fake.sent("POST", "/v1/mine")) == asked
+    assert len(fake.sent("POST", "/v1/actions/anki.mine")) == asked
 
 
 def test_a_mine_outcome_reaches_the_page(tmp_path, core):
@@ -457,7 +498,7 @@ def test_a_mine_outcome_reaches_the_page(tmp_path, core):
     status, answer = services.mine(mine_body(sync, term="猫", job_id="c" * 24))
     assert status == 409 and answer["duplicate"]
     status, answer = services.mine(mine_body(sync, term="猫", force=True, job_id="d" * 24))
-    assert status == 200 and answer["ok"] and fake.sent("POST", "/v1/mine")[-1]["body"]["create"]["force"] is True
+    assert status == 200 and answer["ok"] and fake.sent("POST", "/v1/actions/anki.mine")[-1]["body"]["create"]["force"] is True
     fake.anki_down = True
     with pytest.raises(portal.CoreError) as caught:
         services.mine(mine_body(sync, job_id="e" * 24))
@@ -471,7 +512,29 @@ def test_no_template_no_mine(tmp_path, core):
     services = online(tmp_path, port)
     with pytest.raises(portal.UpstreamError) as caught:
         services.mine(mine_body(page_sync(services)))
-    assert caught.value.status == 428 and not fake.sent("POST", "/v1/mine")
+    assert caught.value.status == 428 and not fake.sent("POST", "/v1/actions/anki.mine")
+
+
+def test_a_mine_outlives_the_session_it_was_read_in(tmp_path, core):
+    fake, port = core
+    services = online(tmp_path, port)
+    own_template(services)
+    sync = page_sync(services)
+    fake.sessions.clear()  # JuraCore closed it (idle, a restart of the session table)
+    status, answer = services.mine(mine_body(sync))
+    assert status == 200 and answer["ok"] and len(fake.notes) == 1
+
+
+def test_mining_needs_the_anki_mine_action(tmp_path, core):
+    fake, port = core
+    fake.kinds["actions"] = []
+    services = online(tmp_path, port)
+    own_template(services)
+    with pytest.raises(portal.CoreError) as caught:
+        services.mine(mine_body(page_sync(services)))
+    assert caught.value.details["capability"] == "actions:anki.mine"
+    assert not fake.sent("POST", "/v1/actions/anki.mine")
+    assert "cannot create cards" in portal.core_hint(services.core.public())
 
 
 def test_mining_needs_its_capability(tmp_path, core):
@@ -482,7 +545,7 @@ def test_mining_needs_its_capability(tmp_path, core):
     with pytest.raises(portal.CoreError) as caught:
         services.mine(mine_body(page_sync(services)))
     assert portal.core_failure(caught.value, services.core)[1]["missing"] == "mining.create"
-    assert not fake.sent("POST", "/v1/mine")
+    assert not fake.sent("POST", "/v1/actions/anki.mine")
 
 
 def test_a_narrowed_grant_is_respected(tmp_path, core):
@@ -586,7 +649,7 @@ def test_a_slow_answer_is_not_offline(tmp_path):
     core = portal.Core(("127.0.0.1", 9), tmp_path / "juracore.json", transport=slow)
     core.state, core.token, core.proven = "online", "jct_" + "0" * 64, True
     with pytest.raises(portal.CoreError) as caught:
-        core.call("POST", "/v1/mine", {})
+        core.call("POST", "/v1/actions/anki.mine", {})
     assert caught.value.code == "timeout" and core.state == "online"
 
 
@@ -614,7 +677,7 @@ def test_fields_no_role_fills_are_rendered_through_yomitan_and_sent_with_their_f
                                    "Audio": "{audio}"})
     sync = page_sync(services)
     status, answer = services.mine(mine_body(sync, extra_tags=["phone", "Bad Tag", "x" * 40]))
-    sent = fake.sent("POST", "/v1/mine")[-1]["body"]["create"]
+    sent = fake.sent("POST", "/v1/actions/anki.mine")[-1]["body"]["create"]
     assert status == 200 and answer["ok"]
     # The word audio and the image the glossary shows go as bytes, under names JuraCore takes; the
     # fields name them so. A file no field names stays home.
@@ -663,10 +726,10 @@ def test_a_plain_sentence_field_is_not_bolded_and_a_bad_span_sends_none(tmp_path
     own_template(services, layout={**LAYOUT, "Sentence": "{portal-sentence}"})
     sync = page_sync(services)
     services.mine(mine_body(sync))
-    assert "highlight" not in fake.sent("POST", "/v1/mine")[-1]["body"]["create"]
+    assert "highlight" not in fake.sent("POST", "/v1/actions/anki.mine")[-1]["body"]["create"]
     own_template(services)
     services.mine(mine_body(sync, span=[5, 99], job_id="f" * 24))
-    assert "highlight" not in fake.sent("POST", "/v1/mine")[-1]["body"]["create"]
+    assert "highlight" not in fake.sent("POST", "/v1/actions/anki.mine")[-1]["body"]["create"]
 
 
 def test_split_layout_and_utf16_spans():

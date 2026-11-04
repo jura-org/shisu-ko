@@ -106,6 +106,18 @@ test("statusText speaks plainly", () => {
   assert.match(L.statusText({ data: { ...ready, covered: [[0, 600]] }, t: 10, cueCount: 5 }).text, /to the end/);
   assert.equal(L.statusText({ data: { status: "error", error: "boom" } }).error, true);
   assert.match(L.statusText({ data: { status: "error", error: "HTTP 403", retrying: false } }).text, /gave up\): HTTP 403/);
+  // JuraCore not working toward the need is final too, retry flag or not.
+  assert.match(L.statusText({ data: { status: "error", error: "HTTP 403", working: false } }).text, /gave up\): HTTP 403/);
+});
+
+test("a state the page has no words for: JuraCore's done and working decide", () => {
+  // The state set is open: a newer core's word is named as it is, never branched on.
+  assert.deepEqual(L.statusText({ data: { status: "queued", done: false, working: true } }), { text: L.STRINGS.serverState("queued"), error: false });
+  assert.equal(L.statusText({ data: { status: "queued", done: false, working: false } }).error, true);
+  assert.deepEqual(L.watchStatus({ data: { status: "queued", done: false, working: true }, t: 0 }), { text: L.STRINGS.transcribing, busy: true });
+  assert.equal(L.watchStatus({ data: { status: "queued", done: true, working: false }, t: 0 }), null);
+  // A known state keeps its words: transcribing is quiet in the watch view, as before.
+  assert.equal(L.watchStatus({ data: { status: "transcribing", done: false, working: true, covered: [[0, 30]] }, t: 1 }), null);
 });
 
 test("statusText and watchStatus say what JuraCore lacks before anything else", () => {
@@ -121,17 +133,19 @@ test("statusText and watchStatus say what JuraCore lacks before anything else", 
   assert.deepEqual(L.watchStatus({ data: none, t: 0 }), { text: L.STRINGS.noTranscription, busy: false });
 });
 
-test("cueDiff: full keeps what it names, a delta removes and adds, a held id is never replaced", () => {
+test("cueDiff: full keeps what it names, a delta removes and adds, a held id is replaced only when removed", () => {
   const held = new Set([1, 2, 3]);
-  const full = L.cueDiff(held, { cursor: 7, full: true, remove: [], add: [{ id: 2 }, { id: 3 }, { id: 4 }] });
+  const full = L.cueDiff(held, { cursor: "c_7", full: true, remove: [], add: [{ id: 2 }, { id: 3 }, { id: 4 }] });
   assert.deepEqual([...full.remove], [1]);
   assert.deepEqual(full.add.map((c) => c.id), [4]);
-  assert.equal(full.cursor, 7);
-  const delta = L.cueDiff(held, { cursor: 8, full: false, remove: [3, 9], add: [{ id: 3 }, { id: 2 }, { id: 5 }] });
+  assert.equal(full.cursor, "c_7"); // JuraCore's view cursor, opaque
+  const delta = L.cueDiff(held, { cursor: "c_8", full: false, remove: [3, 9], add: [{ id: 3 }, { id: 2 }, { id: 5 }] });
   assert.deepEqual([...delta.remove], [3]); // 9 was never held
-  assert.deepEqual(delta.add.map((c) => c.id), [3, 5]); // 3 comes back; 2 is held already
+  assert.deepEqual(delta.add.map((c) => c.id), [3, 5]); // 3 comes back (its content changed); 2 is held already
   assert.deepEqual(L.cueDiff(held, null), { remove: new Set(), add: [], cursor: null });
-  assert.equal(L.cueDiff(held, { cursor: "x" }).cursor, null);
+  assert.equal(L.cueDiff(held, { cursor: 7 }).cursor, null); // the old numeric cursors are not echoed
+  assert.equal(L.cueDiff(held, { cursor: "c 7; x" }).cursor, null);
+  assert.equal(L.cueDiff(held, { cursor: "x".repeat(65) }).cursor, null);
 });
 
 test("formatTime", () => {
@@ -252,6 +266,7 @@ test("retry wording: countdown, unknown, final", () => {
   assert.deepEqual(L.watchStatus({ data: { ...err, retrying: true, retry_in: 8 }, receivedAt: 1000, now: 3500 }), { text: "Retrying in 6 s…", busy: true });
   assert.deepEqual(L.watchStatus({ data: err }), { text: "Retrying…", busy: true });
   assert.deepEqual(L.watchStatus({ data: { ...err, retrying: false } }), { text: "Subtitles unavailable", busy: false });
+  assert.deepEqual(L.watchStatus({ data: { ...err, working: false } }), { text: "Subtitles unavailable", busy: false });
 });
 
 test("resumeTime: ?t= wins, near start and near end start over", () => {

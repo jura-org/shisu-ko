@@ -44,9 +44,9 @@ from pathlib import Path
 
 # ---------------------------------------------------------------- the card
 #
-# A mined word becomes a card through JuraCore (POST /v1/mine, kind create) from a card template:
-# a deck, a note type, and which field holds each role (word, reading, sentence, sentence audio,
-# picture, meaning, source). JuraCore stores the templates, validates them against Anki and fills
+# A mined word becomes a card through JuraCore (POST /v1/actions/anki.mine, kind create) from a card
+# template: a deck, a note type, and which field holds each role (word, reading, sentence, sentence
+# audio, picture, meaning, source). JuraCore stores the templates, validates them against Anki and fills
 # the roles. The portal's own template (PORTAL_TEMPLATE) is set up in the page as a layout, one
 # template string per field of the note type, as the portal always wrote them: a field holding
 # exactly a role's marker becomes that role, and every other field is rendered here, through the
@@ -728,6 +728,9 @@ SECRET_RE = re.compile(r"^jcr_[0-9a-f]{64}$")
 CONTRACT_RE = re.compile(r"^1\.[0-9]+$")
 SESSION_ID_RE = re.compile(r"^s_[0-9a-f]{32}$")
 GRANT_RE = re.compile(r"^g_[0-9a-f]{32}$")
+SOURCE_ID_RE = re.compile(r"^src_[0-9a-f]{32}$")
+# /v1/info's open sets: a word in one is a kind (or need, or action) this JuraCore serves.
+CORE_KIND_LISTS = ("source_kinds", "view_kinds", "needs", "actions")
 PROOF_CONTEXT = "juracore-proof-v1"
 SOCKET_NAME = "juracore.sock"
 # What the page is told about an access the portal does not have yet.
@@ -1034,7 +1037,8 @@ class Core:
             return self.info
         _, info = self.call("GET", "/v1/info", auth=False, timeout=5)
         ok = (isinstance(info, dict) and info.get("service") == "juracore"
-              and CONTRACT_RE.match(str(info.get("contract"))) and isinstance(info.get("capabilities"), list))
+              and CONTRACT_RE.match(str(info.get("contract"))) and isinstance(info.get("capabilities"), list)
+              and all(isinstance(info.get(name), list) for name in CORE_KIND_LISTS))
         with self.lock:
             self.info = info if ok else None
             self.info_at = self.clock()
@@ -1048,12 +1052,19 @@ class Core:
         return self.info
 
     def has(self, capability: str) -> bool:
+        """A capability, or "<list>:<word>" for a word of one of /v1/info's open sets
+        (`source_kinds:youtube`, `view_kinds:cues`, `needs:around`, `actions:anki.mine`)."""
         info = self.info
-        return bool(info) and capability in info.get("capabilities", [])
+        if not info:
+            return False
+        name, _, word = capability.partition(":")
+        if word and name in CORE_KIND_LISTS:
+            return word in (info.get(name) or [])
+        return capability in info.get("capabilities", [])
 
     def require(self, scope: str, *capabilities: str) -> None:
         """Raise CoreError unless the portal holds a token with `scope` and JuraCore advertises
-        every capability: the page then says what is missing instead of waiting."""
+        every capability (has()'s names): the page then says what is missing instead of waiting."""
         if self.state != "online" or not self.token:
             raise CoreError("unauthorized", CORE_WAITING.get(self.state, CORE_WAITING["waiting"]), 401)
         if scope not in self.scopes:
@@ -1070,7 +1081,8 @@ class Core:
             return {"state": self.state, "message": CORE_WAITING.get(self.state) if self.state != "online" else None,
                     "request": self.pending["id"] if self.pending and self.state == "waiting" else None,
                     "error": self.error, "version": info.get("version"), "contract": info.get("contract"),
-                    "capabilities": list(info.get("capabilities") or []), "scopes": list(self.scopes)}
+                    "capabilities": list(info.get("capabilities") or []), "scopes": list(self.scopes),
+                    **{name: list(info.get(name) or []) for name in CORE_KIND_LISTS}}
 
     def note(self) -> None:
         """Log each change of state once, with what to do."""
@@ -1218,14 +1230,18 @@ class Core:
 
 # ---------------------------------------------------------------- JuraCore sessions, as the page sees them
 #
-# The page holds a list of cues under small numeric ids and applies what changed; JuraCore names a
-# cue by its result and an id within it, and a session can mix results whose ids collide. A
-# ViewerSession is one JuraCore session (one page, one video) and the translation between the two:
-# each (result, id) gets a page id that is never reused within the session. The page echoes the
-# cursor of the last answer it applied, and the portal passes it on as it is, so a lost answer
-# costs one full resend, never a wrong set. The page names the session it holds (`key`); a new key
-# (JuraCore closed the session, the portal restarted) makes the page drop every cue and start over.
+# The page holds a list of cues under small numeric ids and applies what changed; JuraCore's session
+# reads one view, `subs` (cues with their word timings), whose items carry string ids
+# ("<result tag>:<cue id>"). A ViewerSession is one JuraCore session (one page, one video) and the
+# translation between the two: each item id gets a page id that is never reused within the
+# session. The page echoes the view's cursor of the last answer it applied, and the portal passes
+# it on as it is, so a lost answer costs one full resend, never a wrong set. The page names the
+# session it holds (`key`); a new key (JuraCore closed the session, the portal restarted) makes the
+# page drop every cue and start over.
 
+VIEW = "subs"  # the session's one view: cues, with word timings for the lyrics view's words
+VIEW_SPEC = {"kind": "cues", "words": True}
+VIEW_CURSOR_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")  # a cursor the page echoes, opaque to both
 SESSION_IDLE_SECONDS = 180  # no sync for this long: the portal closes the session
 SESSIONS_MAX = 16  # JuraCore allows 32 per grant; the oldest goes first
 DECK_ASK_SECONDS = 5  # a page's deck is asked for at most this often
@@ -1236,62 +1252,56 @@ MINE_WAIT_SECONDS = 45
 
 
 class ViewerSession:
-    def __init__(self, viewer: str, video_id: str, sid: str, language, clock=time.monotonic):
+    def __init__(self, viewer: str, video_id: str, sid: str, source: str, language, clock=time.monotonic):
         self.key = secrets.token_hex(8)
-        self.viewer, self.video_id, self.sid, self.language = viewer, video_id, sid, language
+        self.viewer, self.video_id, self.sid, self.source, self.language = viewer, video_id, sid, source, language
         self.clock = clock
         self.used = clock()
         self.deck_at = -math.inf
         self.lock = threading.Lock()
-        self.page_ids: dict[tuple, int] = {}  # (result, id) -> page id, never reused here
-        self.refs: dict[int, tuple] = {}  # page id -> (result, id)
-        self.held: dict[str, dict[int, int]] = {}  # result -> {cue id: page id}, the page's set
-        self.results: dict[str, dict] = {}  # result -> {model, weights, revision, language}
+        self.page_ids: dict[str, int] = {}  # item id -> page id, never reused here
+        self.refs: dict[int, str] = {}  # page id -> item id
+        self.held: set[str] = set()  # the item ids of the page's set
 
-    def page_id(self, result: str, cue_id: int) -> int:
-        key = (result, cue_id)
-        if key not in self.page_ids:
-            self.page_ids[key] = len(self.page_ids) + 1
-            self.refs[self.page_ids[key]] = key
-        return self.page_ids[key]
+    def page_id(self, item: str) -> int:
+        if item not in self.page_ids:
+            self.page_ids[item] = len(self.page_ids) + 1
+            self.refs[self.page_ids[item]] = item
+        return self.page_ids[item]
 
-    def apply(self, cues: dict, results: dict) -> dict:
-        """JuraCore's CueSet -> the page's {cursor, full, remove: [page ids], add: [cues]}."""
-        self.results = {r: info for r, info in (results or {}).items() if isinstance(info, dict)}
-        full = bool(cues.get("full"))
+    def apply(self, diff: dict) -> dict:
+        """The `subs` view's diff ({cursor, full, remove: [item ids], add: [items]}) -> the page's
+        {cursor, full, remove: [page ids], add: [cues]}. An item whose content changed comes as a
+        remove and an add of the same id, which the page applies as a replacement."""
+        full = bool(diff.get("full"))
         remove = []
         if full:
-            self.held = {}
+            self.held = set()
         else:
-            for result in cues.get("drop_results") or []:
-                remove.extend(self.held.pop(result, {}).values())
-            for ref in cues.get("remove") or []:
-                page = self.held.get(ref.get("result"), {}).pop(ref.get("id"), None)
-                if page is not None:
-                    remove.append(page)
+            for item in diff.get("remove") or []:
+                if item in self.held:
+                    self.held.discard(item)
+                    remove.append(self.page_ids[item])
         add = []
-        for cue in cues.get("add") or []:
-            result, cue_id = cue.get("result"), cue.get("id")
-            if not isinstance(result, str) or not isinstance(cue_id, int):
+        for cue in diff.get("add") or []:
+            item = cue.get("id") if isinstance(cue, dict) else None
+            if not isinstance(item, str) or not item:
                 continue
-            page = self.page_id(result, cue_id)
-            self.held.setdefault(result, {})[cue_id] = page
-            item = {"id": page, "start": cue.get("start"), "end": cue.get("end"), "text": cue.get("text")}
+            page = self.page_id(item)
+            self.held.add(item)
+            out = {"id": page, "start": cue.get("start"), "end": cue.get("end"), "text": cue.get("text")}
             if isinstance(cue.get("words"), list):
-                item["words"] = cue["words"]
-            add.append(item)
-        return {"cursor": cues.get("cursor"), "full": full, "remove": remove, "add": add}
+                out["words"] = cue["words"]
+            add.append(out)
+        cursor = diff.get("cursor")
+        return {"cursor": cursor if isinstance(cursor, str) and VIEW_CURSOR_RE.match(cursor) else None,
+                "full": full, "remove": remove, "add": add}
 
-    def selection_cue(self, page_id) -> dict | None:
-        """The cue a mine names, as JuraCore's CueSelection; None when the page's id is not one
-        this session holds now (a stale line: the page must refetch)."""
-        ref = self.refs.get(page_id) if isinstance(page_id, int) else None
-        if not ref or self.held.get(ref[0], {}).get(ref[1]) != page_id:
-            return None
-        revision = (self.results.get(ref[0]) or {}).get("revision")
-        if not isinstance(revision, int):
-            return None
-        return {"result": ref[0], "id": ref[1], "revision": revision}
+    def selection_item(self, page_id) -> str | None:
+        """The view item a mine names; None when the page's id is not one this session holds now
+        (a stale line: the page must refetch). JuraCore checks the item again before any write."""
+        item = self.refs.get(page_id) if isinstance(page_id, int) and not isinstance(page_id, bool) else None
+        return item if item in self.held else None
 
 
 def merged_spans(spans) -> list[list[float]]:
@@ -1306,17 +1316,21 @@ def merged_spans(spans) -> list[list[float]]:
 
 
 def page_sync(sess: ViewerSession, answer: dict, transcription: bool) -> dict:
-    """A JuraCore sync answer as the page reads it: the session's state in the names the page
-    knows (lib.js statusText()), and the cue diff in page ids."""
+    """A JuraCore sync answer as the page reads it: the session's state (lib.js statusText()
+    words its known values; `done` and `working` decide the rest), and the cue diff in page ids."""
     source = answer.get("source") or {}
     language = answer.get("language") or {}
-    error = answer.get("error")
+    status = answer.get("status") if isinstance(answer.get("status"), dict) else {}
+    error = status.get("error")
     # A notice whose model served nobody is a problem worth saying; one another model covered is not.
     stuck = next((n for n in answer.get("notices") or [] if isinstance(n, dict) and n.get("actual") is None), None)
+    diff = (answer.get("views") or {}).get(VIEW)
     reply = {
         "ok": True,
         "session": sess.key,
-        "status": answer.get("status"),
+        "status": status.get("state") if isinstance(status.get("state"), str) else None,
+        "done": status.get("done") is True,
+        "working": status.get("working") is True,
         "error": error.get("message") if isinstance(error, dict) else None,
         "title": source.get("title"),
         "duration": source.get("duration"),
@@ -1328,12 +1342,12 @@ def page_sync(sess: ViewerSession, answer: dict, transcription: bool) -> dict:
         "covered": merged_spans(c.get("span") for c in answer.get("coverage") or [] if isinstance(c, dict)),
         "model_error": stuck.get("message") if stuck else None,
         "transcription": transcription,
-        "cues": sess.apply(answer.get("cues") or {}, answer.get("results") or {}),
+        "cues": sess.apply(diff if isinstance(diff, dict) else {}),
     }
-    if answer.get("status") == "error":
+    if reply["status"] == "error":
         for key in ("retrying", "retry_in"):
-            if key in answer:
-                reply[key] = answer[key]
+            if key in status:
+                reply[key] = status[key]
     return reply
 
 
@@ -1374,7 +1388,7 @@ def core_hint(core: dict) -> str | None:
     capabilities = set(core.get("capabilities") or [])
     if "transcription" not in capabilities:
         return "JuraCore has no transcription engine yet: no subtitles will come."
-    if "mining.create" not in capabilities:
+    if "mining.create" not in capabilities or "anki.mine" not in (core.get("actions") or []):
         return "JuraCore cannot create cards yet: mining is off."
     return None
 
@@ -1386,7 +1400,7 @@ def operation_answer(op: dict, term: str) -> tuple[int, dict]:
         return 409, {"ok": False, "duplicate": True, "note": op.get("note_id"), "error": f"{term} is already in the deck"}
     if op.get("state") == "done":
         return 200, {"ok": True, "note": op.get("note_id"), "word": term, "fields": op.get("fields") or [],
-                     "media": op.get("media") or []}
+                     "media": op.get("media") or [], "warnings": op.get("warnings") or []}
     code = error.get("code") or "internal"
     message = error.get("message") or "JuraCore could not add the card"
     # A failed operation is final: asked again with its id, JuraCore answers the same failure. A
@@ -1411,7 +1425,7 @@ class Services:
         self.positions = self.state
         self.core = Core(getattr(args, "core", None) or CORE_URL, socket_path=getattr(args, "core_socket", None))
         self.sessions: dict[tuple, ViewerSession] = {}  # (viewer, video id) -> its JuraCore session
-        self.operations: dict[str, tuple[float, dict]] = {}  # job id -> (when, the POST /v1/mine body)
+        self.operations: dict[str, tuple[float, dict]] = {}  # job id -> (when, the POST /v1/actions/anki.mine body)
         self.operation_locks: dict[str, threading.Lock] = {}
         self.template_cache = None  # (when, JuraCore's templates)
         self.deck_rows: dict = {}  # the in-deck check's rows: {template, token, status, rows, at}
@@ -1523,17 +1537,21 @@ class Services:
 
     # ---- JuraCore: sessions and cues
 
-    def viewer_session(self, viewer: str, video_id: str, fresh: bool = False) -> ViewerSession:
-        """The JuraCore session of this page on this video, opened at its first sync."""
+    def viewer_session(self, viewer: str, video_id: str, need: dict, fresh: bool = False) -> ViewerSession:
+        """The JuraCore session of this page on this video, opened at its first sync: from the
+        video's descriptor in one call (JuraCore resolves it), with the page's need and the one
+        view the page reads."""
         with self.lock:
             sess = self.sessions.get((viewer, video_id))
         if sess and not fresh:
             return sess
-        _, opened = self.core.call("POST", "/v1/sessions", {"source": f"youtube:{video_id}", "model": "default",
-                                                            "words": True}, timeout=10)
-        if not isinstance(opened, dict) or not SESSION_ID_RE.match(str(opened.get("id"))):
+        body = {"source": {"kind": "youtube", "id": video_id}, "model": "default", "need": need,
+                "views": {VIEW: VIEW_SPEC}}
+        _, opened = self.core.call("POST", "/v1/sessions", body, timeout=10)
+        if not (isinstance(opened, dict) and SESSION_ID_RE.match(str(opened.get("id")))
+                and SOURCE_ID_RE.match(str(opened.get("source")))):
             raise CoreError("internal", "JuraCore's session answer is off the contract", 502)
-        sess = ViewerSession(viewer, video_id, opened["id"], opened.get("language"))
+        sess = ViewerSession(viewer, video_id, opened["id"], opened["source"], opened.get("language"))
         with self.lock:
             self.sessions[(viewer, video_id)] = sess
             if sess.language:
@@ -1572,15 +1590,18 @@ class Services:
         if not (isinstance(viewer, str) and VIEWER_RE.match(viewer)):
             raise UpstreamError("bad viewer id", 400)
         t = max(0.0, float(body.get("t") or 0))
+        if not math.isfinite(t):
+            raise UpstreamError("bad playhead", 400)
         cursor = body.get("cursor")
-        cursor = cursor if isinstance(cursor, int) and not isinstance(cursor, bool) and cursor >= 0 else None
-        self.core.require("transcribe", "sessions", "sources.youtube")
-        sess = self.viewer_session(viewer, video_id)
+        cursor = cursor if isinstance(cursor, str) and VIEW_CURSOR_RE.match(cursor) else None
+        # The playhead is the need; a paused player only lowers its window's urgency.
+        need = {"around": t, **({"paused": True} if body.get("paused") else {})}
+        self.core.require("transcribe", "sessions", "source_kinds:youtube", "view_kinds:cues", "needs:around")
+        sess = self.viewer_session(viewer, video_id, need)
         reply = None
         for attempt in range(2):
             with sess.lock:
-                ask = {"playhead": t, "paused": bool(body.get("paused")),
-                       "cursor": cursor if body.get("session") == sess.key else None}
+                ask = {"need": need, "views": {VIEW: cursor if body.get("session") == sess.key else None}}
                 try:
                     _, answer = self.core.call("POST", f"/v1/sessions/{sess.sid}/sync", ask, timeout=10)
                 except CoreError as exc:
@@ -1593,7 +1614,7 @@ class Services:
                     break
             # JuraCore closed the session (idle, revoked, restarted): a new one, and the page starts over.
             log.info("[%s] JuraCore's session is gone; opening another", video_id)
-            sess = self.viewer_session(viewer, video_id, fresh=True)
+            sess = self.viewer_session(viewer, video_id, need, fresh=True)
         deck = self.deck_for(sess, body.get("deck"))
         if deck:
             reply["deck"] = deck
@@ -1703,10 +1724,10 @@ class Services:
             req = held[1] if held else self.mine_request(job, body)
             with self.lock:
                 self.operations[job] = (time.time(), req)
-            self.core.require("anki.write", "mining.create")
+            self.core.require("anki.write", "mining.create", "actions:anki.mine")
             deadline = time.monotonic() + MINE_WAIT_SECONDS
             while True:
-                status, op = self.core.call("POST", "/v1/mine", req, timeout=30)
+                status, op = self.core.call("POST", "/v1/actions/anki.mine", req, timeout=30)
                 op = op if isinstance(op, dict) else {}
                 if status == 200 and op.get("state") in ("done", "failed"):
                     break
@@ -1715,11 +1736,14 @@ class Services:
                 time.sleep(1)  # pending or uncertain: the same body again; JuraCore never starts a second write
         term = req["create"].get("word", "")
         answer = operation_answer(op, term)
-        log.info("mine %s: %s %s (note %s)", job[:8], op.get("state"), op.get("outcome"), op.get("note_id"))
+        error = op.get("error") if isinstance(op.get("error"), dict) else {}
+        log.info("mine %s: item %s of %s %s: %s %s%s (note %s)", job[:8], req["selection"]["item"], req["selection"]["source"],
+                 req["selection"]["range"], op.get("state"), op.get("outcome"),
+                 f", {error.get('code')}" if error.get("code") else "", op.get("note_id"))
         return answer
 
     def mine_request(self, job: str, body: dict) -> dict:
-        """POST /v1/mine's body, from the page's mine: only the contract's keys."""
+        """POST /v1/actions/anki.mine's body, from the page's mine: only the contract's keys."""
         video_id, viewer = body.get("video_id"), body.get("viewer")
         if not valid_video_id(video_id):
             raise UpstreamError("bad video id", 400)
@@ -1739,8 +1763,8 @@ class Services:
             raise UpstreamError("Set up your Anki card first: Settings > Anki", 428)
         with self.lock:
             sess = self.sessions.get((viewer, video_id)) if isinstance(viewer, str) else None
-        ref = sess.selection_cue(body.get("cue_id")) if sess and body.get("session") == sess.key else None
-        if ref is None:
+        item = sess.selection_item(body.get("cue_id")) if sess and body.get("session") == sess.key else None
+        if item is None:
             # The page's line is not one this session holds now (a model switch, the creator's
             # subtitles, a restart): nothing is written, and the page fetches the lines again.
             raise CoreError("stale_cue", "the line changed under the word; mine it again", 409)
@@ -1768,9 +1792,12 @@ class Services:
                 create["fields"] = fields
             if media:
                 create["media"] = media
-        return {"operation_id": job, "kind": "create",
-                "selection": {"source": f"youtube:{video_id}", "range": [start, end], "text": text[:2000], "cue": ref},
-                "create": create}
+        # The selection is anchored on the source and the view's definition, so a mine outlives the
+        # session it was read in; the session, while alive, is read as it is. No cursor: the item
+        # id alone decides staleness.
+        selection = {"source": sess.source, "session": sess.sid, "view": dict(VIEW_SPEC), "item": item,
+                     "range": [start, end], "text": text[:2000]}
+        return {"operation_id": job, "kind": "create", "selection": selection, "create": create}
 
     def render_extras(self, extras: dict, term: str, reading: str, text: str, span, definition: str) -> tuple[dict, list]:
         """The fields of the portal's own template that no role fills, as HTML, and the files they
@@ -3434,7 +3461,7 @@ def core_failure(exc: CoreError, core: Core) -> tuple[int, dict]:
         return 503, {**body, "access": core.public()["state"], "error": CORE_WAITING.get(core.state) or str(exc)}
     if exc.code in ("not_implemented", "scope_denied"):
         return 501, {**body, "missing": exc.details.get("capability") or exc.details.get("scope")}
-    if exc.code == "stale_cue":
+    if exc.code in ("stale_cue", "stale_item"):
         return 409, {**body, "stale": True}
     if exc.code == "anki_unavailable":
         return 503, {**body, "anki_down": True, "error": anki_down_text(exc)}

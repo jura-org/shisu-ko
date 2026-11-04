@@ -175,9 +175,10 @@ try {
   const after = await fake("/_fake/state");
   const mine = after.mines[after.mines.length - 1];
   check("Mine adds the card: Added 領域", added);
-  check("the mine is one create naming the cue, its result and revision", mine && mine.kind === "create"
-    && mine.create.template === "shisu-ko-portal" && mine.create.word === "領域" && mine.selection.cue
-    && mine.selection.cue.revision === 1 && mine.selection.text === "領域まで行きましょう", JSON.stringify(mine && mine.selection));
+  check("the mine is one create naming the line's view item", mine && mine.kind === "create"
+    && mine.create.template === "shisu-ko-portal" && mine.create.word === "領域" && /^src_[0-9a-f]{32}$/.test(mine.selection.source)
+    && mine.selection.view.kind === "cues" && mine.selection.item === "0123456789abcdef:2" && !("cursor" in mine.selection)
+    && mine.selection.text === "領域まで行きましょう", JSON.stringify(mine && mine.selection));
   const extra = mine && mine.create.fields;
   check("fields no role fills go along, rendered by Yomitan", extra && extra.Glossary === "<span>glossary of 領域</span>"
     && extra.PitchAccent === "<span>pitch-accents of 領域</span>" && extra.Audio === "[sound:yomitan_audio_領域_りょういき.mp3]", JSON.stringify(extra));

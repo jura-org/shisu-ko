@@ -2443,7 +2443,7 @@
       video_id: state.videoId,
       viewer: state.viewer,
       session: state.session,
-      cue_id: s.cue.id, // the portal names JuraCore's cue and its revision from it
+      cue_id: s.cue.id, // the portal names JuraCore's view item from it
       cue: { start: s.cue.start, end: s.cue.end, text: s.cue.text },
       span: [...s.span], // JuraCore bolds the word here in the sentence (`highlight`)
       term: entry.term,
