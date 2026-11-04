@@ -82,7 +82,7 @@ function fakeCore(overrides = {}) {
     sources: new Set(), // the source ids resolved
     results: { [RESULT]: { model: "large-v3", weights: "w1", revision: 1, language: "ja" } },
     cues: [cueItem(1, 0, 3, "これはテスト字幕です")],
-    status: { state: "ready", error: null },
+    status: { state: "ready", done: true, working: false, error: null },
     // The mine's answer, given the body and how often this operation id was asked: {status, body}.
     mineAnswer: (body) => ({ status: 200, body: { operation_id: body.operation_id, kind: body.kind, state: "done", outcome: "attached", note_id: 404, fields: ["Picture", "SentenceAudio"], media: [], error: null, repeat: false } }),
     operations: new Map(), // operation id -> times asked

@@ -18,7 +18,7 @@ const OPEN = "(() => {";
 const CLOSE = "})();";
 const EXPORTS =
   "  return { state, shouldSync, coveredRange, coveredEnd, coveredSpans, findActiveCue, jumpTarget, ankiForSync, mineRequest, pumpMine," +
-  " takeMine, mineDoneText, newOperationId, getVideoIdFromUrl, mergeCues, applyCues, cueById," +
+  " takeMine, mineDoneText, newOperationId, getVideoIdFromUrl, mergeCues, applyCues, statusOf, cueById," +
   " currentCueForMining, liveClock, updateLiveClock, playhead, seekPlayhead, onKeyDown, onMineClick, onTranscriptClick, onSubtitleEnter," +
   " onSubtitleLeave, onPlayerMouseMove, onPlayerMouseLeave, modelForSync, fontStack, sync, onVideoChanged, setSubtitle, updateStatus, statusText, isShortsUrl," +
   " startTimeFromUrl, findPlayer, discover, mineCurrent," +

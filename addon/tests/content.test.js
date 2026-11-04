@@ -384,11 +384,13 @@ test("modelForSync sends the trimmed model name and nothing for the server defau
 
 // A v1 SyncResponse (api/openapi.yaml), every field at a quiet default: `cues` is the cue view's
 // `add`, `full`, `cursor` and `remove` the rest of its diff (`remove` as cue numbers of R, or item
-// ids); `status` the session's state, `error` its error; anything else goes on the answer.
+// ids); `status` the session's state, `error` its error, `done` and `working` the closed facts
+// (by default what the state says: ready is done, an error or any other state is working);
+// anything else goes on the answer.
 function v1(patch = {}) {
-  const { cues, full = false, cursor = 1, remove = [], status = "ready", error = null, ...rest } = patch;
+  const { cues, full = false, cursor = 1, remove = [], status = "ready", error = null, done = status === "ready", working = status !== "ready", ...rest } = patch;
   return {
-    session: `s_${"1".repeat(32)}`, status: { state: status, error }, progress: { covered: 0, total: null }, need: { around: 0 }, priority: "now",
+    session: `s_${"1".repeat(32)}`, status: { state: status, done, working, error }, progress: { covered: 0, total: null }, need: { around: 0 }, priority: "now",
     source: { title: null, duration: 3600, live: false },
     language: { heard: null, paused: false }, busy: false, results: { [R]: { model: "large-v3", weights: "w1", revision: 1, language: "ja" } },
     coverage: [], failed: [], speech: [], notices: [],
@@ -3731,6 +3733,21 @@ test("a mine is one JuraCore operation: the newest card, explicitly, and the lin
   await settled();
   assert.equal(mines().length, 1);
   assert.equal(api.state.toastEl.textContent, "Nothing to mine yet: JuraCore has not answered for this video");
+});
+
+test("the session's status is decided by done and working; the state only names a known step", () => {
+  const { api } = loadContent();
+  const of = (status) => api.statusOf(status);
+  assert.equal(of({ state: "ready", done: true, working: false, error: null }), "ready");
+  assert.equal(of({ state: "something-new", done: true, working: false, error: null }), "ready");
+  assert.equal(of({ state: "downloading", done: false, working: true, error: null }), "downloading");
+  assert.equal(of({ state: "decoding", done: false, working: true, error: null }), "decoding");
+  assert.equal(of({ state: "transcribing", done: false, working: true, error: null }), "transcribing");
+  assert.equal(of({ state: "something-new", done: false, working: true, error: null }), "transcribing");
+  assert.equal(of({ state: "ready", done: false, working: false, error: null }), "stopped");
+  assert.equal(of({ state: "error", done: false, working: true, error: { code: "internal", message: "bot check" } }), "error");
+  assert.equal(of(null), "stopped");
+  assert.deepEqual(says(api, { status: "stopped" }), { text: "JuraCore is not transcribing this video now", isError: false });
 });
 
 test("a pending or uncertain mine is asked again with the same body, only every MINE_RETRY_MS", async () => {

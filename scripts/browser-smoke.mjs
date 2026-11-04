@@ -236,7 +236,7 @@ const api = await listen(async (req, res) => {
       session.last[name] = { cursor: views[name].cursor, held: now };
     }
     return json(res, {
-      session: sessionPath[1], status: { state: "ready", error: null }, progress: { covered: 3600, total: 3600 }, need: body.need || null, priority: "now",
+      session: sessionPath[1], status: { state: "ready", done: true, working: false, error: null }, progress: { covered: 3600, total: 3600 }, need: body.need || null, priority: "now",
       source: { title: null, duration: 3600, live: false },
       language: { heard: languagePaused ? "en" : null, paused: languagePaused }, busy: false,
       results: { [RESULT]: { model: "smoke", weights: "w", revision: 3, language: "ja" } },

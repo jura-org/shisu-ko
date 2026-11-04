@@ -1330,9 +1330,8 @@
     // the new name goes right after.
     if (!modelChanged) takeNotices(data.notices, modelForSync(s));
     if (typeof data.session === "string") state.serverSession = data.session;
-    // An unknown state reads as "not ready" (api-v1.md, "Versions"): shouldSync keeps asking.
     const status = data.status && typeof data.status === "object" ? data.status : {};
-    state.serverStatus = typeof status.state === "string" ? status.state : "unknown";
+    state.serverStatus = statusOf(status);
     state.serverError = status.error && typeof status.error === "object" ? errorText(status.error.message) : null;
     // JuraCore gave up on this video's language and stopped transcribing.
     state.languagePaused = !!(data.language && data.language.paused === true);
@@ -1346,6 +1345,21 @@
     updateStatus();
     render();
     if (modelChanged) sync(); // after this answer is applied, so the new request carries the right cursor
+  }
+
+  // The session's status as this script's own word for it. JuraCore's `done` (the need served) and
+  // `working` (it moves toward the need by itself) are closed facts, and decide; its `state` is
+  // open text, used only to say which known step a working session is at. Pure.
+  //   ready: done. error: an error is reported (retrying or not). pending / downloading /
+  //   decoding: working, at that step of the audio. transcribing: working, any other step.
+  //   stopped: neither, with nothing to say why (the language pause and a missing engine are
+  //   reported on their own).
+  function statusOf(status) {
+    if (!status || typeof status !== "object") return "stopped";
+    if (status.error && typeof status.error === "object") return "error";
+    if (status.done === true) return "ready";
+    if (status.working !== true) return "stopped";
+    return ["pending", "downloading", "decoding"].includes(status.state) ? status.state : "transcribing";
   }
 
   // The model outcomes JuraCore reports for this session: another accepted model served a window
@@ -1683,6 +1697,9 @@
             break;
           case "decoding":
             text = "Decoding audio…";
+            break;
+          case "stopped":
+            text = "JuraCore is not transcribing this video now";
             break;
           case "error":
             // JuraCore's words, capped like the model error: an error can carry a raw exception.
