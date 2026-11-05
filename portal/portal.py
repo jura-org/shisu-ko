@@ -6,7 +6,8 @@ subtitles, looks words up through the Yomitan API and mines them into Anki.
 It is a separate process that composes services already running on this machine: JuraCore, over
 its API v1 (cues, the deck's rows, card templates; it cuts each card's clip and picture and writes
 the card into Anki), the Yomitan API (tokenising, dictionary entries, word audio) and yt-dlp (the
-video, as an HLS stream it proxies). It never talks to AnkiConnect.
+video, as an HLS stream it proxies). It never talks to AnkiConnect itself: only the bridge to the
+old Shisu-ko server (legacy.py, used while JuraCore does not answer) does, as the portal did before.
 Who may use it depends on the access mode: this machine only (local), paired devices on the LAN
 (lan), or the owner's own Tailscale devices (tailscale).
 """
@@ -18,6 +19,7 @@ import base64
 import hashlib
 import hmac
 import html
+import importlib.util
 import http.client
 import http.cookies
 import ipaddress
@@ -379,6 +381,20 @@ DEVICE_COOKIE = "portal_device"
 DEVICE_COOKIE_AGE = 400 * 24 * 3600  # the longest a browser keeps a cookie
 
 log = logging.getLogger("portal")
+
+
+# Bridge to the Shisu-ko server: delete with server/ (and portal/legacy.py). While JuraCore does
+# not answer and the old server does, the page's requests go to portal/legacy.py, loaded by path.
+def load_legacy():
+    spec = importlib.util.spec_from_file_location("shisuko_portal_legacy", Path(__file__).resolve().parent / "legacy.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # `from __future__ import annotations` needs it registered
+    spec.loader.exec_module(module)
+    return module
+
+
+LEGACY = load_legacy()
+THIS_MODULE = sys.modules[__name__]  # the portal module the bridge calls back into, this very copy
 
 
 class UpstreamError(Exception):
@@ -1373,6 +1389,10 @@ def core_hint(core: dict) -> str | None:
     """What to do about JuraCore, for the home screen; None when nothing is missing."""
     state = core.get("state")
     if state == "offline":
+        # Bridge to the Shisu-ko server: delete with server/. JuraCore runs on Linux today; elsewhere
+        # nothing answering means the old server is not running.
+        if not sys.platform.startswith("linux"):
+            return LEGACY.OFFLINE_HINT
         return "Start JuraCore on this computer: the portal connects to it by itself."
     if state == "contract":
         return "This JuraCore speaks another API version: update the portal or JuraCore."
@@ -1435,6 +1455,18 @@ class Services:
         self.language_code = None  # the subtitle language of the last session JuraCore opened
         self.pair_hits: dict[str, list[float]] = {}
         self.pair_total: list[float] = []
+        # Bridge to the Shisu-ko server: delete with server/. Only a portal started by main() names
+        # the server (--server), so a Services built without it never falls back.
+        server = getattr(args, "server", None)
+        self.legacy = None
+        if server:
+            self.legacy = LEGACY.Legacy(self, THIS_MODULE, service_address(server, LEGACY.SERVER_URL),
+                                        service_address(getattr(args, "anki", None) or "", LEGACY.ANKI_URL))
+
+    def bridged(self) -> bool:
+        """Bridge to the Shisu-ko server: delete with server/. True while JuraCore does not answer
+        and the old server does; JuraCore wins whenever it answers."""
+        return self.legacy is not None and self.legacy.active()
 
     # ---- who may use the portal
     #
@@ -1584,6 +1616,8 @@ class Services:
             self.close_session(sess)
 
     def sync(self, body: dict) -> dict:
+        if self.bridged():  # bridge to the Shisu-ko server: delete with server/
+            return self.legacy.sync(body)
         video_id, viewer = body.get("video_id"), body.get("viewer")
         if not valid_video_id(video_id):
             raise UpstreamError("bad video id", 400)
@@ -1659,6 +1693,8 @@ class Services:
         """Whether the template's deck holds this word (its word, or the kana reading of a word
         usually written in kana); None when JuraCore cannot read the deck. The authority is
         JuraCore's own duplicate check when the card is created."""
+        if self.bridged():  # bridge to the Shisu-ko server: delete with server/
+            return self.legacy.in_deck(term)
         if not self.deck_ready():
             return None
         template = (self.template() or {}).get("id")
@@ -1710,6 +1746,8 @@ class Services:
         """One card per job id, which is JuraCore's operation id. The request is built once and
         kept, so every retry (the page's, after a lost answer; ours, while JuraCore answers 202)
         sends the same body, and JuraCore never writes twice."""
+        if self.bridged():  # bridge to the Shisu-ko server: delete with server/
+            return self.legacy.mine(body)
         job = body.get("job_id")
         if not (isinstance(job, str) and JOB_ID_RE.match(job)):
             raise UpstreamError("job_id please", 400)
@@ -1851,6 +1889,8 @@ class Services:
 
     def card_info(self) -> dict:
         """Settings > Anki: the choice in force, JuraCore's templates, its decks, and what is fixed."""
+        if self.bridged():  # bridge to the Shisu-ko server: delete with server/
+            return self.legacy.card_info()
         out = {"ok": True, "mining": self.mining(), "saved": self.state.mining(),
                "overrides": sorted(self.mining_file or {}), "override_file": str(self.args.config),
                "own": PORTAL_TEMPLATE, "tags": TEMPLATE_TAGS, "scopes": list(DUPLICATE_SCOPES),
@@ -1882,6 +1922,8 @@ class Services:
     def save_card(self, body: dict) -> dict:
         """The page's choice: one of JuraCore's templates, or the portal's own, saved to JuraCore
         here (JuraCore checks the deck, the note type and every field against Anki)."""
+        if self.bridged():  # bridge to the Shisu-ko server: delete with server/
+            return self.legacy.save_card(body)
         locked = set(self.mining_file or {})
         try:
             wanted = validate_mining({k: body[k] for k in MINING_KEYS if k in body and k not in locked}, partial=True)
@@ -1910,8 +1952,8 @@ class Services:
 
     def health(self) -> dict:
         """Every service the portal needs, each with what to do when it is missing."""
-        import importlib.util
-
+        if self.bridged():  # bridge to the Shisu-ko server: delete with server/
+            return self.legacy.health()
         core = self.core.public()
         services = {"juracore": {"ok": core["state"] == "online", **core, "hint": core_hint(core)}}
         try:
@@ -1936,6 +1978,8 @@ class Services:
                 "media_bytes_in": self.hls.bytes_in, "media_bytes_out": self.hls.bytes_out}
 
     def info(self) -> dict:
+        if self.bridged():  # bridge to the Shisu-ko server: delete with server/
+            return self.legacy.info()
         chosen = self.mining().get("template")
         template = self.template() if chosen else None
         card = None
@@ -3577,6 +3621,7 @@ def main(argv=None) -> int:
                         help="JuraCore's Unix socket, preferred when it exists (default <JuraCore's data folder>/"
                              f"{SOCKET_NAME}; none: TCP only, with JuraCore's proof before any token)")
     parser.add_argument("--yomitan", default="127.0.0.1:19633", help="the Yomitan API (host:port)")
+    LEGACY.add_arguments(parser)  # bridge to the Shisu-ko server: delete with server/
     parser.add_argument("--watch-history", choices=("on", "off"), default="off",
                         help="report what you watch in the portal's own player to your YouTube history, "
                              "with the server's YouTube cookies (default off)")
@@ -3628,6 +3673,8 @@ def main(argv=None) -> int:
     log.info("JuraCore: %s, else http://%s with its proof before any token",
              f"its socket {args.core_socket} when it is there" if args.core_socket else "no socket",
              services.core.where())
+    if services.legacy:  # bridge to the Shisu-ko server: delete with server/
+        log.info("while JuraCore does not answer: the Shisu-ko server at http://%s:%d", *services.legacy.server)
     threading.Thread(target=services.core.run, daemon=True, name="juracore-access").start()
     watch_note = watch_history_state(args.watch_history)[1]
     if watch_note:

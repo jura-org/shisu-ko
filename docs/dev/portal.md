@@ -6,7 +6,8 @@ dictionary lookups through the Yomitan API, and one-tap mining into Anki. It is 
 with no state of its own beyond `~/.shisu-ko/portal-state.json` and its JuraCore token
 (`portal-juracore.json`); everything else it composes from services that already run on the
 computer. It is a client of JuraCore's API v1 (the contract is `api/openapi.yaml` in the JuraCore
-repository) and never talks to AnkiConnect.
+repository) and never talks to AnkiConnect, except through the bridge to the old Shisu-ko server
+(below).
 
 ```
 phone browser ──HTTP──► portal/portal.py (127.0.0.1 / LAN / Tailscale, port 8791)
@@ -23,6 +24,41 @@ page; `/words.js` is the extension's `addon/words.js`, served from the checkout)
 run the old server's Python environment (`~/.shisu-ko/venv`), which has yt-dlp. `--core host:port`
 names JuraCore (default `127.0.0.1:8780`; this computer only, `core_address()` refuses any other
 host).
+
+## The bridge to the Shisu-ko server (temporary)
+
+`update.py` moves `server/` and `portal/` of a git-clone install onto main, so a viewer still on
+the old Shisu-ko server gets this portal too. Until that server leaves the repository,
+`portal/legacy.py` keeps the portal working on it. Delete the file, its test
+(`portal/tests/test_legacy.py`) and every hook marked "bridge to the Shisu-ko server: delete with
+server/" together with `server/`.
+
+- **Which backend.** JuraCore whenever it answers. While the access loop finds JuraCore offline
+  and the old server's `/health` answers (`ok`, a `version` and the `launcher` flag, which nothing
+  else on the port would give), `Services.bridged()` is true and the page's requests go to
+  `Legacy`: `/api/sync`, `/api/mine`, `/api/canadd`, `/api/card`, `/api/health`, `/api/info`.
+  The bridge asks JuraCore again every 5 s while it serves, so JuraCore takes over soon after it
+  starts. Neither answering is JuraCore's path, offline; the home screen's hint names JuraCore on
+  Linux and the old server elsewhere (`core_hint()`).
+- **One page.** The bridge answers in the JuraCore path's shapes. The old `/sync` (always with
+  `words: true`, and the model the server holds, so the portal never asks for a switch) becomes
+  the cue diff: page id = the server's cue id + 1, cursor `L<next>`, `full` for `since` 0, no
+  `remove` (the old server never takes a cue back). The page's `session` is `L<the server's
+  session token>`: a cursor sent with another session (a restart, a model switch, the creator's
+  subtitles applied) is asked again from 0. `retrying` / `retry_in`, `model_loading`,
+  `model_error` and `deck` pass through; `backend: "shisuko"` lets the status line name the
+  Shisu-ko server.
+- **The card.** The old portal's `card` in `portal-state.json` (and portal.json's old card keys),
+  shown in the setup screen as the portal's own template, with Anki's decks and note types read
+  from AnkiConnect; saving the own-template form writes that `card` and leaves JuraCore's
+  `mining` choice alone.
+- **Mining** is 0.27.2's, ported: Yomitan's fields, the picture cut with PyAV from the HLS
+  segment the phone played (else a DASH stream URL), the sentence audio from the server's `/clip`,
+  and `add_note_once()` through AnkiConnect (`--anki`), never twice per job id. Anki away answers
+  503 with `anki_down`.
+- `--server` (default 127.0.0.1:8790) and `--anki` (default 127.0.0.1:8765) come from
+  `legacy.add_arguments()`. A `Services` built without `args.server` has no bridge, so no test
+  can reach a real server.
 
 ## Who may use it
 
