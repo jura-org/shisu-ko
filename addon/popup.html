@@ -81,14 +81,17 @@
         <input type="checkbox" id="autoMine">
         <span>Auto-attach to new Yomitan cards</span>
       </label>
-      <p class="hint"><kbd>Alt+Shift+M</kbd> mines the current line by hand. JuraCore adds the audio and the picture, through AnkiConnect.</p>
+      <p class="hint"><kbd>Alt+Shift+M</kbd> mines the current line by hand. <span id="mining-server">JuraCore</span> adds the audio and the picture, through AnkiConnect.</p>
       <!-- Empty: a mine fills the newest card. A JuraCore card template's id: a mine creates a card
            from it. There is no built-in template (JuraCore's onboarding makes the first). -->
-      <label class="row field">
-        <span class="lead">Card template <span class="soft">optional, JuraCore's template id</span></span>
-        <input type="text" id="mineTemplate" spellcheck="false" placeholder="none: fill the newest card">
-      </label>
-      <p class="hint" id="template-hint"></p>
+      <!-- Hidden while the old server answers (legacy-popup.js): it has no templates. -->
+      <div id="template-field">
+        <label class="row field">
+          <span class="lead">Card template <span class="soft">optional, JuraCore's template id</span></span>
+          <input type="text" id="mineTemplate" spellcheck="false" placeholder="none: fill the newest card">
+        </label>
+        <p class="hint" id="template-hint"></p>
+      </div>
     </section>
 
     <!-- Both read the cards of one Anki deck, which JuraCore reads: the one the last mined card

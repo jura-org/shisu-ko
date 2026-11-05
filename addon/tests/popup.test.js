@@ -2072,3 +2072,13 @@ test("nothing answering: JuraCore to start on Linux, the old server on Windows a
   assert.equal(windows.popup.el("server-detail").textContent, windows.popup.LEGACY_OFFLINE_HINT);
   assert.equal(windows.popup.el("start-server").textContent, "Start server");
 });
+
+test("the Mining hint names the old server while it answers, JuraCore otherwise", async () => {
+  const { popup } = await open({ health: healthOf("0.27.2", true), latest: null });
+  assert.equal(popup.el("mining-server").textContent, "The Shisu-ko server");
+  assert.equal(popup.el("template-field").hidden, true, "no card template on the old server");
+  const juracore = loadPopup((msg) => (msg.type === "coreStatus" ? online : { ok: false }));
+  await juracore.checkCore(true);
+  assert.equal(juracore.el("mining-server").textContent, "JuraCore");
+  assert.equal(juracore.el("template-field").hidden, false);
+});

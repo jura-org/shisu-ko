@@ -24,7 +24,8 @@ server. Delete the bridge with `server/`; it is built to come out in one piece.
 - **Mining.** `legacyMine()` sends the content script's MineRequest as `/sync`'s `mine` (the item is
   the old cue id, the operation id the nonce) and answers 202 until the log names the nonce; the
   outcome maps onto JuraCore's (`unreachable`/`off` are `anki_unavailable`, `no_cue` is
-  `stale_item`, `filled` is `nothing_to_fill`). A card template is JuraCore's alone.
+  `stale_item`, `filled` is `nothing_to_fill`). A card template is JuraCore's: the popup hides the
+  field while the old server answers, and a saved one fills the newest card there.
 - **Popup.** `addon/legacy-popup.js` holds 0.27.2's update flow and banner, the "Server online"
   words and the move-to-JuraCore banner. `popup.js` calls it at four marked places.
 - **The nag.** On Linux, while the old server answers: the popup banner and one notification per

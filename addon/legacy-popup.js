@@ -141,6 +141,10 @@ async function refreshUpdate() {
 // Both banners: 0.27.2's update banner, and the move to JuraCore.
 function renderLegacy() {
   renderUpdate();
+  // The Mining hint names whoever writes the card: the old server while it answers.
+  setText(document.getElementById("mining-server"), legacyHealth() ? "The Shisu-ko server" : "JuraCore");
+  // The old server has no card templates: the field goes while it answers, its value kept.
+  document.getElementById("template-field").classList.toggle("hidden", !!legacyHealth());
   const nag = document.getElementById("juracore-banner");
   if (nag) nag.classList.toggle("hidden", !(core && core.backend === "legacy" && core.nag));
 }

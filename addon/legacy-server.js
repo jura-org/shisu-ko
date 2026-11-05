@@ -316,9 +316,8 @@ async function legacyMine(msg) {
   if (typeof videoId !== "string" || !VIDEO_ID_RE.test(videoId) || !raw || !OPERATION_ID_RE.test(String(raw.operation_id))) {
     return { ok: false, code: "bad_request", error: "Not a mine this Shisu-ko can send" };
   }
-  if (raw.kind === "create") {
-    return { ok: false, code: "bad_request", error: "The Shisu-ko server fills the newest card only: clear the card template, or move to JuraCore" };
-  }
+  // A card template is JuraCore's: the popup hides it while this server answers, and a template
+  // still saved fills the newest card here, as every mine on this server does.
   const sel = raw.selection || {};
   const cueId = /^\d{1,9}$/.test(String(sel.item)) ? Number(sel.item) : null;
   if (cueId === null) return { ok: false, code: "stale_item", error: "The subtitles changed meanwhile; mine the line again" };

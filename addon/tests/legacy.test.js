@@ -827,16 +827,16 @@ test("the old server's mine outcomes map onto JuraCore's: no Anki saves to Downl
   }
 });
 
-test("a card template is JuraCore's alone, and a line without a cue id is never sent", async () => {
+test("a saved card template on the old server fills the newest card, and a line without a cue id is never sent", async () => {
   const legacy = fakeLegacy();
   const bg = loadBackground({ fetch: bothServers(legacy, null) });
   await bg.dispatch(SYNC(), 1);
-  const create = plain(await bg.dispatch(MINE({ kind: "create", create: { template: "default" } }), 1));
-  assert.equal(create.ok, false);
-  assert.match(create.error, /fills the newest card only/);
-  const odd = plain(await bg.dispatch(MINE({ selection: { item: "res:12", range: [0, 3], text: "x" } }), 1));
+  const create = plain(await bg.dispatch(MINE({ kind: "create", create: { template: "default" }, attach: undefined }), 1));
+  assert.equal(create.ok, true);
+  assert.deepEqual(legacy.mines.map((m) => m.cue_id), [0], "sent as the old server's one mine");
+  const odd = plain(await bg.dispatch(MINE({ operation_id: "fedcba9876543210fedcba9876543210", selection: { item: "res:12", range: [0, 3], text: "x" } }), 1));
   assert.equal(odd.code, "stale_item");
-  assert.equal(legacy.mines.length, 0);
+  assert.equal(legacy.mines.length, 1);
 });
 
 // ------------------------------------------------------------------ the nag
