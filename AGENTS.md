@@ -6,14 +6,19 @@ The detail behind every section lives in `docs/dev/` (index: `docs/dev/README.md
 
 ## What this project is
 
-Shisu-ko shows live Japanese subtitles on YouTube in Firefox and Chrome. A local Python server transcribes
+Shisu-ko shows live Japanese subtitles on YouTube in Firefox and Chrome. The extension is a client of
+JuraCore, a local daemon on `127.0.0.1:8780` that speaks API v1 (contract in the JuraCore repository,
+`api/openapi.yaml`; the switch is `docs/juracore-migration.md`). This repository still holds the old
+Python server and the portal until their replacements are proven; the extension no longer talks to
+them. The old server transcribes
 the video's audio with Whisper (faster-whisper / CTranslate2, or MLX on the Apple GPU), or with a
 Kitsune-Transcribe student (PyTorch, `server/kitsune_engine.py`), a little ahead of the playhead; the
 extension renders the cues as real DOM text so Yomitan can scan them, and can mine a screenshot
 plus sentence audio into the newest Anki card via AnkiConnect.
 
 ```
-addon/        Firefox source extension, Manifest V3, plain JS; directly loadable without a build
+addon/        Firefox source extension, Manifest V3, plain JS; directly loadable without a build;
+              a JuraCore v1 client (background.js holds the token and the sessions)
               (words.js, the word colours' matcher, is loaded before content.js and served to
               the phone portal)
 server/       server.py (single file) + setup/run scripts + update.py; runtime data in ~/.shisu-ko
@@ -62,6 +67,25 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   off bring it back inside the player. `isPageElement()` decides a hover pause left outside it.
 - Settings defaults live once in `addon/settings.js` (`SHISUKO_DEFAULT_SETTINGS`). A new setting goes
   there plus a popup input with the same id; `addon/tests/settings.test.js` enforces both.
+- The extension speaks JuraCore's API v1 and nothing else (`addon/background.js`). Every request goes
+  to `coreBase()`, which keeps the `coreUrl` setting on `http://127.0.0.1` or `http://localhost`
+  (any port; the pinned loopback host permissions carry none) and falls back to `:8780`. The token
+  (`jct_…`, from `POST /v1/clients/request` and its poll, kept in storage.local under
+  `juracoreAccess`) and the request's secret never reach the content script or the popup
+  (`publicAccess()`). The token goes only to a server that proved itself (`proveServer()`: `GET
+  /v1/proof` with the grant id kept from the approval and a fresh nonce, no token; the MAC checked
+  with WebCrypto in constant time against the port connected to; held until a request fails to
+  connect), else nothing is sent and the tab and popup say "JuraCore could not be verified". The
+  access request's secret is held the same way: every poll is preceded by `GET
+  /v1/proof?request=<id>&nonce=` and goes out only when the MAC, keyed by the secret's SHA-256,
+  matches (`proveRequest()`); a proof the server does not know is a request gone. A 401 drops the token and asks again; a deny, a request nobody answered or a
+  429 is asked again only from the popup's "Ask again". `/v1/info`'s `contract` must be `1.x` and a
+  feature runs only on an advertised capability, a word of `/v1/info`'s open lists
+  (`source_kinds`, `view_kinds`, `needs`, `actions`, written `source:youtube`, `view:cues`,
+  `need:around`, `action:anki.mine` in `capable()`) and a granted scope (`gate()`); a missing one is
+  said, never guessed around, and no version is ever compared. Request bodies are rebuilt from the contract's keys (`mineBody()`,
+  `enrichmentBody()`): JuraCore refuses unknown fields. `addon/tests/_fakeCore.js` is the fake
+  daemon the background tests and `scripts/browser-smoke.mjs`'s fixture follow.
 - The server listens on `127.0.0.1:8790`. Port 8765 belongs to AnkiConnect; never use it.
 - The server never exposes anything beyond `/health`, `/sync`, `/clip`, `/sessions` and
   `POST /update`. It validates `video_id` against `^[A-Za-z0-9_-]{6,20}$` and answers only the
@@ -95,18 +119,19 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   `retry_in` to an errored session's answer only. Detail: `docs/dev/server-runtime.md`.
 - The add-on never installs itself: no `update_url`, no `.xpi` download or install
   (`addon/tests/settings.test.js`); its updates come from addons.mozilla.org. The extension makes
-  no remote request: its `fetch()` calls go to the server (`apiRequest()`, `fetchClip()`), and the release page
-  is a link the popup opens on a click (`settings.test.js`, and `scripts/browser-smoke.mjs`'s
-  request log). The server's daily anonymous `GET` of GitHub's `releases/latest` (`UpdateChecker`,
-  reported as `/health`'s `latest`; `--update-check off`, `SHISUKO_NO_UPDATE_CHECK`) is the only
-  update check, never with a token, cookie or identifier, and it downloads nothing. The extension
-  tells of a newer release with the toolbar badge, one start-up notification and the popup's
-  banner, all fed from that `latest`. `docs/amo/` states exactly this, so a change here changes them too. On Chrome, the package carries no `key` or
+  no remote request: its one `fetch()` call (`coreRequest()`) goes to JuraCore on loopback, and the
+  code holds no remote address (`settings.test.js`, and `scripts/browser-smoke.mjs`'s request log).
+  It checks for no update of anything: JuraCore updates itself, and the popup has no update banner.
+  The old server's daily `GET` of GitHub's `releases/latest` (`UpdateChecker`) is the old server's
+  alone. `docs/amo/` still describes the old update check and must follow before a release. On Chrome, the package carries no `key` or
   `update_url` (`scripts/tests/build.test.mjs`), a Web Store install is updated by the store
   (`CHROME_STORE_ID` in `popup.js`) and an unpacked build (the release's zip, `dist/chrome`) only
   by the viewer loading a newer one; this has no counterpart in `docs/amo/`, which is the AMO
   listing's text.
-- The native host (`server/native_host.py`, name `shisuko`) answers only `status` and `start`. It
+- The Start button asks the native host `juracore` (`NATIVE_HOST` in `background.js`), which
+  JuraCore's installer registers and which launches the installed JuraCore with fixed arguments; it
+  is not built yet, so the button is unverified. Its rules below carry over to it unchanged. The old
+  native host (`server/native_host.py`, name `shisuko`), which the extension no longer asks, answers only `status` and `start`. It
   never takes a path, program or argument from a message; it runs only the checkout's own
   `server/run.cmd` / `server/run.sh` and registers only under the user's own profile, for Firefox
   (`allowed_extensions`: the gecko id) and Chrome, plus Chromium on Linux (`allowed_origins`: the
@@ -159,10 +184,11 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   `CACHE_FORMAT` bump, and `covered` still means what Whisper has seen. Detail:
   `docs/dev/cue-building.md`, "Human subtitles".
 - `enabled` is the master switch (popup header toggle, Alt+Shift+S). Off means nothing happens on
-  YouTube pages: no `/sync`, no overlay, no native-caption hiding, no arrow keys, no mining (no
-  `/sync` means no session the server attaches for, and no `mine`), no known word marked, no status badge switched, no `cardStatus` ask
-  and no `deck` asked of the server (`wordColoursOn()` includes `enabled` in `content.js` and
-  `background.js`). Only the toggle command keeps working.
+  YouTube pages: no sync, no overlay, no native-caption hiding, no arrow keys, no mining (the
+  background closes every session the moment the switch goes off, `closeAllSessions()`, and with
+  them their enrichment registrations; no `POST /v1/actions/anki.mine`), no known word marked, no status badge
+  switched, no `cardStatus` ask and no deck asked of JuraCore (`wordColoursOn()` includes `enabled`
+  in `content.js` and `background.js`). Only the toggle command keeps working.
 - Anki sync after mining is the server's job; clients never call AnkiConnect `sync`. `AnkiWatcher`
   in `server.py` looks at `findNotes` `added:2` every 15 s (the first answer is the baseline,
   never synced for) and syncs 60 s after new ids, then 30 s after each sync began while they keep
@@ -175,13 +201,27 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   field is `grow_sentence()`: a sentence that is a fragment of the matched cue (Yomitan cuts at
   。！？) becomes the cue's row, escaped, with Yomitan's `<b>` kept and never past the newline
   seam; any other text stays. A field that changed between the first read and the write is never
-  written. The viewer's own mine reaches it as `/sync`'s `mine`. `addon/tests/settings.test.js` holds that no file in `addon/` names `updateNoteFields`,
+  written. With JuraCore the same rules are JuraCore's: the extension registers the elected tab's
+  session for enrichment (`PUT /v1/sessions/{id}/anki`, the popup's fields as `ankiForSync()`
+  builds them; `DELETE` when it sends none; every sync is the heartbeat), and the viewer's own mine
+  is `POST /v1/actions/anki.mine` (`mineCue()` / `pumpMine()` in `content.js`): one 128-bit hex
+  operation id per user action, repeated with the same body while JuraCore answers 202, `attach:
+  {newest: true}` explicitly (or `create` from the popup's `mineTemplate`, never a built-in
+  layout, and with the popup's field names as `attach.fields`, since the registration ends with the
+  session), the selection anchored on the video's source id and the view's definition `{kind:
+  "cues"}`, the cue's item id, the times and text the viewer saw, and the session only as a hint
+  (`mineBody()` / `anchorMine()`; no cursor), so a mine holds after its session closed; a 404 for
+  the source after a daemon restart resolves the video again once. `stale_item` refetches the
+  whole list. `addon/tests/settings.test.js` holds that no file in `addon/` names `updateNoteFields`,
   `storeMediaFile` or `addNote`, and that `browser.downloads` is used by `saveMine()` alone: the
-  no-Anki fallback, which saves the line's `/clip` audio and the frame the tab drew at the mine to
-  `Downloads/shisu-ko-mining` when the server's mine answer is `unreachable` or `off`. `--mine auto|off` decides it, off by default
-  in the container unless `--anki-url` is given. Detail: `docs/dev/mining.md`.
+  no-Anki fallback, which saves JuraCore's clip of the line and the frame the tab drew at the mine
+  (JuraCore's frame when the tab could not draw one) to `Downloads/shisu-ko-mining` when JuraCore
+  answers `anki_unavailable` or `not_implemented`, has no mining capability, or withheld
+  `anki.write`. On the old server `--mine auto|off` decides it. Detail: `docs/dev/mining.md`.
 - The server reads Anki; the extension makes no AnkiConnect call, has no AnkiConnect address and
-  no permission dialog. The word colours' deck is `DeckIndexes` in `server.py` (on except in the
+  no permission dialog. With JuraCore the extension reads the rows from `GET /v1/deck` (`since` the
+  token held, at most every `DECK_POLL_MS`, `refreshDeck()`), the same `[id, word, reading, status,
+  pitch]` rows `deckEntries()` hands `buildIndex()`. The old server's word colours' deck is `DeckIndexes` in `server.py` (on except in the
   container without `--anki-url`, `resolve_word_colours()`); its note reading (`wc_plain_word()`,
   `wc_pitch_of()`, `wc_kana_reading_of()`, `wc_status_of()`, ...) is a line-for-line port of
   words.js's, with JavaScript's string rules, and the golden test (`deck-golden.test.js` with
@@ -195,13 +235,28 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   loopback hosts). Never add or remove a permission or host permission: a change in either
   direction sends a release to the store's manual review (`alarms` held 0.21.0 there), and only
   the owner decides one. Each permission needs a real use, since reviewers flag unused ones
-  (`downloads`: `saveMine()`; `notifications`: the update notification).
+  (`downloads`: `saveMine()`; `notifications`: the notice that JuraCore waits for the viewer to
+  allow Shisu-ko, `ACCESS_NOTIFICATION`). The loopback hosts carry no port and so cover JuraCore's
+  8780 as they covered 8790.
 - Overlay handlers (`onMineClick`, `onTranscriptClick`, `onSubtitleEnter`, `onSubtitleLeave`, the
   transcript's close button) act only on `ev.isTrusted` events. Server text reaches Anki's HTML
   fields only through `escape_html()` in `server.py`; the overlay shows it through `textContent`.
 - Live streams run on the stream's media clock (`getProgressState().current`), never on
   `video.currentTime`. Every read or seek of the playhead goes through `playhead()` /
   `seekPlayhead()`.
+- A session opens on the video's descriptor (`{kind: "youtube", id}`), which JuraCore resolves in
+  the same call and answers as `resolved`; each video's source id is kept with the sessions
+  (`videoSources`) for its mines. A session's need is the playhead (`{around, paused}`,
+  `aroundNeed()`), restated on every sync, and it reads one view, `cues` under the name `CUE_VIEW`
+  ("subs"), which `content.js` keeps a copy of (`popup-copies.test.js`). The status line decides on
+  the sync's `status.done` and `status.working` (`statusOf()`); `state` only names a known step.
+- A cue on the page is a view item: its opaque string id (`cue.key`, never parsed) under a
+  page-local numeric `cue.id` that is never reused (`state.nextCueId`, `state.cueKeys`). The tab
+  sends the view's cursor of the last answer it applied (an opaque string) and applies the diff
+  (`applyCues()`: `full` drops everything; else `remove`, then `add`, an id already held making
+  way). The client half
+  of the core's diff property is `content.test.js`'s "rebuilt from diffs" test. Coverage spans of
+  two results that touch are one range (`coveredSpans()`).
 - Runtime data lives in `~/.shisu-ko` (`SHISUKO_HOME` overrides it): `venv/`, `models/`, `cache/`,
   `config.json` (`write_config()`, `read_config()`, `resolve_default_model()`,
   `resolve_default_cookies()`: `model` and `cookies_from_browser`, the browser whose YouTube
@@ -296,8 +351,8 @@ never during one. Backends: `resolve_device()` decides `cuda` / `mlx` / `cpu` on
 methods over mlx-whisper; `server/mlx_beam.py` gives that path the beam search the library lacks.
 Kitsune models: `kitsune_name()`, `kitsune_download_plan()`, `load_kitsune_model()`, and in
 `kitsune_engine.py` `read_package()`, `dequantize()`, `ctc_spans()`, `attention_boundaries()`,
-`KitsuneModel.transcribe()`. The Start button: `startServer()` in `background.js`, the native host's
-`handle()` and `launch()`, the instance lock `hold_instance_lock()` / `try_lock()`. The update
+`KitsuneModel.transcribe()`. The Start button: `startServer()` in `background.js` (now asking the
+`juracore` host), the old native host's `handle()` and `launch()`, the instance lock `hold_instance_lock()` / `try_lock()`. The update
 step: `server/update.py`, `POST /update`, exit code 4. The AMD engine (experimental):
 `rocm_engine()` at import, the crash guard and `check_rocm_import()`, `hard_exit()` / `finish()`
 and `entry_point()`, `run_probe_gpu()`, `server/amd_setup.py`. Launcher rules that must not regress:
@@ -320,13 +375,14 @@ its empty fields, with the media made ahead or, failing that, made then; `Miner.
 `/sync`'s `mine`; `FrameGrabber` takes the picture from YouTube's stream, in bounded ranges
 (`FRAME_REQUEST_SIZE`: googlevideo trickles an open-ended one). A mined card gets exactly the cue:
 `Miner.clip()` cuts that cue's start to end, `grow_sentence()` grows Yomitan's fragment to that cue
-and no further, and cues are never rejoined by `seg`. In `content.js`, `ankiForSync()` builds
-`/sync`'s `anki`, `mineCue()` / `pendingMine()` send a mine until `takeMined()` reads its answer.
+and no further, and cues are never rejoined by `seg`. In `content.js`, `ankiForSync()` builds the
+session's enrichment registration, which `registerEnrichment()` in `background.js` sends;
+`mineCue()` / `mineRequest()` / `pumpMine()` / `takeMine()` drive one `POST /v1/actions/anki.mine` operation.
 
 **Word colours** (`docs/dev/word-colours.md`). `DeckIndexes` / `DeckIndex` in `server.py` read
 the deck (`DECK_TTL` 30 s, `notes_added()` on a new note, `note_mined()` for the automatic deck)
-into rows, which `/sync`'s `deck` carries; `syncRequest()` / `takeDeck()` / `deckEntries()` in
-`background.js` keep them for every tab and `cardStatus()` hands them out as entries;
+into rows, which JuraCore's `GET /v1/deck` answers; `refreshDeck()` / `takeDeck()` /
+`deckEntries()` in `background.js` keep them for every tab and `cardStatus()` hands them out as entries;
 `addon/words.js` (`SHISUKO_WORDS`, pure) builds the index and marks words (`buildIndex()`,
 `markWords()`); `pollWordIndex()`, `renderText()` and `refreshWordMarks()` in `content.js` draw
 them, and the portal's `takeDeck()` / `fillCue()` do the same in the lyrics view. A particle never takes the colour of the word
@@ -334,8 +390,8 @@ before it: 領域まで reads `[領域]まで`. That is the owner's ruling; neve
 coloured particles with the word before them.
 
 **Updates and release** (`docs/dev/updates-and-release.md`). `UpdateChecker`,
-`fetch_latest_release()` and `start_update_check()` in `server.py`; `checkFromHealth()`,
-`noteHealth()`, `decideUpdate()` and `requestUpdate()` in `background.js`; `renderUpdate()` in `popup.js`; the workflows under
+`fetch_latest_release()` and `start_update_check()` in `server.py` (the extension has no update
+code any more); the workflows under
 `.github/workflows/`, the Chrome Web Store's `cws-listing.yml` and `cws-schedule.yml` among them,
 and `scripts/cws.mjs`.
 
@@ -533,8 +589,9 @@ Full text: `docs/dev/invariants-and-gotchas.md`.
   relative to `cwd` (cmd.exe splits a quoted path holding `&`, `(`, `^`).
 - Chrome adds `runtime.sendNativeMessage` only once `nativeMessaging` is granted, while the
   service worker runs: `browser-api.js` looks it up on `chrome.runtime` at each use, never at load.
-- `scripts/browser-smoke.mjs` waits for `#server-status` to read exactly `Server offline` and then
-  `Server online`; keep those badge texts.
+- `scripts/browser-smoke.mjs` waits for `#server-status` to read exactly `JuraCore offline`, then
+  `Waiting for access` (its fixture JuraCore approves at the first poll), then `JuraCore online`;
+  keep those badge texts.
 - The toolbar popup dies with the click that closes it: `flushSave()` sends before any `await`,
   sends only the `dirty` fields, and a focused field takes outside changes unless the viewer is
   typing (`typing()`). `saveSettings()` in `background.js` runs one save at a time (`saveChain`).
@@ -550,8 +607,9 @@ Full text: `docs/dev/invariants-and-gotchas.md`.
 1. Keep `server.py` a single dependency-light file (stdlib + numpy + faster-whisper + yt-dlp + PyAV);
    PyTorch and transformers in `kitsune_engine.py`, imported lazily (server.py touches them only
    lazily too: `kitsune_runtime_line()` for `--check`, `release_torch_memory()`).
-2. Bump `version` in `addon/manifest.json` and `VERSION` in `server/server.py` together, inside
-   the change's last commit, with its entry in `docs/amo/release-notes.md`; the release notes and
+2. Bump `version` in `addon/manifest.json` inside the change's last commit (it no longer has to equal
+   `VERSION` in `server/server.py`: the extension does not talk to that server), with its entry in
+   `docs/amo/release-notes.md`; the release notes and
    `reviewer-notes.md` must each stay within AMO's 3,000 characters (see "Release"; `npm test`
    fails otherwise).
 3. Run the checks above, then test manually on a real YouTube video: subtitles appear, hover

@@ -55,8 +55,6 @@ test("build emits Firefox and Chrome packages from the same version", () => {
   assert.deepEqual(keyed(chrome), Object.keys(firefox.commands).slice(0, 4));
   assert.ok(Object.keys(firefox.commands).length > 4, "the limit is exercised");
   for (const name of keyed(chrome)) assert.deepEqual(chrome.commands[name], firefox.commands[name]);
-  const server = readFileSync(join(root, "server/server.py"), "utf8");
-  assert.equal(server.match(/^VERSION = "([^"]+)"/m)?.[1], firefox.version);
   assert.equal(chrome.icons["128"], "icons/icon-128.png");
   for (const path of ["background.js", "browser-api.js", "content.js", "words.js", "settings.js", "popup.html", "icons/icon.svg"]) {
     assert.deepEqual(readFileSync(join(dist, "firefox", path)), readFileSync(join(dist, "chrome", path)), path);
@@ -97,7 +95,9 @@ test("the Chrome package is one the Chrome Web Store takes at upload", async () 
 // review ("alarms" held 0.21.0 there), so this list must equal the published one and must not
 // change either way without the owner's decision. Each permission kept needs a real use, since
 // reviewers flag unused ones: `downloads` is the no-Anki fallback (saveMine() in background.js),
-// `notifications` the update notification. Never a side effect of a feature.
+// `notifications` the notice that JuraCore waits for the viewer to allow Shisu-ko. Never a side
+// effect of a feature. The loopback hosts carry no port, so they match JuraCore's 8780 (and any
+// port the viewer gives it) as they matched the old server's 8790.
 const ALLOWED_PERMISSIONS = Object.freeze({
   permissions: ["storage", "downloads", "tabs", "notifications"],
   optional_permissions: ["nativeMessaging"],

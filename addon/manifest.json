@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Shisu-ko",
   "version": "0.27.2",
-  "description": "Live Japanese subtitles for YouTube from a local Whisper server, scannable with Yomitan, mined into Anki with screenshot and audio.",
+  "description": "Live Japanese subtitles for YouTube from JuraCore, transcribing on your computer; scannable with Yomitan, mined into Anki.",
   "homepage_url": "https://github.com/Multysquid/shisu-ko",
   "browser_specific_settings": {
     "gecko": {
@@ -89,7 +89,7 @@
       "suggested_key": {
         "default": "Alt+Shift+M"
       },
-      "description": "Mine the current subtitle into the newest Anki card (the server adds audio and picture)"
+      "description": "Mine the current subtitle into the newest Anki card (JuraCore adds audio and picture)"
     },
     "mark-known": {
       "suggested_key": {

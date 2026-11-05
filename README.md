@@ -18,7 +18,28 @@ ordinary page text. Everything runs locally: the only network traffic is yt-dlp 
 audio from YouTube (and a Japanese subtitle track the video's creator uploaded, when there is one),
 the one-time model download, and a look at GitHub for a newer release,
 by `run.cmd` / `run.sh` before each start and by the server once a day. The extension itself
-talks to nothing but the server on your machine.
+talks to nothing but JuraCore on your machine.
+
+## JuraCore
+
+The extension is now a client of [JuraCore](docs/juracore-migration.md), a local program that
+does the transcribing, the mining and the deck reading the Shisu-ko server did. It speaks
+JuraCore's API v1 on `http://127.0.0.1:8780` and nothing else.
+
+- **First start:** install and start JuraCore, open the popup, and allow Shisu-ko when JuraCore
+  asks (its tray, its settings page, or `juracore clients approve <request id> --always`). The
+  popup reads *Waiting for access* until then, *JuraCore online* after.
+- **No migration:** the old server's cache and settings stay where they are and are not read.
+  [docs/juracore-migration.md](docs/juracore-migration.md) lists what resets and what to set up again.
+- **Updates:** the extension no longer checks for releases or updates a server. Its own updates
+  come from its store; JuraCore updates itself. The *Updates* paragraphs below describe the old
+  server alone.
+- **When JuraCore lacks a feature** (no transcription engine yet, no mining), the status line says
+  what is missing.
+
+The rest of this file still describes the Shisu-ko server in `server/`, which stays in the
+repository until JuraCore replaces it; where it says the extension talks to "the server", read
+JuraCore.
 
 ## What it does
 
@@ -129,7 +150,9 @@ conversation, where one window holds three times as many sentences to decode. `-
 takes that back and mishears a homophone rather more often.
 
 From then on the toolbar popup can start it for you: while the server is offline, the status
-line in the popup's header shows a **Start server** button. The first click asks the browser for
+line in the popup's header shows a **Start server** button. (With JuraCore the button reads
+**Start JuraCore** and asks JuraCore's launcher, the `juracore` native host its installer
+registers; the old `shisuko` launcher below is no longer asked.) The first click asks the browser for
 permission, Firefox to "exchange messages with programs other than Firefox", Chrome to
 "communicate with cooperating native applications"; allow it, and the button launches
 `server\run.cmd` in a window of its own (Windows) or `server/run.sh` in the background with its
@@ -336,12 +359,15 @@ To mine by hand instead:
 - press Alt+Shift+M while watching,
 - click the pickaxe on any line in the transcript panel.
 
-The request rides the next `/sync` to the server, which answers with what it did: the fields it
-filled, or why it filled none (no card today, the card already has its audio and picture, the note
+The mine goes to JuraCore as one operation (`POST /v1/actions/anki.mine`, asked again with the same id until
+JuraCore has a final answer, so a slow answer never writes twice), which answers with what it did:
+the fields it filled, or why it filled none (no card today, the card already has its audio and picture, the note
 type lacks the fields). Field names default to `Picture` and `SentenceAudio`, as used by common
 Japanese mining note types, and match whatever case your note type writes them in (`picture` and
-`sentenceAudio` in Eminent); change them in the popup when yours are named differently. The popup
-sends them to the server with every `/sync`. An optional sentence field is filled with the
+`sentenceAudio` in Eminent); change them in the popup when yours are named differently. The popup's
+fields are the session's enrichment registration in JuraCore, renewed by every sync. With a **Card
+template** named in the popup (a template set up in JuraCore), a mine by hand creates a card from
+it instead of filling the newest one. An optional sentence field is filled with the
 subtitle text by a mine by hand, and only when it is empty. A sentence Yomitan cut short grows to
 the whole line, by hand or automatically, but only when it is a piece of that line: text of your
 own is never touched. An optional word field names the field holding the expression, used to tell two similar
