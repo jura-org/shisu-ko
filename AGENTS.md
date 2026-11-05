@@ -8,9 +8,11 @@ The detail behind every section lives in `docs/dev/` (index: `docs/dev/README.md
 
 Shisu-ko shows live Japanese subtitles on YouTube in Firefox and Chrome. The extension is a client of
 JuraCore, a local daemon on `127.0.0.1:8780` that speaks API v1 (contract in the JuraCore repository,
-`api/openapi.yaml`; the switch is `docs/juracore-migration.md`). The phone portal is a JuraCore v1
-client too. This repository still holds the old Python server until JuraCore replaces it; neither
-the extension nor the portal talks to it any more. The old server transcribes
+`api/openapi.yaml`; the move is `docs/juracore.md`). The phone portal is a JuraCore v1
+client too. This repository still holds the old Python server until JuraCore replaces it, and
+both clients still serve a viewer on it through a bridge, asked only when JuraCore does not
+answer (see "Bridge to the Shisu-ko server" below). JuraCore ships to Linux first; Windows and
+macOS keep the old server until its installers are proven. The old server transcribes
 the video's audio with Whisper (faster-whisper / CTranslate2, or MLX on the Apple GPU), or with a
 Kitsune-Transcribe student (PyTorch, `server/kitsune_engine.py`), a little ahead of the playhead; the
 extension renders the cues as real DOM text so Yomitan can scan them, and can mine a screenshot
@@ -18,7 +20,8 @@ plus sentence audio into the newest Anki card via AnkiConnect.
 
 ```
 addon/        Firefox source extension, Manifest V3, plain JS; directly loadable without a build;
-              a JuraCore v1 client (background.js holds the token and the sessions)
+              a JuraCore v1 client (background.js holds the token and the sessions);
+              legacy-server.js and legacy-popup.js: the bridge to the old server (temporary)
               (words.js, the word colours' matcher, is loaded before content.js and served to
               the phone portal)
 server/       server.py (single file) + setup/run scripts + update.py; runtime data in ~/.shisu-ko
@@ -68,7 +71,27 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   off bring it back inside the player. `isPageElement()` decides a hover pause left outside it.
 - Settings defaults live once in `addon/settings.js` (`SHISUKO_DEFAULT_SETTINGS`). A new setting goes
   there plus a popup input with the same id; `addon/tests/settings.test.js` enforces both.
-- The extension speaks JuraCore's API v1 and nothing else (`addon/background.js`). Every request goes
+- Bridge to the Shisu-ko server (temporary: it goes with `server/`). An updated extension must keep
+  working for a viewer still on the old server, so each health check asks JuraCore first
+  (`/v1/info`), then the old server's `/health` (the Shisu-ko server only: `ok`, a `version`, the
+  model fields; `isShisukoHealth()`), else none (`chooseBackend()` in `legacy-server.js`; a verdict
+  holds `BACKEND_TTL_MS`, "none" is never kept). JuraCore wins whenever it answers. The whole old
+  path lives in `addon/legacy-server.js` (background) and `addon/legacy-popup.js` (popup), which
+  answer in the shapes background.js gives for JuraCore, so `content.js` and `popup.js` stay one
+  each; every hook elsewhere is marked `bridge:`. On the old server the extension behaves as
+  0.27.2 did: `/sync` with `since` (the cursor carries the session and `next`), the viewer's mine as
+  `/sync`'s `mine` until the mining log names its nonce, the deck rows on the holder's syncs,
+  `/clip` for the Downloads fallback, the update badge, notification and banner (`POST /update`),
+  and the Start button through the `shisuko` host when the `juracore` host is not registered.
+  `serverUrl` is held to loopback as `coreUrl` is (`legacyBase()`). On Linux
+  (`runtime.getPlatformInfo()`), while the old server answers, the popup's `#juracore-banner` and one
+  notification per extension version (`NAG_KEY`) say Shisu-ko moved and link to `docs/juracore.md`
+  (`MIGRATION_URL`); never on Windows or macOS, never while JuraCore answers. With nothing answering
+  the status line names JuraCore on Linux and the old server elsewhere (`offlineText()`). Tests:
+  `addon/tests/legacy.test.js` with `_fakeLegacy.js`, the bridge section of `popup.test.js`, and the
+  smoke's fixture old server. The portal's bridge is `portal/legacy.py` (below).
+- The extension speaks JuraCore's API v1 (`addon/background.js`) and, through the bridge alone,
+  the old server's API. Every JuraCore request goes
   to `coreBase()`, which keeps the `coreUrl` setting on `http://127.0.0.1` or `http://localhost`
   (any port; the pinned loopback host permissions carry none) and falls back to `:8780`. The token
   (`jct_…`, from `POST /v1/clients/request` and its poll, kept in storage.local under
@@ -120,19 +143,22 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   `retry_in` to an errored session's answer only. Detail: `docs/dev/server-runtime.md`.
 - The add-on never installs itself: no `update_url`, no `.xpi` download or install
   (`addon/tests/settings.test.js`); its updates come from addons.mozilla.org. The extension makes
-  no remote request: its one `fetch()` call (`coreRequest()`) goes to JuraCore on loopback, and the
-  code holds no remote address (`settings.test.js`, and `scripts/browser-smoke.mjs`'s request log).
-  It checks for no update of anything: JuraCore updates itself, and the popup has no update banner.
-  The old server's daily `GET` of GitHub's `releases/latest` (`UpdateChecker`) is the old server's
-  alone. `docs/amo/` still describes the old update check and must follow before a release. On Chrome, the package carries no `key` or
+  no remote request: its `fetch()` calls go to JuraCore (`coreRequest()`) and, in the bridge, to the
+  old server (`legacyRequest()`, `legacyClip()`), both on loopback; the only remote addresses in the
+  code are the release page and the migration page, links opened on a click (`settings.test.js`,
+  and `scripts/browser-smoke.mjs`'s request log). It checks for no update of JuraCore, which Nix or
+  the viewer updates. The old server's daily anonymous `GET` of GitHub's `releases/latest`
+  (`UpdateChecker`, `/health`'s `latest`) feeds the bridge's badge, notification and banner while
+  that server answers; `docs/amo/` states both. On Chrome, the package carries no `key` or
   `update_url` (`scripts/tests/build.test.mjs`), a Web Store install is updated by the store
   (`CHROME_STORE_ID` in `popup.js`) and an unpacked build (the release's zip, `dist/chrome`) only
   by the viewer loading a newer one; this has no counterpart in `docs/amo/`, which is the AMO
   listing's text.
 - The Start button asks the native host `juracore` (`NATIVE_HOST` in `background.js`), which
   JuraCore's installer registers and which launches the installed JuraCore with fixed arguments; it
-  is not built yet, so the button is unverified. Its rules below carry over to it unchanged. The old
-  native host (`server/native_host.py`, name `shisuko`), which the extension no longer asks, answers only `status` and `start`. It
+  is not built yet, so that half is unverified. Its rules below carry over to it unchanged. When
+  the browser says `juracore` is not registered, the bridge asks the old native host
+  (`server/native_host.py`, name `shisuko`, `LEGACY_NATIVE_HOST`). It answers only `status` and `start`. It
   never takes a path, program or argument from a message; it runs only the checkout's own
   `server/run.cmd` / `server/run.sh` and registers only under the user's own profile, for Firefox
   (`allowed_extensions`: the gecko id) and Chrome, plus Chromium on Linux (`allowed_origins`: the
@@ -237,8 +263,9 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   direction sends a release to the store's manual review (`alarms` held 0.21.0 there), and only
   the owner decides one. Each permission needs a real use, since reviewers flag unused ones
   (`downloads`: `saveMine()`; `notifications`: the notice that JuraCore waits for the viewer to
-  allow Shisu-ko, `ACCESS_NOTIFICATION`). The loopback hosts carry no port and so cover JuraCore's
-  8780 as they covered 8790.
+  allow Shisu-ko, `ACCESS_NOTIFICATION`, and in the bridge the old server's update notification and
+  the one notice of the move). The loopback hosts carry no port and so cover JuraCore's 8780 and
+  the old server's 8790 both.
 - Overlay handlers (`onMineClick`, `onTranscriptClick`, `onSubtitleEnter`, `onSubtitleLeave`, the
   transcript's close button) act only on `ev.isTrusted` events. Server text reaches Anki's HTML
   fields only through `escape_html()` in `server.py`; the overlay shows it through `textContent`.
@@ -310,8 +337,13 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   and a cookie browser (never in the container), and built from a signed-in player response's own
   tracking URLs, never from yt-dlp's `mark_watched`; what they carry is listed in README.md,
   `docs/dev/portal.md` and `docs/amo/privacy-policy.md`, which change with them. It talks to
-  JuraCore's API v1 on loopback and to no other Anki path: never AnkiConnect
-  (`test_the_portal_talks_to_no_ankiconnect`), never the old server. It is a native client (`Core`):
+  JuraCore's API v1 on loopback; `portal.py` itself names no AnkiConnect action
+  (`test_the_portal_talks_to_no_ankiconnect`). Bridge to the Shisu-ko server (temporary, delete with
+  `server/`): while JuraCore does not answer and the old server's `/health` does (`ok`, `version`,
+  `launcher`), `portal/legacy.py` serves the page from it in the JuraCore path's shapes: `/sync`
+  with `words: true` and `deck`, `/clip`, the picture with PyAV, and cards through AnkiConnect
+  (`--anki`) with `add_note_once()`, from the old `card` in `portal-state.json`. JuraCore wins
+  whenever it answers. A `Services` without `args.server` never falls back. It is a native client (`Core`):
   it asks for `transcribe`, `anki.read` and `anki.write` as `Shisu-ko portal`, keeps the token in
   `portal-juracore.json` (0600, `write_private_json()`), sends no `Origin`, sends the token only over
   JuraCore's own Unix socket (`--core-socket`, `socket_ready()`) or over TCP after `GET /v1/proof`
@@ -624,8 +656,10 @@ Full text: `docs/dev/invariants-and-gotchas.md`.
 - Chrome adds `runtime.sendNativeMessage` only once `nativeMessaging` is granted, while the
   service worker runs: `browser-api.js` looks it up on `chrome.runtime` at each use, never at load.
 - `scripts/browser-smoke.mjs` waits for `#server-status` to read exactly `JuraCore offline`, then
+  `Server online` (its fixture old server, with the move banner and notification), then
   `Waiting for access` (its fixture JuraCore approves at the first poll), then `JuraCore online`;
-  keep those badge texts.
+  keep those badge texts. It names a closed port as the old server's address until the fixture's,
+  so a run never reaches a real server on 8790.
 - The toolbar popup dies with the click that closes it: `flushSave()` sends before any `await`,
   sends only the `dirty` fields, and a focused field takes outside changes unless the viewer is
   typing (`typing()`). `saveSettings()` in `background.js` runs one save at a time (`saveChain`).
@@ -641,8 +675,8 @@ Full text: `docs/dev/invariants-and-gotchas.md`.
 1. Keep `server.py` a single dependency-light file (stdlib + numpy + faster-whisper + yt-dlp + PyAV);
    PyTorch and transformers in `kitsune_engine.py`, imported lazily (server.py touches them only
    lazily too: `kitsune_runtime_line()` for `--check`, `release_torch_memory()`).
-2. Bump `version` in `addon/manifest.json` inside the change's last commit (it no longer has to equal
-   `VERSION` in `server/server.py`: the extension does not talk to that server), with its entry in
+2. Bump `version` in `addon/manifest.json` and `VERSION` in `server/server.py` together, inside the
+   change's last commit (`scripts/tests/build.test.mjs` holds them equal while the bridge lives), with its entry in
    `docs/amo/release-notes.md`; the release notes and
    `reviewer-notes.md` must each stay within AMO's 3,000 characters (see "Release"; `npm test`
    fails otherwise).

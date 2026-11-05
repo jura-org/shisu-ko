@@ -3,6 +3,18 @@ version (reviewer-notes.md, AMO takes at most 3,000 characters) are a summary th
 
 WHAT THE ADD-ON IS
 
+Since 0.29.0 the extension's main partner is JuraCore (https://github.com/jura-org/juracore, Linux
+for now), a local daemon on http://127.0.0.1:8780 that does what the server below did. At each
+check the extension asks JuraCore's /v1/info first and the server's /health only when JuraCore
+does not answer, and uses whichever answered (JuraCore when both do). JuraCore lets the extension
+in only after the user approves it (`juracore clients approve`), and gets its key only after it
+proved itself with a nonce. Everything below about the server holds for the server path; with
+JuraCore the same data goes to JuraCore's API v1 instead (docs/amo/privacy-policy.md lists it).
+addon/legacy-server.js and addon/legacy-popup.js hold the server path and go when the server
+does. To test with JuraCore on Linux: install and start it (docs/juracore.md), open the popup
+("Waiting for access"), run `juracore clients approve <id> --always`; the popup reads "JuraCore
+online", and a Japanese video gets subtitles as below.
+
 Shisu-ko shows live Japanese subtitles on YouTube. It is one half of a two-part program: a
 companion server (server/server.py in the same repository, Python, Apache-2.0) runs on the user's own
 computer, listens on http://127.0.0.1:8790, downloads the audio track of the video the user is

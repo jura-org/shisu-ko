@@ -3,7 +3,7 @@
 /*
  * Background (event page). Jobs:
  *  1. Speak JuraCore's API v1 for the content scripts and the popup: the local daemon on
- *     127.0.0.1:8780 transcribes, mines and reads Anki (docs/juracore-migration.md). Every call
+ *     127.0.0.1:8780 transcribes, mines and reads Anki (docs/juracore.md). Every call
  *     but /v1/info and the access request carries this extension's token.
  *  2. Ask JuraCore for access once (POST /v1/clients/request), poll the request until the viewer
  *     answers it in JuraCore, and keep the token in storage.local. A token JuraCore no longer

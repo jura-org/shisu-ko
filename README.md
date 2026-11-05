@@ -18,28 +18,30 @@ ordinary page text. Everything runs locally: the only network traffic is yt-dlp 
 audio from YouTube (and a Japanese subtitle track the video's creator uploaded, when there is one),
 the one-time model download, and a look at GitHub for a newer release,
 by `run.cmd` / `run.sh` before each start and by the server once a day. The extension itself
-talks to nothing but JuraCore on your machine.
+talks to nothing but JuraCore or the Shisu-ko server on your machine.
 
 ## JuraCore
 
-The extension is now a client of [JuraCore](docs/juracore-migration.md), a local program that
-does the transcribing, the mining and the deck reading the Shisu-ko server did. It speaks
-JuraCore's API v1 on `http://127.0.0.1:8780` and nothing else.
+Shisu-ko now runs on [JuraCore](docs/juracore.md), a local program that does the transcribing,
+the mining and the deck reading the Shisu-ko server did. JuraCore ships for Linux first.
 
-- **First start:** install and start JuraCore, open the popup, and allow Shisu-ko when JuraCore
-  asks (its tray, its settings page, or `juracore clients approve <request id> --always`). The
-  popup reads *Waiting for access* until then, *JuraCore online* after.
-- **No migration:** the old server's cache and settings stay where they are and are not read.
-  [docs/juracore-migration.md](docs/juracore-migration.md) lists what resets and what to set up again.
-- **Updates:** the extension no longer checks for releases or updates a server. Its own updates
-  come from its store; JuraCore updates itself. The *Updates* paragraphs below describe the old
-  server alone.
+- **Linux: move to JuraCore.** Install it, start it, open the popup and allow Shisu-ko when
+  JuraCore asks (`juracore clients approve <request id> --always`). The popup reads *Waiting for
+  access*, then *JuraCore online*. [docs/juracore.md](docs/juracore.md) has the steps, how to
+  reuse the models in `~/.shisu-ko/models`, and what resets.
+- **Windows and macOS: keep the Shisu-ko server** below until JuraCore's installers for them are
+  out.
+- **Both keep working for now.** The extension and the phone portal ask JuraCore first and use
+  the Shisu-ko server when JuraCore does not answer; with both running, JuraCore wins. On Linux,
+  while the old server answers, the popup says once that Shisu-ko moved. A later release drops the
+  old server.
+- **Updates:** JuraCore never updates itself; Nix or a new build does. The *Updates* paragraphs
+  below describe the old server, whose banner shows only while it answers.
 - **When JuraCore lacks a feature** (no transcription engine yet, no mining), the status line says
   what is missing.
 
-The rest of this file still describes the Shisu-ko server in `server/`, which stays in the
-repository until JuraCore replaces it; where it says the extension talks to "the server", read
-JuraCore.
+The rest of this file describes the Shisu-ko server in `server/`, which stays in the repository
+until JuraCore replaces it everywhere. With JuraCore, read JuraCore where it says "the server".
 
 ## What it does
 
@@ -562,6 +564,9 @@ It uses the services the extension uses, so set those up first: JuraCore, Anki w
 computer with the [Yomitan API](https://github.com/yomidevs/yomitan-api) installed (the portal asks
 it for dictionary entries and word audio; that browser must stay open). Then start the portal next
 to JuraCore:
+
+Until you move, the portal also works with the old Shisu-ko server: when JuraCore is not running
+and the server is, the portal uses the server and adds cards through AnkiConnect, as before.
 
 ```
 server\portal.cmd --mode lan        (Windows)

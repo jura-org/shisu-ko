@@ -12,9 +12,9 @@ Shisu-ko shows live Japanese subtitles on YouTube in Firefox. A small server on 
 - **A Start button for the server.** When the server is not running, the popup starts it for you; Firefox asks once for permission to talk to the small launcher that the server's setup registers.
 - **Updates without leaving the browser.** The popup tells you when a newer release is out, and one click makes the server update itself and restart; the extension itself is updated by Firefox from this listing.
 
-**You need the companion server**
+**You need JuraCore or the companion server**
 
-The extension does nothing on its own. Download the server from the project page, start it, and the extension finds it at http://127.0.0.1:8790:
+The extension does nothing on its own. On Linux, install JuraCore (https://github.com/jura-org/juracore), the local program Shisu-ko now runs on; the extension finds it at http://127.0.0.1:8780 and asks you once to allow it. On Windows and macOS, until JuraCore is out there, use the Shisu-ko server: download it from the project page, start it, and the extension finds it at http://127.0.0.1:8790. The extension asks JuraCore first and the server when JuraCore does not answer:
 
 - Windows: run `server\setup.cmd` once, then `server\run.cmd`.
 - Linux and macOS: `bash server/setup.sh` once, then `server/run.sh`.
@@ -33,6 +33,6 @@ Requirements: Python 3.10 or newer, Node.js 20+ or Deno (yt-dlp needs a JavaScri
 
 **Privacy**
 
-The extension talks to the server on your own computer and to nothing else there; mining and the word colours' deck are the server's, which talks to Anki itself. It makes no remote request at all: the server looks at GitHub for the newest release, anonymously, once a day, and the extension reads the answer from it. It has no account, no analytics and no remote code. The server sends YouTube the cookies of your YouTube sign-in with its downloads only if you allow it (setup asks, for when YouTube refuses downloads without one); started with --allow-remote-ejs as well, it also sends GitHub that browser's GitHub cookies when yt-dlp fetches its challenge-solver script there. The privacy policy on this page lists exactly what is exchanged with those programs.
+The extension talks to JuraCore or the server on your own computer and to nothing else there; mining and the word colours' deck are theirs, and they talk to Anki themselves. It makes no remote request at all: the server looks at GitHub for the newest release, anonymously, once a day, and the extension reads the answer from it. It has no account, no analytics and no remote code. The server sends YouTube the cookies of your YouTube sign-in with its downloads only if you allow it (setup asks, for when YouTube refuses downloads without one); started with --allow-remote-ejs as well, it also sends GitHub that browser's GitHub cookies when yt-dlp fetches its challenge-solver script there. The privacy policy on this page lists exactly what is exchanged with those programs.
 
 Shisu-ko is free software under the Apache License 2.0. Source code, setup guide, server options and troubleshooting: https://github.com/Multysquid/shisu-ko
