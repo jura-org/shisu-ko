@@ -166,6 +166,7 @@
     serverStatus: "idle",
     serverError: null,
     offline: false,
+    offlineText: null, // bridge: the background's offline line for this system, or null
     serverSession: null,
     // The background refused this tab's sync: another tab holds JuraCore. Nothing in such an answer
     // came from JuraCore, so nothing about it is known while this is true.
@@ -1312,6 +1313,9 @@
         state.offline = true;
         state.serverStatus = "offline";
         state.serverError = errorText(result && result.error) || "JuraCore is not running";
+        // bridge: the background names the server to start for this system (JuraCore on Linux,
+        // the old server elsewhere); without its line, the default below.
+        state.offlineText = result ? errorText(result.offlineText) : null;
       }
       updateStatus();
       return;
@@ -1320,6 +1324,11 @@
     state.offline = false;
     state.coreProblem = null;
     state.noEngine = !!result.noEngine;
+    // bridge: the old server's automatic attaches, which it reports in its sync (JuraCore's come
+    // with its event stream, which this script does not read yet).
+    for (const toast of Array.isArray(result.toasts) ? result.toasts : []) {
+      if (toast && typeof toast.text === "string" && toast.text) showToast(toast.text, "ok");
+    }
     const data = result.data || {};
     // The enrichment registration JuraCore refused (a field name it will not take): said once.
     const refused = typeof result.ankiError === "string" && result.ankiError ? result.ankiError : null;
@@ -1654,7 +1663,7 @@
     let always = false;
     if (view.enabled && view.videoId) {
       if (view.offline || view.status === "offline") {
-        text = "JuraCore is not running. Start it from the Shisu-ko popup, or install it";
+        text = view.offlineText || "JuraCore is not running. Start it from the Shisu-ko popup, or install it";
         isError = true;
       } else if (view.coreProblem) {
         // No access yet (JuraCore waits for the viewer to allow Shisu-ko), a contract this build
@@ -1758,6 +1767,7 @@
       status: state.serverStatus,
       error: state.serverError,
       offline: state.offline,
+      offlineText: state.offlineText,
       standby: state.standby,
       languagePaused: state.languagePaused,
       heard: state.heard,
@@ -2610,6 +2620,9 @@
       case "nothing_to_fill":
         return { text: "The newest Anki card already has its audio and picture", kind: "warn" };
       default:
+        // bridge: the old server says what it did in words of its own (`message`), and a mine it
+        // refused without writing (no card today, a field missing) as a warning (`warn`).
+        if (!fields.length && typeof op.message === "string" && op.message) return { text: op.message, kind: op.warn ? "warn" : "ok" };
         return { text: fields.length ? `Added ${fields.join(" + ")} to the newest Anki card` : "Mined", kind: "ok" };
     }
   }

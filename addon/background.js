@@ -22,6 +22,10 @@
  *     registers. An extension cannot spawn a process.
  * The extension never installs or updates anything: its own updates come from its store, and
  * JuraCore's from JuraCore.
+ *
+ * Bridge: a viewer still on the old Shisu-ko server (server/) is served by legacy-server.js,
+ * loaded before this file, in the same shapes. Every hook into it here is marked "bridge:";
+ * they go when server/ leaves the repository.
  */
 
 const DEFAULT_SETTINGS = SHISUKO_DEFAULT_SETTINGS; // from settings.js
@@ -646,13 +650,15 @@ async function gate({ caps = [], scope = null, ask = true } = {}) {
 const BADGE_COLOR = "#5b6fb8";
 let badgeOn = null;
 
-async function setBadge(on) {
+// `text` is "!" for JuraCore's access; bridge: "1" for the old server's update.
+async function setBadge(on, text = "!") {
   const api = browser.action;
-  if (!api || typeof api.setBadgeText !== "function" || on === badgeOn) return;
-  badgeOn = on;
+  const shown = on ? text : "";
+  if (!api || typeof api.setBadgeText !== "function" || shown === badgeOn) return;
+  badgeOn = shown;
   try {
     if (on && typeof api.setBadgeBackgroundColor === "function") await api.setBadgeBackgroundColor({ color: BADGE_COLOR });
-    await api.setBadgeText({ text: on ? "!" : "" });
+    await api.setBadgeText({ text: shown });
   } catch (err) {
     /* no badge on this browser */
   }
@@ -681,7 +687,9 @@ async function clearNotification(id) {
 // The popup's question: is JuraCore there, does it speak this contract, has it let Shisu-ko in,
 // and what can it not do yet. Asking is what starts the first access request, as a sync does.
 async function coreStatus(msg) {
-  const res = await coreInfo(msg && msg.fresh ? 0 : 1500);
+  // bridge: the old server answers when JuraCore does not.
+  if ((await chooseBackend(!!(msg && msg.fresh))) !== "juracore") return legacyStatus();
+  const res = await coreInfo(1500); // a fresh question was asked just now, by the choice above
   if (!res.ok) return { reachable: false, error: res.error.message };
   const info = res.info;
   const shown = { version: info.version, contract: info.contract, capabilities: info.capabilities.slice() };
@@ -877,6 +885,13 @@ async function registerEnrichment(session, wanted, gateResult) {
 // lost it), the sync itself, then the enrichment registration. Resolves {ok: true, data: the
 // SyncResponse, opened, ankiError, noEngine} or {ok: false, error, ...}; never rejects.
 async function syncTab(tabId, body) {
+  // bridge: the old server's sync, or the offline line for this system.
+  const backend = await chooseBackend();
+  if (backend === "legacy") return legacySyncTab(tabId, body);
+  if (backend === "none") {
+    const text = await offlineText();
+    return { ok: false, offline: true, error: text, offlineText: text };
+  }
   const g = await gate({ caps: SUBTITLE_NEEDS, scope: "transcribe" });
   if (!g.ok) return g;
   const videoId = body && body.video_id;
@@ -990,6 +1005,7 @@ function anchorMine(body, source) {
 // never writes twice (the source id of a video never changes, so the body does not either).
 // {ok: true, status, data: the operation} or {ok: false, code, error, fallback, ...}.
 async function mine(msg) {
+  if ((await chooseBackend()) === "legacy") return legacyMine(msg); // bridge
   const videoId = msg && msg.videoId;
   if (typeof videoId !== "string" || !VIDEO_ID_RE.test(videoId)) return { ok: false, code: "bad_request", error: "Not a mine this Shisu-ko can send" };
   const body = mineBody(msg.body);
@@ -1085,6 +1101,7 @@ async function fetchMedia(g, source, capability, path, fallbackMime) {
 // {ok, message} or {ok: false, error}; never rejects. `frame` is the tab's JPEG data: URL, or
 // null where the video would not be drawn (DRM taints the canvas).
 async function saveMine(msg) {
+  if ((await chooseBackend()) === "legacy") return legacySaveMine(msg); // bridge
   const cue = msg && msg.cue;
   if (!cue || !Number.isFinite(cue.start) || !Number.isFinite(cue.end) || cue.end <= cue.start) return { ok: false, error: "No line to save" };
   if (typeof msg.videoId !== "string" || !VIDEO_ID_RE.test(msg.videoId)) return { ok: false, error: "No video to save from" };
@@ -1202,6 +1219,7 @@ function takeDeck(answer) {
 function refreshDeck(settings) {
   if (deckInFlight) return deckInFlight;
   const request = deckRequest(settings);
+  if (backendCache && backendCache.kind === "legacy") return Promise.resolve(); // bridge: the old server's rows come with its syncs
   if (Date.now() - deckAskedAt < DECK_POLL_MS) return Promise.resolve();
   deckAskedAt = Date.now();
   const asked = deckState;
@@ -1240,7 +1258,7 @@ async function cardStatus(msg) {
     if (since === state.at) return { ok: true, unchanged: true, at: state.at, deck: state.deck };
     return { ok: true, deck: state.deck, automatic: state.automatic, at: state.at, entries: state.entries };
   }
-  if (!state.status || state.status === "loading") return { ok: false, reason: "pending", error: "Waiting for JuraCore to read the deck" };
+  if (!state.status || state.status === "loading") return { ok: false, reason: "pending", error: `Waiting for ${serverWord()} to read the deck` };
   return { ok: false, reason: state.status, error: state.error };
 }
 
@@ -1249,6 +1267,7 @@ async function cardStatus(msg) {
 async function deckStatus() {
   const settings = await getSettings();
   if (!wordColoursOn(settings)) return { ok: false, reason: "off" };
+  if ((await chooseBackend()) === "legacy") return legacyDeckStatus(settings); // bridge
   await refreshDeck(settings);
   const state = deckState;
   return { ok: state.status === "ok", reason: state.status || "pending", deck: state.deck, automatic: state.automatic, error: state.error };
@@ -1261,6 +1280,7 @@ const MODEL_STATES = new Set(["available", "downloading", "loading", "loaded", "
 // The popup's model list: JuraCore's registry, each name checked against the contract's rule
 // before it reaches the form.
 async function listModels() {
+  if ((await chooseBackend()) === "legacy") return legacyModels(); // bridge
   const g = await gate({ caps: ["models"], scope: "models" });
   if (!g.ok) return { ok: false, reason: g.offline ? "offline" : g.core || "error", error: g.error };
   const res = await authedRequest("GET", "/v1/models");
@@ -1397,20 +1417,34 @@ function startServer() {
 async function requestStart() {
   const pending = await pendingStart();
   if (pending) return pending;
+  // bridge: the old server's update is a restart its launcher runs itself; a second launch on top
+  // of it would run update.py twice on one folder.
+  if (await pendingUpdate()) return { ok: false, error: "an update is under way", hint: UPDATE_RUNNING_HINT };
   // Looked up at call time, not at load: Firefox adds the method once the permission is granted.
   const send = browser.runtime.sendNativeMessage;
   if (typeof send !== "function") return { ok: false, error: "permission missing", hint: NATIVE_PERMISSION_HINT };
+  const answer = await askHost(send, NATIVE_HOST);
+  // bridge: JuraCore's launcher is not registered here: the old server's (the shisuko host).
+  const result = answer.error === "launcher not registered" ? await askHost(send, LEGACY_NATIVE_HOST) : answer;
+  if (result.error === "launcher not registered") result.hint = await launcherHint();
+  if (result.ok) await rememberStart(result);
+  return result;
+}
+
+// One `start` to a native host: {ok: true, started|already, loading, log, deadline, host} or
+// {ok: false, error, hint}; never rejects.
+async function askHost(send, host) {
   const timedOut = Symbol("timeout");
   let timer = null;
   const noAnswer = new Promise((resolve) => {
     timer = setTimeout(() => resolve(timedOut), NATIVE_TIMEOUT_MS);
   });
   try {
-    const answer = await Promise.race([send.call(browser.runtime, NATIVE_HOST, { cmd: "start" }), noAnswer]);
+    const answer = await Promise.race([send.call(browser.runtime, host, { cmd: "start" }), noAnswer]);
     if (answer === timedOut) return { ok: false, error: "the launcher did not answer" };
     if (!answer || typeof answer !== "object") return { ok: false, error: "the launcher gave no answer" };
     if (!answer.ok) return { ok: false, error: String(answer.error || "the launcher refused") };
-    const result = {
+    return {
       ok: true,
       started: !!answer.started,
       already: !!answer.already,
@@ -1419,9 +1453,8 @@ async function requestStart() {
       loading: !!answer.starting,
       log: typeof answer.log === "string" && answer.log ? answer.log : null,
       deadline: Date.now() + START_WINDOW_MS,
+      host,
     };
-    await rememberStart(result);
-    return result;
   } catch (err) {
     return nativeError(err);
   } finally {
@@ -1433,7 +1466,10 @@ async function requestStart() {
 // popup resumes watching it, button disabled, where the closed one left off.
 async function startStatus() {
   const start = startInFlight ? await startInFlight : await pendingStart();
-  return !start || !start.ok ? { starting: false } : { starting: true, already: !!start.already, loading: !!start.loading, log: start.log, deadline: start.deadline };
+  const status = !start || !start.ok ? { starting: false } : { starting: true, already: !!start.already, loading: !!start.loading, log: start.log, deadline: start.deadline };
+  const updating = await pendingUpdate(); // bridge: the old server's update under way
+  if (updating) status.updating = updating;
+  return status;
 }
 
 // "Ask again": a fresh access request, after any ask already under way.
@@ -1488,6 +1524,15 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       return cardStatus(msg);
     case "deckStatus":
       return deckStatus();
+    // bridge: the old server's update banner, and the nag's link.
+    case "updateStatus":
+      return updateStatus(msg);
+    case "updateServer":
+      return updateServer();
+    case "snoozeUpdate":
+      return snoozeUpdate(msg.version);
+    case "openMigration":
+      return openMigrationPage();
     default:
       return undefined;
   }

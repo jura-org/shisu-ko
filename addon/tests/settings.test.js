@@ -23,8 +23,9 @@ test("the schema is frozen and has the expected core keys", () => {
   }
   // JuraCore reads Anki; the extension names no AnkiConnect address, and the old server is gone.
   assert.equal("ankiUrl" in schema, false);
-  assert.equal("serverUrl" in schema, false);
   assert.equal(schema.coreUrl, "http://127.0.0.1:8780");
+  // Bridge (goes with server/): the old server, asked when JuraCore does not answer.
+  assert.equal(schema.serverUrl, "http://127.0.0.1:8790");
   // No card template unless the viewer names one: a mine fills the newest card.
   assert.equal(schema.mineTemplate, "");
   // The status badge shows until the viewer switches it off (Alt+Shift+H); the progress messages
@@ -89,11 +90,13 @@ test("the manifest names the five commands, and the content script handles each"
 test("settings.js is loaded before the scripts that use it", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(ADDON, "manifest.json"), "utf8"));
   // The background reads no note (the server does): words.js is the content script's alone.
-  assert.deepEqual(manifest.background.scripts, ["browser-api.js", "settings.js", "background.js"]);
+  // legacy-server.js, the bridge to the old server, comes before background.js, which calls it.
+  assert.deepEqual(manifest.background.scripts, ["browser-api.js", "settings.js", "legacy-server.js", "background.js"]);
   for (const entry of manifest.content_scripts) assert.deepEqual(entry.js, ["browser-api.js", "settings.js", "words.js", "content.js"]);
   const html = fs.readFileSync(path.join(ADDON, "popup.html"), "utf8");
   assert.ok(html.indexOf('src="browser-api.js"') < html.indexOf('src="settings.js"'));
-  assert.ok(html.indexOf('src="settings.js"') < html.indexOf('src="popup.js"'));
+  assert.ok(html.indexOf('src="settings.js"') < html.indexOf('src="legacy-popup.js"'));
+  assert.ok(html.indexOf('src="legacy-popup.js"') < html.indexOf('src="popup.js"'));
   for (const file of ["background.js", "content.js"]) {
     assert.ok(!/const DEFAULT_SETTINGS = (Object\.freeze\()?\{/.test(fs.readFileSync(path.join(ADDON, file), "utf8")), `${file} still defines its own defaults`);
   }
@@ -115,8 +118,9 @@ test("nativeMessaging is an optional permission, never a required one", () => {
 // manifest names no update_url, neither Firefox's nor Chrome's: its updates come from
 // addons.mozilla.org and, for a Chrome Web Store install, from the store. It carries no key: the
 // store keeps the item's own and needs none, and it refuses any key on a new item and one that is
-// not the item's own on an update. Nor does it look for updates of anything: JuraCore updates
-// itself, and the popup has no update banner.
+// not the item's own on an update. Nor does it look for updates of JuraCore, which updates itself.
+// The one update banner left is the old server's (bridge: legacy-server.js and legacy-popup.js,
+// fed by the server's own /health), which goes with server/.
 test("notifications is a required permission, and the manifest names no update_url", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(ADDON, "manifest.json"), "utf8"));
   assert.ok(manifest.permissions.includes("notifications"));
@@ -128,12 +132,13 @@ test("notifications is a required permission, and the manifest names no update_u
   assert.equal(manifest.update_url, undefined);
   assert.equal(manifest.key, undefined);
   const html = fs.readFileSync(path.join(ADDON, "popup.html"), "utf8");
-  for (const id of ["update-banner", "update-text", "update-now", "update-later", "update-release", "update-result", "check-updates"]) {
-    assert.ok(!html.includes(`id="${id}"`), `popup.html still has id="${id}"`);
-  }
+  assert.ok(!html.includes('id="check-updates"'), "no check of the extension's own");
   for (const name of ["background.js", "popup.js"]) {
-    assert.doesNotMatch(fs.readFileSync(path.join(ADDON, name), "utf8"), /releases\/latest|compareVersions|UpdateChecker/, `${name} still checks for updates`);
+    assert.doesNotMatch(fs.readFileSync(path.join(ADDON, name), "utf8"), /releases\/latest|compareVersions|UpdateChecker/, `${name} checks for updates outside the bridge`);
   }
+  const legacy = fs.readFileSync(path.join(ADDON, "legacy-server.js"), "utf8");
+  assert.match(legacy, /notify\(UPDATE_NOTIFICATION, /, "the old server's update notification");
+  assert.match(legacy, /notify\(NAG_NOTIFICATION, /, "the one notice that Shisu-ko moved to JuraCore");
 });
 
 // The extension makes no request beyond the viewer's machine: its one fetch() call,
@@ -153,8 +158,15 @@ test("no request leaves the machine: one fetch, to JuraCore's loopback address, 
       if (!/^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(match[0])) remote.push(`${name}: ${match[0]}`);
     }
   }
-  assert.deepEqual(fetches, ["background.js: coreBase(settings"]);
-  assert.deepEqual(remote, []);
+  // Bridge: the old server's requests and its clip, at an address held to loopback the same way.
+  assert.deepEqual(fetches.sort(), ["background.js: coreBase(settings", "legacy-server.js: legacyBase(settings", "legacy-server.js: legacyBase(settings"]);
+  // Links the viewer opens with a click, never fetched: the old server's release page and the
+  // migration page the nag points at (both bridge).
+  assert.deepEqual(remote.sort(), [
+    "legacy-popup.js: https://github.com/Multysquid/shisu-ko/releases/latest",
+    "legacy-server.js: https://github.com/Multysquid/shisu-ko/blob/main/docs/juracore.md",
+  ]);
+  assert.match(fs.readFileSync(path.join(ADDON, "legacy-server.js"), "utf8"), /return CORE_URL_RE\.test\(value\) \? value : DEFAULT_SETTINGS\.serverUrl;/, "the old server's address is held to loopback");
   assert.equal(JSON.parse(fs.readFileSync(path.join(ADDON, "settings.js"), "utf8").match(/coreUrl: ("[^"]+")/)[1]), "http://127.0.0.1:8780");
   const background = fs.readFileSync(path.join(ADDON, "background.js"), "utf8");
   assert.match(background, /const CORE_URL_RE = \/\^http:\\\/\\\/\(127\\\.0\\\.0\\\.1\|localhost\)\(:\\d\{1,5\}\)\?\$\/i;/, "the address is held to loopback");

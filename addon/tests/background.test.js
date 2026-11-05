@@ -138,7 +138,7 @@ test("startServer asks the juracore host to start and resolves its answer", asyn
   const { sandbox } = loadBackground({ sendNativeMessage: host.sendNativeMessage });
   const res = await sandbox.startServer();
   assert.equal(sandbox.START_WINDOW_MS, 90000);
-  launched(res, { ok: true, started: true, already: false, loading: false, log: null });
+  launched(res, { ok: true, started: true, already: false, loading: false, log: null, host: "juracore" });
   assert.deepEqual(plain(host.calls), [{ application: "juracore", message: { cmd: "start" } }]);
   assert.equal(sandbox.NATIVE_HOST, "juracore");
 });
@@ -147,7 +147,7 @@ test("startServer treats an already running server as started, with the log path
   const host = nativeHost({ ok: true, already: true, log: "/home/x/.local/share/juracore/juracore.log" });
   const { sandbox } = loadBackground({ sendNativeMessage: host.sendNativeMessage });
   const res = await sandbox.startServer();
-  launched(res, { ok: true, started: false, already: true, loading: false, log: "/home/x/.local/share/juracore/juracore.log" });
+  launched(res, { ok: true, started: false, already: true, loading: false, log: "/home/x/.local/share/juracore/juracore.log", host: "juracore" });
 });
 
 // The host's `starting`: JuraCore was launched but does not answer yet. The popup must wait for it
@@ -157,7 +157,7 @@ test("startServer passes the host's 'starting' on as 'loading'", async () => {
   const host = nativeHost({ ok: true, already: true, starting: true });
   const { sandbox, dispatch } = loadBackground({ sendNativeMessage: host.sendNativeMessage });
   const res = await sandbox.startServer();
-  launched(res, { ok: true, started: false, already: true, loading: true, log: null });
+  launched(res, { ok: true, started: false, already: true, loading: true, log: null, host: "juracore" });
   const status = await dispatch({ type: "startServerStatus" });
   assert.deepEqual(plain(status), { starting: true, already: true, loading: true, log: null, deadline: res.deadline });
 });
@@ -170,6 +170,33 @@ test("startServer maps Firefox's missing-host error to 'launcher not registered'
   assert.equal(res.error, "launcher not registered");
   assert.equal(res.hint, sandbox.LAUNCHER_HINT);
   assert.match(res.hint, /Install JuraCore/);
+  // Bridge: the old server's launcher was asked after JuraCore's, and was not there either.
+  assert.deepEqual(plain(host.calls).map((c) => c.application), ["juracore", "shisuko"]);
+});
+
+// Bridge to the old server: JuraCore's launcher missing, the old server's starts it; neither
+// there, the hint names the setup of the server this system runs.
+test("startServer falls back to the shisuko host where JuraCore's launcher is not registered", async () => {
+  const calls = [];
+  const sendNativeMessage = async (application, message) => {
+    calls.push(application);
+    if (application === "juracore") throw new Error("No such native application juracore");
+    return { ok: true, started: true, log: "/tmp/server.log" };
+  };
+  const { sandbox } = loadBackground({ sendNativeMessage });
+  const res = await sandbox.startServer();
+  launched(res, { ok: true, started: true, already: false, loading: false, log: "/tmp/server.log", host: "shisuko" });
+  assert.deepEqual(calls, ["juracore", "shisuko"]);
+  // A refusal by JuraCore's own launcher is its answer: the old one is not asked.
+  const refused = nativeHost({ ok: false, error: "JuraCore is not installed" });
+  const other = loadBackground({ sendNativeMessage: refused.sendNativeMessage });
+  assert.equal((await other.sandbox.startServer()).error, "JuraCore is not installed");
+  assert.equal(refused.calls.length, 1);
+  for (const [os, hint] of [["linux", /Install JuraCore/], ["win", /setup\.cmd/], ["mac", /setup\.sh/]]) {
+    const missing = nativeHost(new Error("No such native application"));
+    const bg = loadBackground({ sendNativeMessage: missing.sendNativeMessage, os });
+    assert.match((await bg.sandbox.startServer()).hint, hint, os);
+  }
 });
 
 test("startServer maps Chrome's two registration errors the same way", async () => {
@@ -223,7 +250,7 @@ test("a startServer message from the popup reaches the native host", async () =>
   const host = nativeHost({ ok: true, started: true });
   const { dispatch } = loadBackground({ sendNativeMessage: host.sendNativeMessage });
   const res = await dispatch({ type: "startServer" });
-  launched(res, { ok: true, started: true, already: false, loading: false, log: null });
+  launched(res, { ok: true, started: true, already: false, loading: false, log: null, host: "juracore" });
   assert.equal(host.calls.length, 1);
 });
 
@@ -577,7 +604,9 @@ test("JuraCore not running is offline, and /v1/info is asked again next time", a
   const core = fakeCore();
   const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
   core.online = false;
-  assert.deepEqual(plain(await bg.dispatch(SYNC(), 1)), { ok: false, offline: true, error: "JuraCore is not running" });
+  // Bridge: nothing answers on JuraCore's port nor on the old server's, and the line names JuraCore.
+  const line = "JuraCore is not running. Start it from the Shisu-ko popup, or install it";
+  assert.deepEqual(plain(await bg.dispatch(SYNC(), 1)), { ok: false, offline: true, error: line, offlineText: line });
   assert.equal(plain(await bg.dispatch({ type: "coreStatus" })).reachable, false);
   core.online = true;
   assert.equal(plain(await bg.dispatch(SYNC(), 1)).ok, true);

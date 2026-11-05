@@ -130,3 +130,27 @@ test("the model hint reads JuraCore's entry for the name in the field, or its de
   setModels(null);
   assert.equal(modelEntryFor("large-v3"), null);
 });
+
+// ------------------------------------------------------------------ bridge: the old server
+
+// The text of `function NAME(...) {` up to its closing brace at column 0.
+function jsFunction(source, name, file) {
+  const m = source.match(new RegExp(`^function ${name}\\([^)]*\\) \\{\\n[^]*?\\n\\}`, "m"));
+  assert.ok(m, `${file} defines no function ${name}`);
+  return m[0];
+}
+
+// legacy-popup.js judges the old server that comes back from an update with copies of
+// legacy-server.js's version helpers and its shutdown allowance, and names its update window in
+// a hint (0.27.2's popup.js and background.js, moved into the bridge). Delete with the bridge.
+test("legacy-popup.js and legacy-server.js share the version helpers, the shutdown allowance and the update window", () => {
+  const SERVER = fs.readFileSync(path.join(ADDON, "legacy-server.js"), "utf8");
+  const LEGACY_POPUP = fs.readFileSync(path.join(ADDON, "legacy-popup.js"), "utf8");
+  for (const name of ["parseVersion", "compareVersions"]) {
+    assert.equal(jsFunction(LEGACY_POPUP, name, "legacy-popup.js"), jsFunction(SERVER, name, "legacy-server.js"), name);
+  }
+  for (const name of ["UPDATE_SHUTDOWN_MS", "UPDATE_WINDOW_MS"]) {
+    assert.equal(jsConst(LEGACY_POPUP, name, "legacy-popup.js"), jsConst(SERVER, name, "legacy-server.js"), name);
+  }
+  assert.match(jsConst(LEGACY_POPUP, "UPDATE_LOST_HINT", "legacy-popup.js"), /UPDATE_WINDOW_MS \/ 1000\} s after the update/);
+});

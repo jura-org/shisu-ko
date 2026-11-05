@@ -12,7 +12,7 @@ const YOUTUBE_ORIGINS = ["*://www.youtube.com/*", "*://m.youtube.com/*", "*://yo
 // has it, mirrored for an early hint only: the background never sends a name it refuses, and
 // JuraCore decides the rest (addon/tests/popup-copies.test.js keeps the copies equal).
 const MODEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}(\/[A-Za-z0-9][A-Za-z0-9._-]{0,95})?$/;
-const MODEL_HINT = "Applies while a video plays. Empty uses JuraCore's default model.";
+const MODEL_HINT = "Applies while a video plays. Empty uses the default model.";
 const MODEL_NAME_HINT = "Use a model JuraCore lists, such as large-v3, or a Hugging Face repo id such as owner/name";
 // A card template's id as JuraCore names it (CreateOptions.template in api/openapi.yaml).
 const TEMPLATE_RE = /^[a-z0-9_-]{1,40}$/;
@@ -245,6 +245,11 @@ function renderFontSample() {
 
 // ------------------------------------------------------------------ model
 
+// The server the hints name: the old one while it answers (bridge), else JuraCore.
+function serverName() {
+  return legacyHealth() ? "the server" : "JuraCore";
+}
+
 function modelNameOk(name) {
   return MODEL_NAME_RE.test(name) && !name.includes("..");
 }
@@ -279,7 +284,7 @@ function renderModelHint() {
   const hint = document.getElementById("model-hint");
   const entry = modelEntryFor(value);
   if (value && !modelNameOk(value)) setHint(hint, MODEL_NAME_HINT, "warn");
-  else if (entry && entry.state === "failed") setHint(hint, entry.error || `JuraCore could not load ${entry.name}`, "error");
+  else if (entry && entry.state === "failed") setHint(hint, entry.error || `${serverName()} could not load ${entry.name}`, "error");
   else if (entry && entry.state === "downloading") setHint(hint, `Downloading ${entry.name}…${Number.isFinite(entry.progress) ? ` ${Math.round(entry.progress * 100)}%` : ""}`, "");
   else if (entry && entry.state === "loading") setHint(hint, `Loading ${entry.name}…`, "");
   else if (models && !models.ok && models.reason === "unsupported") setHint(hint, "JuraCore does not list its models yet; a name typed here is asked for as it is", "");
@@ -291,7 +296,7 @@ function renderModelField() {
     const input = document.getElementById("model");
     // Guarded like the texts (setText): an attribute set to its own value is a mutation too, and
     // this runs with every status answer.
-    const placeholder = `${models.default} (JuraCore default)`;
+    const placeholder = `${models.default} (${serverName()} default)`;
     if (input.placeholder !== placeholder) input.placeholder = placeholder;
   }
   renderModelSuggestions();
@@ -344,10 +349,10 @@ async function refreshDecks() {
   const error = typeof answer.error === "string" && answer.error ? answer.error : null;
   if (!wordColoursOn()) setHint(hint, "", "");
   else if (answer.ok) setHint(hint, `Looking at ${answer.deck || "the deck"}`, "");
-  else if (answer.reason === "pending") setHint(hint, "Waiting for JuraCore to read the deck", "");
+  else if (answer.reason === "pending") setHint(hint, `Waiting for ${serverName()} to read the deck`, "");
   else if (answer.reason === "no_deck") setHint(hint, error || DECK_NONE_HINT, "warn");
-  else if (answer.reason === "offline") setHint(hint, error ? `Anki does not answer JuraCore: ${error}` : "Anki does not answer JuraCore: is Anki running with AnkiConnect?", "warn");
-  else setHint(hint, error || "JuraCore gave no answer about the deck", "warn");
+  else if (answer.reason === "offline") setHint(hint, error ? `Anki does not answer ${serverName()}: ${error}` : `Anki does not answer ${serverName()}: is Anki running with AnkiConnect?`, "warn");
+  else setHint(hint, error || `${serverName()} gave no answer about the deck`, "warn");
 }
 
 // The clocks behind the deck hint. A failed verdict (Anki or JuraCore closed when the page opened)
@@ -485,7 +490,15 @@ function typing(el, key) {
 // online, whoever started it.
 function statusView() {
   const launched = startFlow.state === "starting" || startFlow.state === "waiting";
+  // bridge: the old server answering in JuraCore's place, or an update of it under way.
+  const legacy = legacyStatusView();
+  if (legacy) return legacy;
   if (!core || !core.reachable) {
+    if (legacyOffline()) {
+      // bridge: nothing answers on Windows or macOS, where the old server is still the one to run.
+      if (launched) return { word: "Starting server", cls: "badge", evidence: startFlow.state === "starting" ? "" : "launched, waiting for it to answer", start: true };
+      return { word: "Server offline", cls: "badge bad", evidence: startFlow.state === "failed" ? startFlow.detail : updateFlow.state === "lost" ? updateFlow.detail : LEGACY_OFFLINE_HINT, start: true };
+    }
     if (launched) {
       let evidence = "launched, waiting for it to answer";
       if (startFlow.state === "starting") evidence = "";
@@ -528,12 +541,13 @@ function renderStatus() {
   // The Start button is the fix for one state only. It stays in place, disabled, while a start is
   // under way, so the line does not jump and a second click cannot launch a second JuraCore.
   const busy = START_BUSY.has(startFlow.state);
-  button.classList.toggle("hidden", !view.start || !START_AVAILABLE);
+  button.classList.toggle("hidden", !view.start || !START_AVAILABLE || !!view.updating);
   if (button.disabled !== busy) button.disabled = busy;
-  setText(button, startFlow.state === "starting" || startFlow.state === "waiting" ? "Starting…" : "Start JuraCore");
+  setText(button, startFlow.state === "starting" || startFlow.state === "waiting" ? "Starting…" : legacyOffline() ? "Start server" : "Start JuraCore");
   ask.classList.toggle("hidden", !view.ask);
   if (ask.disabled !== !!view.askDisabled) ask.disabled = !!view.askDisabled;
   renderModelField();
+  renderLegacy(); // bridge
 }
 
 // Only the first check announces itself; the refreshes behind it change the text in place. A
@@ -562,7 +576,8 @@ async function checkCore(first) {
   takeCore(res);
 }
 
-const approved = (answer) => !!(answer && answer.reachable && answer.compatible && answer.access && answer.access.state === "approved" && answer.verified !== false);
+const approved = (answer) => !!(answer && answer.reachable && answer.compatible && answer.access && answer.access.state === "approved" && answer.verified !== false)
+  || !!(answer && answer.backend === "legacy" && answer.reachable); // bridge: the old server needs no access
 
 function takeCore(res) {
   const wasApproved = approved(core);
@@ -577,6 +592,7 @@ function takeCore(res) {
     // slow as one this popup launched, and gets the same advice.
     failStart(startFlow.already && !startFlow.loading ? START_ELSEWHERE_HINT : startNotUpHint(startFlow.log));
   }
+  legacyTook(); // bridge: judged before the paint, which shows its verdict
   renderStatus();
   if (approved(core)) {
     refreshModels();
@@ -613,7 +629,8 @@ function requestNativeMessaging() {
 // needs the user gesture, which the first await spends. The background then talks to the native
 // host; the popup only watches JuraCore from there on.
 async function startServerFromPopup() {
-  if (START_BUSY.has(startFlow.state)) return;
+  // bridge: an update of the old server is a restart its launcher runs; no start on top of it.
+  if (START_BUSY.has(startFlow.state) || UPDATE_BUSY.has(updateFlow.state)) return;
   const request = requestNativeMessaging();
   startFlow.state = "requesting";
   renderStatus();
@@ -650,6 +667,7 @@ function watchStart(res) {
 async function resumeStart() {
   const status = await browser.runtime.sendMessage({ type: "startServerStatus" }).catch(() => null);
   if (status && typeof status === "object" && status.starting) watchStart(status);
+  if (status && typeof status === "object" && status.updating && typeof status.updating === "object") watchUpdate(status.updating); // bridge
 }
 
 // ------------------------------------------------------------------ YouTube permission
@@ -713,6 +731,7 @@ async function init() {
   document.getElementById("mineTemplate").addEventListener("input", renderTemplateHint);
   document.getElementById("start-server").addEventListener("click", startServerFromPopup);
   document.getElementById("ask-access").addEventListener("click", askAccessFromPopup);
+  legacyInit(); // bridge
   browser.storage.onChanged.addListener(onStorageChanged);
   // The popup closes with a click outside it, and the document goes with it (see flushSave).
   window.addEventListener("pagehide", flushSave);

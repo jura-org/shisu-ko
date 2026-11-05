@@ -36,6 +36,28 @@
       <button id="grant-permission" type="button">Allow on YouTube</button>
     </div>
 
+    <!-- Bridge (goes with server/, legacy-popup.js). Shown on Linux while the old server answers
+         in JuraCore's place: Shisu-ko moved, and the page that says how to follow. -->
+    <div id="juracore-banner" class="banner notice hidden">
+      <p>Shisu-ko now runs on JuraCore. Your old server still works, for now; a later release drops it.</p>
+      <div class="actions">
+        <button id="juracore-how" type="button">How to move</button>
+      </div>
+    </div>
+
+    <!-- Bridge (goes with server/, legacy-popup.js): 0.27.2's update banner, shown only while the
+         old server answers. The server checks GitHub once a day and /health reports it; "Update"
+         asks the server to update itself and restart; "Not now" hides the banner for this
+         browser session; the release page is never offered to a Chrome Web Store install. -->
+    <div id="update-banner" class="banner notice hidden">
+      <p id="update-text"></p>
+      <div class="actions">
+        <button id="update-now" type="button">Update</button>
+        <button id="update-release" type="button" class="linkbtn hidden">Release page</button>
+        <button id="update-later" type="button" class="linkbtn">Not now</button>
+      </div>
+    </div>
+
     <section>
       <h2>Subtitles</h2>
       <label class="row check">
@@ -298,12 +320,22 @@
           <span class="lead">JuraCore address <span class="soft">this computer only</span></span>
           <input type="text" id="coreUrl" spellcheck="false">
         </label>
+        <!-- Bridge (goes with server/, legacy-popup.js): the old server, asked when JuraCore does
+             not answer, and its daily update check's result. -->
+        <label class="row field">
+          <span class="lead">Old Shisu-ko server address <span class="soft">used when JuraCore does not answer</span></span>
+          <input type="text" id="serverUrl" spellcheck="false">
+        </label>
+        <div class="updates">
+          <p class="hint" id="update-result"></p>
+        </div>
       </div>
     </details>
   </main>
 
   <script src="browser-api.js"></script>
   <script src="settings.js"></script>
+  <script src="legacy-popup.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

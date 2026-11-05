@@ -561,6 +561,29 @@ kbd {
   filter: none;
 }
 
+/* Bridge (goes with server/): the old server's update notice and the move to JuraCore. Same shape
+   as the alert, but nothing is broken, so it keeps the alarm red for the states that earn it and
+   reads in the page's own colours. */
+.banner.notice {
+  background: var(--chip);
+  border-bottom-color: var(--line);
+  color: var(--text);
+}
+
+.banner .actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+/* Text buttons beside the filled one: they decline or lead elsewhere, so they must not compete. */
+.banner .linkbtn {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+}
+
 .hidden {
   display: none;
 }
@@ -639,3 +662,9 @@ section .drawer {
   padding: 4px 0 0;
 }
 
+/* Bridge: the old server's update check's result line sits closer than the drawer's rows. */
+.drawer .updates {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}

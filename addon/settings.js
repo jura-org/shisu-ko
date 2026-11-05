@@ -12,6 +12,9 @@ const SHISUKO_DEFAULT_SETTINGS = Object.freeze({
   // JuraCore's address. Loopback only: background.js uses nothing else, since the token goes with
   // every request (coreBase()).
   coreUrl: "http://127.0.0.1:8780",
+  // Bridge: the old Shisu-ko server's address (server/), asked when JuraCore does not answer.
+  // Goes with server/.
+  serverUrl: "http://127.0.0.1:8790",
   fontScale: 1.0,
   pauseOnHover: true,
   lingerSeconds: 0.3,

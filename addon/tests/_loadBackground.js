@@ -12,6 +12,8 @@ const vm = require("node:vm");
 
 const SETTINGS_PATH = path.join(__dirname, "..", "settings.js");
 const SOURCE_PATH = path.join(__dirname, "..", "background.js");
+// Bridge to the old Shisu-ko server: loaded before background.js, as the manifest does.
+const LEGACY_PATH = path.join(__dirname, "..", "legacy-server.js");
 
 function makeMemoryStorage(initial) {
   let store = { ...(initial || {}) };
@@ -69,6 +71,7 @@ function loadBackground(overrides = {}) {
   const notifications = [];
   // The no-Anki fallback's saves: {url, filename, ...}, with the object URLs made and revoked.
   const downloads = [];
+  const opened = []; // the pages tabs.create opened (the nag's link)
   const objectUrls = { made: [], revoked: [] };
   const action = overrides.action === null ? undefined : {
     setBadgeText: async (details) => badge.push(["text", details.text]),
@@ -140,6 +143,9 @@ function loadBackground(overrides = {}) {
         // Absent unless a test supplies one: that is what Firefox shows a background page whose
         // nativeMessaging permission was never granted.
         sendNativeMessage: overrides.sendNativeMessage,
+        // The system, for the bridge's nag and offline line; absent unless a test names one.
+        ...(overrides.os ? { getPlatformInfo: async () => ({ os: overrides.os }) } : {}),
+        getManifest: () => ({ version: overrides.extensionVersion || "0.29.0" }),
       },
       commands: {
         onCommand: { addListener: (fn) => listeners.onCommand.push(fn) },
@@ -147,6 +153,10 @@ function loadBackground(overrides = {}) {
       tabs: {
         // The election asks which tab a window is showing; a test supplies the answer.
         query: overrides.tabsQuery || (async () => []),
+        create: async (details) => {
+          opened.push(details.url);
+          return { id: 99 };
+        },
         sendMessage: async () => {},
         onRemoved: { addListener: (fn) => listeners.onTabRemoved.push(fn) },
         onActivated: { addListener: (fn) => listeners.onTabActivated.push(fn) },
@@ -166,6 +176,7 @@ function loadBackground(overrides = {}) {
   // settings.js defines SHISUKO_DEFAULT_SETTINGS in the shared global lexical scope, exactly as the
   // manifest loads it before background.js in Firefox.
   new vm.Script(fs.readFileSync(SETTINGS_PATH, "utf8"), { filename: SETTINGS_PATH }).runInContext(sandbox);
+  new vm.Script(fs.readFileSync(LEGACY_PATH, "utf8"), { filename: LEGACY_PATH }).runInContext(sandbox);
   new vm.Script(source, { filename: SOURCE_PATH }).runInContext(sandbox);
   // Top-level `const`/`let` (DEFAULT_SETTINGS, REQUEST_TIMEOUT_MS, START_WINDOW_MS) live in the global
   // *lexical* environment, not as globalThis properties, but that environment is shared across
@@ -179,7 +190,9 @@ function loadBackground(overrides = {}) {
       " globalThis.syncers = syncers; globalThis.activeTabs = activeTabs; globalThis.tabSessions = tabSessions;" +
       " globalThis.ACCESS_POLL_MS = ACCESS_POLL_MS; globalThis.DECK_POLL_MS = DECK_POLL_MS; globalThis.SCOPES = SCOPES;" +
       " globalThis.ACCESS_KEY = ACCESS_KEY; globalThis.MODEL_NAME_HINT = MODEL_NAME_HINT; globalThis.INFO_TTL_MS = INFO_TTL_MS;" +
-      " globalThis.NATIVE_HOST = NATIVE_HOST; globalThis.UNVERIFIED_TEXT = UNVERIFIED_TEXT;",
+      " globalThis.NATIVE_HOST = NATIVE_HOST; globalThis.UNVERIFIED_TEXT = UNVERIFIED_TEXT;" +
+      // bridge: legacy-server.js's
+      " globalThis.UPDATE_WINDOW_MS = UPDATE_WINDOW_MS; globalThis.BACKEND_TTL_MS = BACKEND_TTL_MS; globalThis.MIGRATION_URL = MIGRATION_URL;",
     { filename: SOURCE_PATH }
   ).runInContext(sandbox);
 
@@ -223,7 +236,7 @@ function loadBackground(overrides = {}) {
     return Promise.all(listeners.onWindowFocusChanged.slice().map((fn) => fn(windowId)));
   }
 
-  return { sandbox, storage, session, listeners, dispatch, closeTab, badge, notifications, downloads, objectUrls, startup, clickNotification, setNow,
+  return { sandbox, storage, session, listeners, dispatch, closeTab, badge, notifications, downloads, objectUrls, startup, clickNotification, setNow, opened,
     activateTab, focusWindow };
 }
 
