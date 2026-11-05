@@ -1421,7 +1421,10 @@ async function requestStart() {
   // of it would run update.py twice on one folder.
   if (await pendingUpdate()) return { ok: false, error: "an update is under way", hint: UPDATE_RUNNING_HINT };
   // Looked up at call time, not at load: Firefox adds the method once the permission is granted.
-  const send = browser.runtime.sendNativeMessage;
+  // Chrome never adds it to a service worker that was running at the grant (Chromium 156 and
+  // Chrome for Testing 153, measured); a page loaded after it has it, and sends for this worker.
+  const own = browser.runtime.sendNativeMessage;
+  const send = typeof own === "function" ? own : (await nativeGranted()) ? relayNative : null;
   if (typeof send !== "function") return { ok: false, error: "permission missing", hint: NATIVE_PERMISSION_HINT };
   const answer = await askHost(send, NATIVE_HOST);
   // bridge: JuraCore's launcher is not registered here: the old server's (the shisuko host).
@@ -1429,6 +1432,26 @@ async function requestStart() {
   if (result.error === "launcher not registered") result.hint = await launcherHint();
   if (result.ok) await rememberStart(result);
   return result;
+}
+
+// Whether the optional nativeMessaging permission is held; false where the browser cannot say.
+async function nativeGranted() {
+  try {
+    return !!(await browser.permissions.contains({ permissions: ["nativeMessaging"] }));
+  } catch (err) {
+    return false;
+  }
+}
+
+// sendNativeMessage through an extension page loaded after the grant (popup.js answers
+// "nativeRelay"): the host's answer, or the browser's error thrown as the browser threw it, so
+// nativeError() reads it as it reads its own. No page with the method: the message finds no
+// receiver, and that error is the answer.
+async function relayNative(host, message) {
+  const res = await browser.runtime.sendMessage({ type: "nativeRelay", host, message });
+  if (res && typeof res === "object" && typeof res.relayError === "string") throw new Error(res.relayError);
+  if (!res || typeof res !== "object" || !("answer" in res)) throw new Error("no page could reach the launcher");
+  return res.answer;
 }
 
 // One `start` to a native host: {ok: true, started|already, loading, log, deadline, host} or

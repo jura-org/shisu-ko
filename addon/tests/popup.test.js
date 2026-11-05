@@ -142,6 +142,7 @@ function loadPopup(answer, runtimeURL = "moz-extension://test/", opts = {}) {
   const intervals = [];
   const storageListeners = [];
   const opened = [];
+  const messageListeners = [];
   const sandbox = {
     document,
     window,
@@ -149,9 +150,11 @@ function loadPopup(answer, runtimeURL = "moz-extension://test/", opts = {}) {
     setTimeout,
     clearTimeout,
     setInterval: (fn, ms) => intervals.push({ fn, ms }),
+    ...(opts.sessionStorage ? { sessionStorage: opts.sessionStorage, location: opts.location } : {}),
     browser: {
       // The id is the URL's host, as Chrome's is; Firefox's is the gecko id, which never matters.
-      runtime: { sendMessage: async (msg) => answer(msg), getURL: () => runtimeURL, id: new URL(runtimeURL).host },
+      runtime: { sendMessage: async (msg) => answer(msg), getURL: () => runtimeURL, id: new URL(runtimeURL).host,
+        onMessage: { addListener: (fn) => messageListeners.push(fn) }, ...(opts.sendNativeMessage ? { sendNativeMessage: opts.sendNativeMessage } : {}) },
       permissions: {
         contains: async () => true,
         request: (what) => {
@@ -169,7 +172,7 @@ function loadPopup(answer, runtimeURL = "moz-extension://test/", opts = {}) {
   new vm.Script(fs.readFileSync(path.join(ADDON, "legacy-popup.js"), "utf8"), { filename: "legacy-popup.js" }).runInContext(sandbox);
   new vm.Script(fs.readFileSync(path.join(ADDON, "popup.js"), "utf8"), { filename: "popup.js" }).runInContext(sandbox);
   const api = new vm.Script(
-    "({ startFlow, resumeStart, checkCore, startServerFromPopup, askAccessFromPopup, startNotUpHint, START_NOT_UP_HINT, START_ELSEWHERE_HINT," +
+    "({ startFlow, relayNativeMessage, START_AFTER_RELOAD, resumeStart, checkCore, startServerFromPopup, askAccessFromPopup, startNotUpHint, START_NOT_UP_HINT, START_ELSEWHERE_HINT," +
       " OFFLINE_HINT, START_AVAILABLE, ON_FIREFOX, CHROME_STORE_ID, START_PERMISSION_HINT, renderStatus, init, resetStyle, onChange," +
       " refreshDecks, retryDecks, DECK_NONE_HINT, STATUS_REFRESH_MS, DECKS_RETRY_MS, renderModelHint, renderTemplateHint, MODEL_HINT, MODEL_NAME_HINT," +
       // bridge: legacy-popup.js
@@ -179,7 +182,7 @@ function loadPopup(answer, runtimeURL = "moz-extension://test/", opts = {}) {
   const fireStorage = (settings) => {
     for (const fn of storageListeners) fn({ settings: { newValue: settings } }, "local");
   };
-  return { ...api, el: (id) => document.getElementById(id), opened, document, window, intervals, storageListeners, canvas, fireStorage, permissionRequests };
+  return { ...api, el: (id) => document.getElementById(id), opened, document, window, intervals, storageListeners, canvas, fireStorage, permissionRequests, messageListeners };
 }
 
 const DEFAULTS = (() => {
@@ -339,6 +342,40 @@ test("the Chrome Web Store install offers the button, and the click asks for nat
 
 // Both browsers demand the user gesture for the prompt, and the answer decides: a refusal ends on
 // the hint without a word to the background, whose native host Chrome would not let it reach.
+// Chrome binds sendNativeMessage only into pages loaded after the grant: the popup whose click made
+// it loads itself again and carries the start over, then sends the background's native messages.
+test("a popup without sendNativeMessage after its grant reloads and starts, then relays for the worker", async () => {
+  const plain = (v) => JSON.parse(JSON.stringify(v)); // across the sandbox's realm
+  const store = new Map();
+  const sessionStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) };
+  let reloads = 0;
+  const sent = [];
+  const bg = (msg) => { sent.push(msg.type); return msg.type === "startServer" ? { ok: true, started: true, deadline: Date.now() + 90000 } : offline; };
+  const first = loadPopup(bg, CHROME_STORE_URL, { sessionStorage, location: { reload: () => reloads++ } });
+  await first.startServerFromPopup();
+  assert.equal(reloads, 1);
+  assert.equal(store.get(first.START_AFTER_RELOAD), "1");
+  assert.deepEqual(sent.filter((t) => t === "startServer"), [], "nothing is started from the page that cannot relay");
+  // The reloaded page: the flag is taken once, no second prompt, the start goes to the background.
+  const calls = [];
+  const second = loadPopup(bg, CHROME_STORE_URL, { sessionStorage, location: { reload: () => reloads++ },
+    sendNativeMessage: async (host, message) => { calls.push([host, message]); return { ok: true, started: true }; } });
+  await second.init();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(store.has(second.START_AFTER_RELOAD), false);
+  assert.deepEqual(second.permissionRequests, []);
+  assert.deepEqual(sent.filter((t) => t === "startServer"), ["startServer"]);
+  assert.equal(reloads, 1);
+  // The relay: the two launchers alone, never for a tab, the browser's error as text.
+  assert.deepEqual(plain(await second.relayNativeMessage({ type: "nativeRelay", host: "juracore", message: { cmd: "start" } }, {})), { answer: { ok: true, started: true } });
+  assert.deepEqual(calls, [["juracore", { cmd: "start" }]]);
+  assert.equal(second.relayNativeMessage({ type: "nativeRelay", host: "other", message: {} }, {}), undefined);
+  assert.equal(second.relayNativeMessage({ type: "nativeRelay", host: "juracore", message: {} }, { tab: { id: 1 } }), undefined);
+  assert.equal(first.relayNativeMessage({ type: "nativeRelay", host: "juracore", message: {} }, {}), undefined, "a page without the method stays silent");
+  const failing = loadPopup(bg, CHROME_STORE_URL, { sendNativeMessage: async () => { throw new Error("Specified native messaging host not found."); } });
+  assert.deepEqual(plain(await failing.relayNativeMessage({ type: "nativeRelay", host: "juracore", message: {} }, {})), { relayError: "Specified native messaging host not found." });
+});
+
 test("the click asks for nativeMessaging before its first await, and a refusal starts nothing", async () => {
   for (const url of ["moz-extension://test/", CHROME_STORE_URL]) {
     const sent = [];

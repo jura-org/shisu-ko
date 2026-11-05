@@ -653,8 +653,11 @@ Full text: `docs/dev/invariants-and-gotchas.md`.
   (`@echo off` first), the host must accept the browsers' arguments (Firefox's two, Chrome's origin
   and `--parent-window=`), a child must `CREATE_BREAKAWAY_FROM_JOB`, and the launcher is named
   relative to `cwd` (cmd.exe splits a quoted path holding `&`, `(`, `^`).
-- Chrome adds `runtime.sendNativeMessage` only once `nativeMessaging` is granted, while the
-  service worker runs: `browser-api.js` looks it up on `chrome.runtime` at each use, never at load.
+- Chrome puts `runtime.sendNativeMessage` only into contexts started after the `nativeMessaging`
+  grant: the service worker running then and the popup that asked never get it (Chromium 156,
+  Chrome for Testing 153, measured). The popup loads itself again after its grant
+  (`START_AFTER_RELOAD`) and relays the worker's native messages (`relayNativeMessage()`,
+  `relayNative()` in `background.js`); `browser-api.js` still looks the method up at each use.
 - `scripts/browser-smoke.mjs` waits for `#server-status` to read exactly `JuraCore offline`, then
   `Server online` (its fixture old server, with the move banner and notification), then
   `Waiting for access` (its fixture JuraCore approves at the first poll), then `JuraCore online`;

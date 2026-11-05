@@ -143,10 +143,14 @@ function loadBackground(overrides = {}) {
         // Absent unless a test supplies one: that is what Firefox shows a background page whose
         // nativeMessaging permission was never granted.
         sendNativeMessage: overrides.sendNativeMessage,
+        // What reaches the extension's pages (the popup); absent unless a test supplies it.
+        ...(overrides.runtimeSendMessage ? { sendMessage: overrides.runtimeSendMessage } : {}),
         // The system, for the bridge's nag and offline line; absent unless a test names one.
         ...(overrides.os ? { getPlatformInfo: async () => ({ os: overrides.os }) } : {}),
         getManifest: () => ({ version: overrides.extensionVersion || "0.29.0" }),
       },
+      // Absent unless a test names the grants: a browser that cannot say, read as not granted.
+      ...(overrides.granted ? { permissions: { contains: async (p) => (p.permissions || []).every((x) => overrides.granted.includes(x)) } } : {}),
       commands: {
         onCommand: { addListener: (fn) => listeners.onCommand.push(fn) },
       },

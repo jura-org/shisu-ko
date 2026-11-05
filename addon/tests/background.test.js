@@ -219,6 +219,35 @@ test("startServer reports a missing nativeMessaging permission instead of throwi
   assert.equal((await other.sandbox.startServer()).error, "permission missing");
 });
 
+// Chrome binds sendNativeMessage only into contexts started after the grant: a service worker that
+// was running then has none, though the permission is held. A popup loaded since sends for it.
+test("startServer relays through a page when the worker predates the nativeMessaging grant", async () => {
+  const relayed = [];
+  const page = (answer) => async (msg) => {
+    relayed.push(msg);
+    return answer(msg);
+  };
+  const { sandbox } = loadBackground({ granted: ["nativeMessaging"], runtimeSendMessage: page(() => ({ answer: { ok: true, started: true, log: null } })) });
+  launched(await sandbox.startServer(), { ok: true, started: true, already: false, loading: false, log: null, host: "juracore" });
+  assert.deepEqual(plain(relayed), [{ type: "nativeRelay", host: "juracore", message: { cmd: "start" } }]);
+  // The browser's error comes back as its words, read as the background reads its own: here the
+  // old server's launcher is asked next, and the hint names JuraCore's installer.
+  relayed.length = 0;
+  const missing = loadBackground({ granted: ["nativeMessaging"], os: "linux",
+    runtimeSendMessage: page(() => ({ relayError: "Specified native messaging host not found." })) });
+  const res = await missing.sandbox.startServer();
+  assert.equal(res.error, "launcher not registered");
+  assert.deepEqual(relayed.map((m) => m.host), ["juracore", "shisuko"]);
+  // No page could send it: an error, never a hang or a throw.
+  const none = loadBackground({ granted: ["nativeMessaging"], runtimeSendMessage: async () => undefined });
+  assert.equal((await none.sandbox.startServer()).ok, false);
+  // Not granted at all: still the permission, and no page is asked.
+  relayed.length = 0;
+  const refused = loadBackground({ granted: [], runtimeSendMessage: page(() => ({ answer: { ok: true } })) });
+  assert.equal((await refused.sandbox.startServer()).error, "permission missing");
+  assert.equal(relayed.length, 0);
+});
+
 test("startServer passes the host's own refusal through", async () => {
   const host = nativeHost({ ok: false, error: "JuraCore is not installed" });
   const { sandbox } = loadBackground({ sendNativeMessage: host.sendNativeMessage });

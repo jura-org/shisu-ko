@@ -383,10 +383,17 @@ AGENTS.md states each rule in a line or two; this is the full text of each, with
   arguments. Firefox keeps the host in a job object: a child that does not
   `CREATE_BREAKAWAY_FROM_JOB` dies with the host. And cmd.exe splits a quoted path holding `&`,
   `(` or `^`: name the launcher relative to `cwd`.
-- Chrome adds `chrome.runtime.sendNativeMessage` only once the optional `nativeMessaging` is
-  granted, which the popup does while the service worker runs, possibly on a `chrome.runtime`
-  rebuilt for it. `browser-api.js` therefore looks the method up on `chrome.runtime` at each use
-  (a getter); a copy taken at load read "permission missing" until the worker restarted.
+- Chrome puts `chrome.runtime.sendNativeMessage` only into pages and workers that start after the
+  optional `nativeMessaging` is granted. The popup grants it while the service worker runs, and
+  neither of them ever gets the method: measured on Chromium 156 and Chrome for Testing 153, the
+  first Start click read "permission missing" right after Allow, and so did every click until the
+  idle worker was stopped. A page loaded after the grant has it. So the popup whose click made
+  the grant loads itself again, the start carried in `sessionStorage` (`START_AFTER_RELOAD`), and
+  answers the background's `nativeRelay` messages with its own `sendNativeMessage`
+  (`relayNativeMessage()`); the background relays only while the permission is held and its own
+  method is missing (`relayNative()`), and an error comes back as the browser's words, so the
+  launcher-missing fallback still reads it. `browser-api.js` keeps looking the method up at each
+  use: a worker started after the grant has it and sends itself.
 - `scripts/browser-smoke.mjs` waits for `#server-status` to read exactly `Server offline` and
   then `Server online`; keep those badge texts.
 - The toolbar popup's document dies with the click outside it that closes it, and a text field's

@@ -625,19 +625,57 @@ function requestNativeMessaging() {
   }
 }
 
+// Chrome puts sendNativeMessage only into pages and workers that start after the nativeMessaging
+// grant: the popup that asked and the service worker running then never get it (Chromium 156,
+// measured). So a popup whose click made the grant loads itself again, the start carried over in
+// sessionStorage, and from then on sends the native messages the background cannot
+// ("nativeRelay", background.js relayNative()).
+const START_AFTER_RELOAD = "shisukoStartAfterReload";
+const RELAY_HOSTS = new Set(["juracore", "shisuko"]);
+
+function relayNativeMessage(msg, sender) {
+  if (!msg || msg.type !== "nativeRelay" || (sender && sender.tab)) return undefined;
+  const send = browser.runtime.sendNativeMessage;
+  if (!RELAY_HOSTS.has(msg.host) || typeof send !== "function") return undefined;
+  return Promise.resolve(send.call(browser.runtime, msg.host, msg.message)).then(
+    (answer) => ({ answer }),
+    (err) => ({ relayError: String((err && err.message) || err) })
+  );
+}
+
+function sessionFlag(take) {
+  try {
+    const set = sessionStorage.getItem(START_AFTER_RELOAD) === "1";
+    if (take) sessionStorage.removeItem(START_AFTER_RELOAD);
+    return set;
+  } catch (err) {
+    return false;
+  }
+}
+
 // The click on "Start JuraCore". The permission request is issued before anything is awaited: it
 // needs the user gesture, which the first await spends. The background then talks to the native
-// host; the popup only watches JuraCore from there on.
-async function startServerFromPopup() {
+// host; the popup only watches JuraCore from there on. `afterReload`: the same start, carried
+// over a reload, with the permission already granted by the click before it.
+async function startServerFromPopup(afterReload = false) {
   // bridge: an update of the old server is a restart its launcher runs; no start on top of it.
   if (START_BUSY.has(startFlow.state) || UPDATE_BUSY.has(updateFlow.state)) return;
-  const request = requestNativeMessaging();
+  const request = afterReload === true ? Promise.resolve(true) : requestNativeMessaging();
   startFlow.state = "requesting";
   renderStatus();
   const granted = await request;
   if (!granted) {
     failStart(START_PERMISSION_HINT);
     return;
+  }
+  if (afterReload !== true && typeof browser.runtime.sendNativeMessage !== "function" && typeof sessionStorage === "object") {
+    try {
+      sessionStorage.setItem(START_AFTER_RELOAD, "1");
+      location.reload();
+      return;
+    } catch (err) {
+      /* no reload: the background answers "permission missing", and a later popup works */
+    }
   }
   startFlow.state = "starting";
   renderStatus();
@@ -729,7 +767,8 @@ async function init() {
   // The name hints answer while typing, before the change event saves anything.
   document.getElementById("model").addEventListener("input", renderModelHint);
   document.getElementById("mineTemplate").addEventListener("input", renderTemplateHint);
-  document.getElementById("start-server").addEventListener("click", startServerFromPopup);
+  document.getElementById("start-server").addEventListener("click", () => startServerFromPopup());
+  browser.runtime.onMessage.addListener(relayNativeMessage);
   document.getElementById("ask-access").addEventListener("click", askAccessFromPopup);
   legacyInit(); // bridge
   browser.storage.onChanged.addListener(onStorageChanged);
@@ -741,6 +780,7 @@ async function init() {
   // Anki is asked about the deck only for a viewer who uses the word colours (see refreshDecks).
   if (settings.cardStatus || settings.pitchAccent) refreshDecks();
   await resumeStart();
+  if (sessionFlag(true)) startServerFromPopup(true);
   // A resumed start has already painted its badge; "Checking JuraCore" is for a popup that knows nothing.
   checkCore(startFlow.state === "idle");
   // The toolbar popup is in view for its whole life; the same page as the options page lives on
