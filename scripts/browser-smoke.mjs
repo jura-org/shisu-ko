@@ -292,6 +292,32 @@ const closedCore = await listen(() => {});
 await new Promise((resolveClose) => closedCore.server.close(resolveClose));
 const closedCoreUrl = `http://127.0.0.1:${closedCore.port}`;
 
+// Bridge to the old Shisu-ko server (goes with server/): a fixture of 0.27.2's /health and /sync.
+// The run starts on it alone, then JuraCore comes up beside it and must win. The extension's
+// default old-server address is the real one's port, which the run never leaves to chance.
+const legacy = { syncs: 0, healths: 0, syncsAfterCore: 0, coreOnline: false };
+const legacyServer = await listen(async (req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/health") {
+    legacy.healths++;
+    return json(res, { ok: true, version: "0.27.2", model: "smoke-old", default_model: "smoke-old", model_loading: null, model_error: null,
+      models: [], device: "cpu", compute_type: "int8", launcher: false, latest: null });
+  }
+  if (url.pathname === "/sync") {
+    legacy.syncs++;
+    if (legacy.coreOnline) legacy.syncsAfterCore++;
+    const body = await requestBody(req);
+    const cues = [{ id: 0, start: 0, end: 3600, text: "古いサーバーの字幕", seg: 0 }];
+    return json(res, { ok: true, session: "0123456789ab", status: "ready", error: null, duration: 3600, live: false, covered: [[0, 3600]],
+      cues: cues.slice(Math.min(body.since || 0, cues.length)), next: cues.length, heard: null, language_paused: false, mined: [], mined_next: 0 });
+  }
+  return json(res, { ok: false, error: "not found" }, 404);
+});
+const legacyUrl = `http://127.0.0.1:${legacyServer.port}`;
+const closedLegacy = await listen(() => {});
+await new Promise((resolveClose) => closedLegacy.server.close(resolveClose));
+const closedLegacyUrl = `http://127.0.0.1:${closedLegacy.port}`;
+
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>
 html,body { margin: 0; background: #111; color: white; } #movie_player { position: relative; width: 900px; height: 520px; }
 video { width: 900px; height: 520px; background: #222; }
@@ -324,12 +350,37 @@ try {
   // address: left in a viewer's storage, they must change nothing (no AnkiConnect `sync`, and no
   // request to the address, asserted at the end of the run).
   await worker.evaluate((stored) => new Promise((resolve) => chrome.storage.local.set(stored, resolve)),
-    { settings: { coreUrl: closedCoreUrl, serverUrl: `http://127.0.0.1:${api.port}/old-server`, ankiAutoSync: true, ankiUrl: `http://127.0.0.1:${api.port}/anki` } });
+    { settings: { coreUrl: closedCoreUrl, serverUrl: closedLegacyUrl, ankiAutoSync: true, ankiUrl: `http://127.0.0.1:${api.port}/anki` } });
   const popup = await context.newPage();
   await popup.goto(`chrome-extension://${extensionId}/popup.html`);
+  // Nothing answers on Linux: the line names JuraCore.
   await poll(() => popup.locator("#server-status").textContent(), (value) => value === "JuraCore offline");
   assert.equal(await popup.locator("#coreUrl").inputValue(), closedCoreUrl);
   await popup.locator("details").last().locator("summary").click();
+  // Bridge: the old server alone answers. The popup says so in 0.27.2's words, and on Linux says
+  // once, in the popup and in one notification, that Shisu-ko moved to JuraCore.
+  await popup.locator("#serverUrl").fill(legacyUrl);
+  await popup.locator("#serverUrl").dispatchEvent("change");
+  await poll(() => popup.locator("#server-status").textContent(), (value) => value === "Server online", 8000);
+  assert.equal(await popup.locator("#server-detail").textContent(), "smoke-old · cpu · int8");
+  assert.equal(await popup.locator("#juracore-banner").isVisible(), true, "the move to JuraCore is said on Linux");
+  const nagged = await worker.evaluate(() => new Promise((resolve) => chrome.notifications.getAll(resolve)));
+  assert.ok(nagged["shisuko-juracore"], "one notification says Shisu-ko moved");
+  const legacyTab = await context.newPage();
+  await legacyTab.route("https://www.youtube.com/watch**", (route) => route.fulfill({ status: 200, contentType: "text/html", body: html }));
+  await legacyTab.goto("https://www.youtube.com/watch?v=legacyVid01");
+  await legacyTab.evaluate(async () => {
+    const video = document.querySelector("video");
+    const canvas = document.createElement("canvas");
+    canvas.width = 900; canvas.height = 520;
+    canvas.getContext("2d").fillRect(0, 0, 900, 520);
+    video.muted = true;
+    video.srcObject = canvas.captureStream(10);
+    await video.play();
+  });
+  await poll(() => legacyTab.locator(".shisuko-subtext").textContent().catch(() => ""), (value) => value.includes("古いサーバーの字幕"), 10000);
+  assert.ok(legacy.syncs > 0, "the content script reached the old server");
+  await legacyTab.close();
   await popup.locator("#coreUrl").fill(`http://127.0.0.1:${api.port}`);
   await popup.locator("#pauseOnHover").check();
   // The word colours: the deck and its hint come from JuraCore's /v1/deck.
@@ -349,6 +400,9 @@ try {
   assert.equal(access.requests[0].origin, `chrome-extension://${extensionId}`, "the request carries the extension's own origin");
   // The fixture approves at the first poll, a couple of seconds on.
   await poll(() => popup.locator("#server-status").textContent(), (value) => value === "JuraCore online", 8000);
+  // Bridge: JuraCore answers beside the old server, and wins; the move banner goes.
+  legacy.coreOnline = true;
+  assert.equal(await popup.locator("#juracore-banner").isVisible(), false, "no nag while JuraCore answers");
   assert.equal(await popup.locator("#server-detail").textContent(), "JuraCore 0.0.0-smoke · contract 1.0");
   assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), "");
   assert.ok(infoCount > 0, "the popup's status must reach the fixture JuraCore");
@@ -635,7 +689,10 @@ try {
   assert.deepEqual([...access.origins], [`chrome-extension://${extensionId}`], "every request carried the extension's origin");
   // The log sees the worker: every /v1/info went out from it.
   assert.ok(requests.some((url) => url.startsWith(`http://127.0.0.1:${api.port}/v1/info`)), "the request log must see the service worker's fetches");
-  assert.ok(!requests.some((url) => url.includes("/old-server")), "the old server's address is never used");
+  // Bridge: the old server, still running, got no sync once JuraCore answered, and the real one's
+  // port was never asked.
+  assert.equal(legacy.syncsAfterCore, 0, "JuraCore wins when both answer");
+  assert.ok(!requests.some((url) => url.startsWith("http://127.0.0.1:8790/")), "the real old server's port is never asked");
   // The fixture's YouTube pages are answered by page.route() inside the browser; no other host is
   // reached, GitHub least of all.
   const local = /^(chrome-extension:|data:|blob:|http:\/\/127\.0\.0\.1:\d+\/|https:\/\/www\.youtube\.com\/watch\?v=)/;
@@ -646,4 +703,5 @@ try {
 } finally {
   await context?.close();
   await new Promise((resolveClose) => api.server.close(resolveClose));
+  await new Promise((resolveClose) => legacyServer.server.close(resolveClose));
 }
