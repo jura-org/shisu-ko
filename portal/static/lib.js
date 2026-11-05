@@ -132,7 +132,9 @@
     loadingModel: (m) => `Loading model ${m}…`,
     fetchingAudio: "Fetching audio…",
     decodingAudio: "Decoding audio…",
-    serverError: (when, e) => `JuraCore error (${when}): ${e || "unknown"}`,
+    // `name`: who answers the portal, JuraCore or (bridge to the Shisu-ko server: delete with
+    // server/) the old server, which /api/sync names as backend "shisuko".
+    serverError: (when, e, name = "JuraCore") => `${name} error (${when}): ${e || "unknown"}`,
     gaveUp: "gave up",
     retryingIn: (s) => `retrying in ${s} s`,
     retryingLower: "retrying",
@@ -141,8 +143,8 @@
     noSpeech: "No speech found",
     transcribingTo: (t) => `Transcribing… (ready to ${t})`,
     readyTo: (t, busy) => `Subtitles ready to ${t}${busy ? ", transcribing ahead" : ""}`,
-    serverState: (st) => `JuraCore: ${st}`,
-    waitingForServer: "Waiting for JuraCore…",
+    serverState: (st, name = "JuraCore") => `${name}: ${st}`,
+    waitingForServer: (name = "JuraCore") => `Waiting for ${name}…`,
     unavailable: "Subtitles unavailable",
     retrying: "Retrying…",
     retryingCountdown: (s) => `Retrying in ${s} s…`,
@@ -243,6 +245,11 @@
     return { waiting: S.waitingAccess, offline: S.coreOffline, denied: S.coreDenied, error: S.coreDenied, contract: S.coreContract, unverified: S.coreUnverified }[access] || null;
   }
 
+  // Bridge to the Shisu-ko server: delete with server/ (and the `name` arguments above).
+  function serverName(d) {
+    return d && d.backend === "shisuko" ? "Shisu-ko server" : "JuraCore";
+  }
+
   function statusText(view) {
     const S = STRINGS;
     if (accessText(view.access)) return { text: accessText(view.access), error: true };
@@ -262,7 +269,7 @@
         return { text: S.decodingAudio, error: false };
       case "error": {
         const when = d.retrying === false || d.working === false ? S.gaveUp : Number.isFinite(d.retry_in) ? S.retryingIn(Math.round(d.retry_in)) : S.retryingLower;
-        return { text: S.serverError(when, d.error), error: true };
+        return { text: S.serverError(when, d.error, serverName(d)), error: true };
       }
       case "ready": {
         const ahead = coveredUntil(d.covered, view.t);
@@ -275,8 +282,8 @@
       default:
         // A state this page has no words for (JuraCore's set is open): named as it is, and
         // `working` alone says whether more is on its way.
-        if (d.status && d.working === false && !d.done) return { text: S.serverState(d.status), error: true };
-        return { text: d.status ? S.serverState(d.status) : S.waitingForServer, error: false };
+        if (d.status && d.working === false && !d.done) return { text: S.serverState(d.status, serverName(d)), error: true };
+        return { text: d.status ? S.serverState(d.status, serverName(d)) : S.waitingForServer(serverName(d)), error: false };
     }
   }
 

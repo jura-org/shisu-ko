@@ -2900,7 +2900,8 @@
     if (!health) {
       add(S.reconnecting);
     } else {
-      for (const name of ["juracore", "yomitan", "anki", "ytdlp"]) {
+      // "shisuko" and "pyav": bridge to the Shisu-ko server, delete with server/.
+      for (const name of ["juracore", "shisuko", "yomitan", "anki", "ytdlp", "pyav"]) {
         const svc = health.services[name];
         if (!svc || !svc.hint || (svc.ok && name !== "juracore")) continue;
         // JuraCore can be online and still lack an engine: its hint says so.
