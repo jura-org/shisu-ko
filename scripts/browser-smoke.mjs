@@ -327,7 +327,12 @@ try {
   const launchOptions = {
     headless: true,
     // Muted: a headless Chromium plays the fixture's media through the machine's speakers.
-    args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`, "--no-sandbox", "--mute-audio"],
+    // No native notifications: on Linux a headless Chromium hands chrome.notifications to the
+    // desktop's notification daemon, so the run's "Shisu-ko now runs on JuraCore" popped up on the
+    // machine's screen, and a click on it there opened the move page in the run (1 run in 30).
+    // Chromium's own notification centre keeps them inside the browser; getAll() still sees them.
+    args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`, "--no-sandbox", "--mute-audio",
+      "--disable-features=NativeNotifications"],
   };
   if (process.env.CHROMIUM_PATH) launchOptions.executablePath = process.env.CHROMIUM_PATH;
   else launchOptions.channel = "chromium";
