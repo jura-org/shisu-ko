@@ -923,3 +923,56 @@ test("the update badge is the old server's alone: it goes when JuraCore takes ov
   assert.equal(await bg.sandbox.chooseBackend(true), "juracore");
   assert.deepEqual(plain(bg.badge.at(-1)), ["text", ""]);
 });
+
+test("a backend choice made for the old JuraCore address never answers for the new one", async () => {
+  // The popup's race (browser smoke, 1 run in 30): a choice under way when the viewer saves a new
+  // coreUrl ends after the fresh check at the new address. Its "legacy" verdict was judged at the
+  // old address, and the next status must not repeat it: the move banner would come back, the
+  // popup below it would jump down, and a click meant for a checkbox would open the move page.
+  const OLD = "http://127.0.0.1:1";
+  const NEW = "http://127.0.0.1:9000";
+  const legacy = fakeLegacy();
+  const core = fakeCore();
+  let release = null;
+  const held = [];
+  const fetch = async (url, init) => {
+    const address = String(url);
+    if (address.startsWith(legacy.base)) return legacy.fetch(url, init);
+    if (address.startsWith(NEW)) return core.fetch(url, init);
+    // The old address refuses, at once or when the test lets a held request go.
+    if (release) await new Promise((resolve) => held.push(resolve));
+    throw new TypeError("NetworkError when attempting to fetch resource.");
+  };
+  const bg = loadBackground({ fetch, storage: authorized(core, { coreUrl: OLD, serverUrl: legacy.base }), os: "linux" });
+  assert.equal(plain(await bg.dispatch({ type: "coreStatus", fresh: true })).backend, "legacy");
+  release = true;
+  const stale = bg.dispatch({ type: "coreStatus", fresh: true });
+  await settle();
+  assert.equal(held.length, 1, "the old address's /v1/info is under way");
+  await bg.dispatch({ type: "saveSettings", settings: { coreUrl: NEW } });
+  const fresh = plain(await bg.dispatch({ type: "coreStatus", fresh: true }));
+  assert.equal(fresh.backend, undefined);
+  assert.equal(fresh.reachable, true, "JuraCore answers at the new address");
+  release = false;
+  held.shift()();
+  await stale;
+  const next = plain(await bg.dispatch({ type: "coreStatus" }));
+  assert.notEqual(next.backend, "legacy", "the old address's verdict outlived the setting");
+  assert.equal(next.reachable, true);
+  assert.equal(next.access.state, "approved");
+});
+
+test("JuraCore's /v1/info, cached, speaks for its own address only", async () => {
+  const A = "http://127.0.0.1:9000";
+  const B = "http://127.0.0.1:9001";
+  const first = fakeCore();
+  const second = fakeCore();
+  second.info = { ...second.info, version: "0.2.0" };
+  second.addGrant(GRANT, TOKEN);
+  const fetch = async (url, init) => (String(url).startsWith(B) ? second : first).fetch(url, init);
+  const bg = loadBackground({ fetch, storage: authorized(first, { coreUrl: A }), os: "linux" });
+  assert.equal(plain(await bg.dispatch({ type: "coreStatus", fresh: true })).info.version, "0.1.0");
+  await bg.dispatch({ type: "saveSettings", settings: { coreUrl: B } });
+  const next = plain(await bg.dispatch({ type: "coreStatus" }));
+  assert.equal(next.info.version, "0.2.0", "the old address's /v1/info answered for the new one");
+});

@@ -26,7 +26,7 @@ const MIGRATION_URL = "https://github.com/Multysquid/shisu-ko/blob/main/docs/jur
 const NAG_NOTIFICATION = "shisuko-juracore";
 const NAG_KEY = "juracoreNagShown"; // storage.local: the extension version the nag was shown for
 
-let backendCache = null; // {at, kind: "juracore" | "legacy" | "none", health}
+let backendCache = null; // {at, kind: "juracore" | "legacy" | "none", health, addresses}
 let platformOs; // undefined until asked, then runtime.getPlatformInfo()'s `os` or null
 
 async function platform() {
@@ -58,12 +58,24 @@ function isShisukoHealth(data) {
   return !!data && typeof data === "object" && data.ok === true && typeof data.version === "string" && !!data.version && Object.hasOwn(data, "model");
 }
 
+// The two addresses a verdict was judged at.
+function backendAddresses(settings) {
+  return `${coreBase(settings)} ${legacyBase(settings)}`;
+}
+
 // JuraCore when /v1/info names it (compatible or not: its own status line says what is wrong),
 // else the old server when its /health answers as one, else none. `fresh` skips the cache.
 // Only an answer is kept: with nothing answering, every ask looks again (two refused connections
 // on this machine), so whichever server starts is seen at the next tick.
+// A verdict holds only for the addresses it was judged at. A choice still under way when the
+// viewer saves a new address would otherwise land after the check at the new one and stand in
+// for it until the TTL ran out: the popup's status and the move banner flipped back to the old
+// server for five seconds. Such a choice is made again at the new addresses instead.
 async function chooseBackend(fresh) {
-  if (!fresh && backendCache && backendCache.kind !== "none" && Date.now() - backendCache.at < BACKEND_TTL_MS) return backendCache.kind;
+  const addresses = backendAddresses(await getSettings());
+  if (!fresh && backendCache && backendCache.kind !== "none" && backendCache.addresses === addresses && Date.now() - backendCache.at < BACKEND_TTL_MS) {
+    return backendCache.kind;
+  }
   const before = backendCache ? backendCache.kind : null;
   const res = await coreInfo(fresh ? 0 : INFO_TTL_MS);
   let kind = "none";
@@ -76,7 +88,8 @@ async function chooseBackend(fresh) {
       health = h.data;
     }
   }
-  backendCache = { at: Date.now(), kind, health };
+  if (backendAddresses(await getSettings()) !== addresses) return chooseBackend(true);
+  backendCache = { at: Date.now(), kind, health, addresses };
   if (before === "legacy" && kind !== "legacy") await setBadge(false, "1"); // the update badge was the old server's
   if (kind === "legacy") await nagOnce();
   return kind;

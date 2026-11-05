@@ -264,12 +264,15 @@ const CAPABILITY_WORDS = {
   models: "list its models",
 };
 
-let infoCache = null; // {at, info} of the last /v1/info that answered
+let infoCache = null; // {at, info, base} of the last /v1/info that answered, and the address it came from
 
 const words = (list) => (Array.isArray(list) ? list.filter((c) => typeof c === "string") : []);
 
+// The cached answer speaks for its own address only: after a new coreUrl it is asked again, and
+// an answer that arrives after the address changed is not kept for the new one.
 async function coreInfo(maxAge = INFO_TTL_MS) {
-  if (infoCache && Date.now() - infoCache.at < maxAge) return { ok: true, info: infoCache.info };
+  const base = coreBase(await getSettings());
+  if (infoCache && infoCache.base === base && Date.now() - infoCache.at < maxAge) return { ok: true, info: infoCache.info };
   const res = await coreRequest("GET", "/v1/info");
   if (!res.ok) return res.offline ? res : { ok: false, error: res.error };
   const raw = res.data && typeof res.data === "object" ? res.data : {};
@@ -280,7 +283,7 @@ async function coreInfo(maxAge = INFO_TTL_MS) {
     capabilities: words(raw.capabilities),
   };
   for (const list of Object.values(KIND_LISTS)) info[list] = words(raw[list]);
-  infoCache = { at: Date.now(), info };
+  if (coreBase(await getSettings()) === base) infoCache = { at: Date.now(), info, base };
   forgetStart(); // the core the launch waited for is up
   return { ok: true, info };
 }
