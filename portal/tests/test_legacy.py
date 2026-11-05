@@ -170,13 +170,18 @@ def test_juracore_starting_takes_over_from_the_old_server(tmp_path, old, monkeyp
         server.server_close()
 
 
-def test_neither_answers(tmp_path):
+def test_neither_answers(tmp_path, monkeypatch):
     services = services_for(tmp_path, dead_port(), dead_port())
     with pytest.raises(portal.CoreError) as caught:
         sync(services)
     assert caught.value.code in ("offline", "unauthorized") and services.core.state == "offline"
+    # The watch view's line: JuraCore on Linux, the old server's setup on Windows and macOS.
+    monkeypatch.setattr(portal.sys, "platform", "linux")
     status, body = portal.core_failure(caught.value, services.core)
     assert status == 503 and body["access"] == "offline"
+    for system in ("win32", "darwin"):
+        monkeypatch.setattr(portal.sys, "platform", system)
+        assert portal.core_failure(caught.value, services.core)[1]["access"] == "offline_legacy", system
 
 
 def test_something_else_on_the_old_port_is_not_the_server(tmp_path, monkeypatch):

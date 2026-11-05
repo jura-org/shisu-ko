@@ -119,6 +119,8 @@
     // JuraCore, the program on the computer that transcribes and writes the cards
     waitingAccess: "Waiting for JuraCore access: allow “Shisu-ko portal” in JuraCore on the computer",
     coreOffline: "JuraCore is not running on the computer",
+    // Bridge to the Shisu-ko server: delete with server/. Nothing answers on Windows or macOS.
+    legacyOffline: "The Shisu-ko server is not running on the computer: start server/run.cmd (Windows) or server/run.sh (macOS)",
     coreDenied: "JuraCore refused the portal access",
     coreContract: "This JuraCore speaks another API version",
     coreUnverified: "JuraCore could not be verified: another program may hold its port",
@@ -242,7 +244,7 @@
   // JuraCore's access, when the portal has none yet (the page's sync answer says why).
   function accessText(access) {
     const S = STRINGS;
-    return { waiting: S.waitingAccess, offline: S.coreOffline, denied: S.coreDenied, error: S.coreDenied, contract: S.coreContract, unverified: S.coreUnverified }[access] || null;
+    return { waiting: S.waitingAccess, offline: S.coreOffline, offline_legacy: S.legacyOffline, denied: S.coreDenied, error: S.coreDenied, contract: S.coreContract, unverified: S.coreUnverified }[access] || null;
   }
 
   // Bridge to the Shisu-ko server: delete with server/ (and the `name` arguments above).

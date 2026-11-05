@@ -1385,13 +1385,17 @@ def apply_deck(held: dict, answer: dict) -> dict:
     return {"token": answer["token"], "status": status, "rows": rows}
 
 
+def on_linux() -> bool:
+    """Bridge to the Shisu-ko server: delete with server/. JuraCore runs on Linux today; elsewhere
+    nothing answering means the old server is not running."""
+    return sys.platform.startswith("linux")
+
+
 def core_hint(core: dict) -> str | None:
     """What to do about JuraCore, for the home screen; None when nothing is missing."""
     state = core.get("state")
     if state == "offline":
-        # Bridge to the Shisu-ko server: delete with server/. JuraCore runs on Linux today; elsewhere
-        # nothing answering means the old server is not running.
-        if not sys.platform.startswith("linux"):
+        if not on_linux():  # bridge: see on_linux()
             return LEGACY.OFFLINE_HINT
         return "Start JuraCore on this computer: the portal connects to it by itself."
     if state == "contract":
@@ -3502,7 +3506,10 @@ def core_failure(exc: CoreError, core: Core) -> tuple[int, dict]:
     a capability or scope JuraCore does not give)."""
     body = {"ok": False, "error": str(exc), "code": exc.code}
     if exc.code in ("offline", "unauthorized"):
-        return 503, {**body, "access": core.public()["state"], "error": CORE_WAITING.get(core.state) or str(exc)}
+        access = core.public()["state"]
+        if access == "offline" and not on_linux():
+            access = "offline_legacy"  # bridge: the watch view points at the old server's setup there
+        return 503, {**body, "access": access, "error": CORE_WAITING.get(core.state) or str(exc)}
     if exc.code in ("not_implemented", "scope_denied"):
         return 501, {**body, "missing": exc.details.get("capability") or exc.details.get("scope")}
     if exc.code in ("stale_cue", "stale_item"):

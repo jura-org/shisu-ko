@@ -122,7 +122,10 @@ test("a state the page has no words for: JuraCore's done and working decide", ()
 
 test("statusText and watchStatus say what JuraCore lacks before anything else", () => {
   assert.match(L.statusText({ access: "waiting", offline: true }).text, /Waiting for JuraCore access/);
-  assert.match(L.statusText({ access: "offline", offline: true }).text, /not running/);
+  assert.match(L.statusText({ access: "offline", offline: true }).text, /JuraCore is not running/);
+  // Bridge: on Windows and macOS the portal says to start the old server.
+  assert.match(L.statusText({ access: "offline_legacy", offline: true }).text, /Shisu-ko server is not running.*server\/run\.cmd/);
+  assert.deepEqual(L.watchStatus({ access: "offline_legacy", offline: true }), { text: L.STRINGS.legacyOffline, busy: false });
   assert.match(L.statusText({ access: "denied", offline: true }).text, /refused/);
   assert.deepEqual(L.watchStatus({ access: "waiting", offline: true }), { text: L.STRINGS.waitingAccess, busy: true });
   assert.deepEqual(L.watchStatus({ access: "denied", offline: true }), { text: L.STRINGS.coreDenied, busy: false });
