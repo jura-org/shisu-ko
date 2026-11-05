@@ -1,14 +1,14 @@
 0.7.0 was the last version on this listing; 0.8.0 to 0.14.0 came out on GitHub only (https://github.com/Multysquid/shisu-ko/releases has every release's full notes). What changed since 0.7.0:
 
-- 0.27.2: kotoba-whisper no longer crashes the server; vertical subtitles stand digits, ? and ! upright; Kitsune models run. 0.27.1: audio with PyAV 19.
-- 0.27.0: the phone portal keeps your watch history: a finished video leaves Up next for Watched. A resumed video's subtitles no longer freeze on iPhone.
-- 0.26.1: on an NVIDIA GPU the server transcribes 3 minutes ahead, not 15: the same subtitles for less GPU work.
+- 0.29.0: Shisu-ko now runs on JuraCore, a local program (Linux first). The extension and the phone portal use it when it runs and keep working with the Shisu-ko server until you move; on Linux the popup says how. A mine's toast names what it could not write.
+- 0.27.0 to 0.27.2: the phone portal keeps your watch history; vertical subtitles stand digits upright; kotoba-whisper and Kitsune models run.
+- 0.26.1: on an NVIDIA GPU the server transcribes 3 minutes ahead, not 15.
 - 0.26.0: the phone portal gets a landscape mode, double tap to skip lines, swipe actions, lookups from the tapped character and your YouTube history (--watch-history on).
 - 0.25.0: a Yomitan card gets its line's audio and picture in about a second.
 - 0.24.0: the server, not the extension, looks for a newer release, once a day. Without Anki, a mine saves the line's audio and picture to Downloads again.
 - 0.21.1 to 0.23.0: the server syncs Anki after mining, gives a Yomitan card its line's audio and picture (Alt+Shift+M too) and reads your deck for the word colours; no alarms permission.
-- 0.21.0: a Japanese video with its creator's subtitles shows their text, timed by Whisper.
-- 0.19.1, 0.19.2: subtitles for speech the voice detector misses and songs running past a window; no boxes with a hex code.
+- 0.21.0: a creator's Japanese subtitles show, timed by Whisper.
+- 0.19.1, 0.19.2: subtitles for speech the voice detector misses and for long songs.
 - 0.19.0: a phone portal: subtitles, lookups, mining on a phone.
 - 0.18.0: drag the subtitle above or below the video, or beside it in vertical text.
 - 0.17.0: an Apple Silicon Mac transcribes on its own GPU; a video in another language is skipped before it downloads.
