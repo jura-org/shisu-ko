@@ -3798,6 +3798,15 @@ test("what a finished mine did, in its toast", () => {
   assert.deepEqual(plain(api.mineDoneText({ outcome: "created" })), { text: "Created a card in Anki", kind: "ok" });
   assert.equal(api.mineDoneText({ outcome: "duplicate" }).kind, "warn");
   assert.deepEqual(plain(api.mineDoneText({ outcome: "nothing_to_fill" })), { text: "The newest Anki card already has its audio and picture", kind: "warn" });
+  // What JuraCore could not do goes with what it did, as a warning, capped like an error.
+  assert.deepEqual(plain(api.mineDoneText({ outcome: "attached", fields: ["SentenceAudio"], warnings: ['no picture: the note has no field "Picture"'] })),
+    { text: 'Added SentenceAudio to the newest Anki card. no picture: the note has no field "Picture"', kind: "warn" });
+  assert.deepEqual(plain(api.mineDoneText({ outcome: "attached", fields: ["Picture"], warnings: [] })), { text: "Added Picture to the newest Anki card", kind: "ok" });
+  assert.deepEqual(plain(api.mineDoneText({ outcome: "attached", fields: ["Picture"], warnings: ["", 7, null] })).kind, "ok", "nothing that is a line");
+  const long = api.mineDoneText({ outcome: "created", warnings: ["no picture: " + "x".repeat(400), "no audio: y"] });
+  assert.equal(long.kind, "warn");
+  assert.ok(long.text.length <= "Created a card in Anki. ".length + 160, long.text);
+  assert.match(long.text, /…$/);
 });
 
 test("with no Anki to mine into, the line goes to Downloads with the frame taken at the mine", async () => {

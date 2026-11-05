@@ -2609,8 +2609,17 @@
     if (state.mining === m) takeMine(m, res);
   }
 
-  // What a finished operation did, in a toast. Pure.
+  // What a finished operation did, in a toast, and what it could not do: JuraCore's `warnings`
+  // ("no picture: the note has no field \"Picture\""), joined and capped like an error, make it a
+  // warning. Pure.
   function mineDoneText(op) {
+    const done = mineOutcomeText(op);
+    const warnings = Array.isArray(op.warnings) ? op.warnings.filter((w) => typeof w === "string" && w.trim()).map((w) => w.trim()) : [];
+    if (!warnings.length) return done;
+    return { text: `${done.text}. ${truncate(warnings.join("; "), STATUS_ERROR_MAX_CHARS)}`, kind: "warn" };
+  }
+
+  function mineOutcomeText(op) {
     const fields = Array.isArray(op.fields) ? op.fields.filter((f) => typeof f === "string" && f) : [];
     switch (op.outcome) {
       case "created":
