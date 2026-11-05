@@ -545,7 +545,7 @@ DVR disabled cannot be followed, since the server needs the numbered audio segme
 ## Phone portal
 
 The phone portal plays a YouTube video on a phone or tablet with Shisu-ko's subtitles, looks words
-up with Yomitan and mines them into Anki, all served by the computer that runs the server. It needs
+up with Yomitan and mines them into Anki, all served by the computer that runs JuraCore. It needs
 no app and no extension on the phone: open a page in its browser (or add it to the home screen).
 The button in the video's bottom-right corner, shown while paused, turns the phone's screen into a
 large landscape player with the line being said along the bottom, still tappable for lookups.
@@ -553,15 +553,15 @@ large landscape player with the line being said along the bottom, still tappable
 <p>
 <img src="docs/images/portal-watch.png" width="190" alt="The watch view: the video, and the line being said in the middle with its words lighting up as they are spoken">
 <img src="docs/images/portal-sheet.png" width="190" alt="A tapped word in the dictionary sheet: headword, reading with pitch accent, definitions and the Mine button">
-<img src="docs/images/portal-anki-setup.png" width="190" alt="The Anki setup: deck, note type, and what each field of the note gets">
+<img src="docs/images/portal-anki-setup.png" width="190" alt="The Anki setup: the card template, its deck and note type, and the field for each part of the card">
 <img src="docs/images/portal-home.png" width="190" alt="The list of videos, each with how far you got">
 </p>
 
-It uses the services the extension uses, so set those up first: the server, Anki with
-AnkiConnect, and Yomitan in a browser on the computer with the
-[Yomitan API](https://github.com/yomidevs/yomitan-api) installed (the portal asks it for
-dictionary entries and card fields; that browser must stay open). Then start the portal next to the
-server:
+It uses the services the extension uses, so set those up first: JuraCore, Anki with AnkiConnect
+(JuraCore writes the cards; the portal never talks to Anki), and Yomitan in a browser on the
+computer with the [Yomitan API](https://github.com/yomidevs/yomitan-api) installed (the portal asks
+it for dictionary entries and word audio; that browser must stay open). Then start the portal next
+to JuraCore:
 
 ```
 server\portal.cmd --mode lan        (Windows)
@@ -577,16 +577,29 @@ nix run .#portal -- --mode lan      (Nix)
 - `--mode tailscale` answers your own devices on your [Tailscale](https://tailscale.com/) network
   (those signed in as the same Tailscale user as the computer), from anywhere.
 
+At its first start the portal asks JuraCore for access, as *Shisu-ko portal*: to transcribe, to read
+your deck and card templates, and to add cards. Allow it in JuraCore, or run the command the portal
+prints (`juracore clients approve <request id> --always`). Until then the portal's log and its page
+say it is waiting. It keeps the token JuraCore gives it in `~/.shisu-ko/portal-juracore.json`,
+readable by you alone, and asks again by itself when JuraCore stops accepting it. It sends that
+token only over JuraCore's own socket, or after JuraCore has proved over the network port that it
+is JuraCore, so another program listening on that port while JuraCore is down never gets it. The phone never
+sees the token, and JuraCore stays on this computer: the phone reaches the portal only.
+
 On the phone, paste a YouTube link. The video plays in the page's own player, streamed through the
 computer; the subtitles below it centre the line being said and light up its words as they are
 spoken. Drag the bar above the buttons to move through the video; the list shows the line you will land
 on. Tap a word for its dictionary entry (the video pauses, and closing the entry plays again from a
-second before the tap, or from the line's start: Settings), tap a definition to pick it, and Mine adds the card
-with that sentence, its audio and a picture of the video. The first Mine asks which deck and note
-type to use, and guesses what each field gets from its name; Settings > Anki changes it. The
-server syncs Anki with AnkiWeb a minute after the card appears (see
-[Sentence mining](#sentence-mining)), and Settings > Anki shows when it last did, or why it could
-not. The list of videos remembers how far you got, on every device; swipe a video left to mark it
+second before the tap, or from the line's start: Settings), tap a definition to pick it, and Mine has
+JuraCore add the card with the word, its reading, that definition, the sentence, its audio and a
+picture of the video. The card comes from a JuraCore card template: the first Mine asks for one,
+either a template set up in JuraCore or the portal's own, where you pick the deck and the note type
+and what each field gets (guessed from its name: the sentence with the word in bold, its audio, a
+picture, or anything Yomitan offers, such as the glossary, pitch accent, frequency or furigana);
+Settings > Anki changes it. The portal renders those through the Yomitan API on the computer and
+hands JuraCore the word audio and dictionary images as files. A mine is one JuraCore operation: asked
+again after a lost answer, it never adds a second card. JuraCore syncs Anki with AnkiWeb after new
+cards, and Settings > Anki shows when it last did, or why it could not. The list of videos remembers how far you got, on every device; swipe a video left to mark it
 watched or delete it. A video watched to its end returns you to the list and moves from Up next to
 the Watched tab at the bottom, the computer's history of what you finished. How it works, and its security model:
 [docs/dev/portal.md](docs/dev/portal.md).

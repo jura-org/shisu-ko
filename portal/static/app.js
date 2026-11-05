@@ -63,8 +63,10 @@
     cues: [],
     cueById: new Map(),
     cueIndex: new Map(),
-    since: 0,
-    session: null,
+    cursor: null, // cues.cursor of the last /api/sync answer applied
+    session: null, // the portal's name for this page's JuraCore session
+    viewer: randomHex(8), // this watch view, to the portal: one JuraCore session per viewer and video
+    access: null, // why the portal cannot reach JuraCore yet (waiting, offline, denied...), from a failed sync
     syncData: null,
     offline: false,
     syncError: null,
@@ -129,6 +131,12 @@
     // The landscape mode: on, and whether the browser's fullscreen holds the page for it.
     landscape: { on: false, fullscreen: false },
   };
+
+  function randomHex(n) {
+    const bytes = new Uint8Array(n);
+    crypto.getRandomValues(bytes); // crypto.randomUUID needs a secure context; plain HTTP has none
+    return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
 
   function readJson(key, fallback) {
     try {
@@ -887,6 +895,9 @@
     state.controlsHidden = false;
     if (!state.player || state.tornDown) return;
     state.tornDown = true;
+    // JuraCore's session for this view closes now rather than after the portal's idle wait.
+    fetch("/api/session/close", { method: "POST", keepalive: true, headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ viewer: state.viewer, video_id: state.videoId }) }).catch(() => {});
     try {
       state.player.pauseVideo();
       if (state.player.kind === "native") state.player.destroy();
@@ -1354,7 +1365,7 @@
     return state.landscape.on ? document.body.clientHeight : window.innerHeight;
   }
 
-  // ------------------------------------------------------------ /sync
+  // ------------------------------------------------------------ /api/sync: JuraCore's session, through the portal
 
   async function sync() {
     if (state.syncInFlight || !state.videoId || !state.startKnown) return;
@@ -1363,7 +1374,8 @@
     let res;
     try {
       const deck = settings.wordColours ? { deck: { since: state.deck.token } } : {};
-      res = await api("/api/sync", { video_id: state.videoId, t: state.t, since: state.since, paused: !state.playing, ...deck });
+      res = await api("/api/sync", { video_id: state.videoId, viewer: state.viewer, session: state.session,
+        cursor: state.cursor, t: state.t, paused: !state.playing, ...deck });
     } catch {
       res = null;
     } finally {
@@ -1375,25 +1387,22 @@
       state.syncFailures += 1;
       state.syncRetryAt = Date.now() + L.backoffDelay(state.syncFailures - 1, L.SCHEDULES.sync);
       state.offline = true;
+      state.access = (res && res.data && typeof res.data.access === "string") ? res.data.access : null;
       state.syncError = (res && res.data && res.data.error) || (res ? `HTTP ${res.status}` : "network");
       renderServerStatus();
       return;
     }
     state.syncFailures = 0;
     state.offline = false;
+    state.access = null;
     state.syncError = null;
     state.syncReceivedAt = Date.now();
     const data = res.data;
     if (typeof data.session === "string" && data.session !== state.session) {
-      const restarted = state.session !== null;
+      // Another JuraCore session (the first one, or one opened after JuraCore closed ours): its
+      // answer is the whole set, in ids of its own.
+      if (state.session !== null) resetCues();
       state.session = data.session;
-      if (restarted) {
-        // A fresh server session numbers its cues from 0 again: start the transcript over.
-        resetCues();
-        state.syncData = data;
-        sync();
-        return;
-      }
     }
     state.syncData = data;
     if (data.title && data.title !== state.title) {
@@ -1402,8 +1411,7 @@
       remember();
     }
     if (data.deck) takeDeck(data.deck);
-    if (Array.isArray(data.cues) && data.cues.length) mergeCues(data.cues);
-    if (typeof data.next === "number") state.since = data.next;
+    if (data.cues && typeof data.cues === "object") mergeCues(data.cues);
     renderServerStatus();
   }
 
@@ -1435,7 +1443,7 @@
   }
 
   function renderServerStatus() {
-    const { text } = L.statusText({ offline: state.offline, error: state.syncError, data: state.syncData, t: state.t, cueCount: state.cues.length });
+    const { text } = L.statusText({ access: state.access, offline: state.offline, error: state.syncError, data: state.syncData, t: state.t, cueCount: state.cues.length });
     if ($("set-status").textContent !== text) $("set-status").textContent = text;
   }
 
@@ -1445,7 +1453,7 @@
     state.cueIndex.clear();
     state.tokens.clear();
     state.tokenWanted.clear();
-    state.since = 0;
+    state.cursor = null;
     state.activeIdx = -1;
     state.rowById.clear();
     state.renderedCount = 0;
@@ -1455,9 +1463,25 @@
     $("lyrics-track").replaceChildren();
   }
 
-  function mergeCues(incoming) {
+  // Apply what changed since the cursor sent: lines JuraCore dropped (a model switch, the creator's
+  // subtitles, a more preferred result) go, new ones are slotted in by time.
+  function mergeCues(diff) {
+    const { remove, add: incoming, cursor } = L.cueDiff(new Set(state.cueById.keys()), diff);
+    state.cursor = cursor;
+    if (remove.size) {
+      state.cues = state.cues.filter((c) => !remove.has(c.id));
+      for (const id of remove) {
+        state.cueById.delete(id);
+        state.tokens.delete(id);
+        state.tokenWanted.delete(id);
+        const row = state.rowById.get(id);
+        if (row) row.remove();
+        state.rowById.delete(id);
+      }
+      if (state.sweep.cueId !== null && remove.has(state.sweep.cueId)) state.sweep.cueId = null;
+    }
     let added = false;
-    let inOrder = true;
+    let inOrder = !remove.size; // after a removal every row is re-placed
     let lastStart = state.cues.length ? state.cues[state.cues.length - 1].start : -Infinity;
     for (const raw of incoming) {
       if (!raw || typeof raw.text !== "string") continue;
@@ -1473,7 +1497,7 @@
       state.tokenWanted.add(cue.id);
       added = true;
     }
-    if (!added) return;
+    if (!added && !remove.size) return;
     if (!inOrder) state.cues.sort((a, b) => a.start - b.start || a.end - b.end);
     state.cueIndex.clear();
     state.cues.forEach((c, i) => state.cueIndex.set(c.id, i));
@@ -1635,7 +1659,7 @@
     const idx = state.activeIdx;
     const cue = state.cues[idx];
     const live = cue && state.t <= cue.end + LINE_HOLD_S;
-    const status = live ? null : L.watchStatus({ offline: state.offline, error: state.syncError, data: state.syncData, t: state.t, receivedAt: state.syncReceivedAt, now: Date.now() });
+    const status = live ? null : L.watchStatus({ access: state.access, offline: state.offline, error: state.syncError, data: state.syncData, t: state.t, receivedAt: state.syncReceivedAt, now: Date.now() });
     return { pos: status ? idx + 0.5 : idx, status };
   }
 
@@ -2250,7 +2274,8 @@
     if (state.inDeck.has(term)) return;
     // Anki unreachable after the retries: the button stays "Mine" and the mine reports the problem.
     const res = await L.withRetry(() => api("/api/canadd", { term }), L.SCHEDULES.lookup);
-    if (res.status === 200 && res.data && res.data.ok) state.inDeck.set(term, !!res.data.in_deck);
+    // null: JuraCore cannot read the deck; the button says Mine and JuraCore's create decides.
+    if (res.status === 200 && res.data && res.data.ok && typeof res.data.in_deck === "boolean") state.inDeck.set(term, res.data.in_deck);
   }
 
   // Every match is a choice: the longest first (the default), then the shorter ones past a divider.
@@ -2416,15 +2441,18 @@
     if (!entry || !s.cue) return;
     const job = {
       video_id: state.videoId,
+      viewer: state.viewer,
+      session: state.session,
+      cue_id: s.cue.id, // the portal names JuraCore's view item from it
       cue: { start: s.cue.start, end: s.cue.end, text: s.cue.text },
-      span: [...s.span],
+      span: [...s.span], // JuraCore bolds the word here in the sentence (`highlight`)
       term: entry.term,
       reading: entry.reading,
       definition: s.def || entry.gloss || "",
       force: state.inDeck.get(entry.term) === true,
       extra_tags: readJson("portal.extraTags", []),
-      // One id per mine: the server answers a retry of a job it already finished with that result,
-      // so a lost answer never becomes a second note.
+      // One id per mine, JuraCore's operation id: a retry of it (a lost answer) is answered with
+      // the first outcome, never a second card.
       job_id: newJobId(),
     };
     closeSheet(); // resumes playback synchronously, before the request below
@@ -2432,9 +2460,7 @@
   }
 
   function newJobId() {
-    const bytes = new Uint8Array(12);
-    crypto.getRandomValues(bytes); // crypto.randomUUID needs a secure context; plain HTTP has none
-    return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+    return randomHex(12);
   }
 
   // Transient failures (network, 5xx: audio not ready, Anki or Yomitan timing out) retry by
@@ -2450,15 +2476,31 @@
       toast(S.added(data.word || job.term));
     } else if (data && data.duplicate) {
       state.inDeck.set(job.term, true);
-      toast(S.alreadyInDeck(job.term), () => runMine({ ...job, force: true }));
+      // Mine anyway is another request, so another operation.
+      toast(S.alreadyInDeck(job.term), () => runMine({ ...job, force: true, job_id: newJobId() }));
     } else if (res.status === 428) {
-      // No card set up yet: the setup screen, then Mine again.
+      // No card template yet: the setup screen, then Mine again.
       toast(S.setupFirst);
       openAnkiSetup();
+    } else if (data && data.stale) {
+      // The lines changed under the word (a model switch, the creator's subtitles): nothing was
+      // written. The whole set comes again, and the viewer taps the word on the new line.
+      state.cursor = null;
+      sync();
+      toast(S.lineChanged(job.term));
+    } else if (res.status === 501) {
+      toast(S.cannotMine);
     } else {
       console.log("mine failed:", data && data.error);
-      const ankiDown = res.status === 503 && /AnkiConnect/.test((data && data.error) || "");
-      toast(ankiDown ? S.ankiDown(job.term) : S.couldNotAdd(job.term), () => runMine(job));
+      // A failed operation is final under its id: Retry is a new one (nothing was written), unless
+      // the write's landing was unknown, when the same id makes JuraCore look for the note first.
+      // A mine JuraCore never finished (no answer, 5xx) is asked again under the same id.
+      if (data && data.final && !data.retry_same) job = { ...job, job_id: newJobId() };
+      if (data && data.access) toast(L.accessText(data.access), () => runMine(job));
+      else if (data && data.anki_down) toast(S.ankiDown(job.term), () => runMine(job));
+      // JuraCore's verdict (a deck or field Anki lacks): said, and a retry asks the same operation again.
+      else if (res.status === 422 && data && data.error) toast(S.couldNotAddWhy(job.term, data.error), () => runMine(job));
+      else toast(S.couldNotAdd(job.term), () => runMine(job));
     }
   }
 
@@ -2858,9 +2900,22 @@
     if (!health) {
       add(S.reconnecting);
     } else {
-      for (const name of ["shisuko", "yomitan", "anki", "ytdlp", "pyav"]) {
+      for (const name of ["juracore", "yomitan", "anki", "ytdlp"]) {
         const svc = health.services[name];
-        if (svc && !svc.ok && svc.hint) add(svc.hint);
+        if (!svc || !svc.hint || (svc.ok && name !== "juracore")) continue;
+        // JuraCore can be online and still lack an engine: its hint says so.
+        let action = null;
+        if (name === "juracore" && ["denied", "error"].includes(svc.state)) {
+          action = document.createElement("button");
+          action.type = "button";
+          action.className = "paste";
+          action.textContent = S.askAgain;
+          action.addEventListener("click", async () => {
+            await api("/api/juracore/ask", {}).catch(() => null);
+            renderSetupHints();
+          });
+        }
+        add(name === "juracore" ? `${svc.hint} ` : svc.hint, action);
       }
       if (!health.card) {
         const button = document.createElement("button");
@@ -2872,9 +2927,16 @@
       }
     }
     $("setup-hints").hidden = !list.children.length;
+    // While the portal waits for JuraCore (to start, or to allow it), look again every few seconds,
+    // so the hint goes away by itself once JuraCore says yes.
+    clearTimeout(hintTimer);
+    const core = health && health.services.juracore;
+    if (!$("home").hidden && (!core || ["waiting", "offline"].includes(core.state))) hintTimer = setTimeout(renderSetupHints, HINT_RECHECK_MS);
   }
+  let hintTimer = null;
+  const HINT_RECHECK_MS = 3000;
 
-  // ---- Settings > Anki: deck, note type, and what each field holds
+  // ---- Settings > Anki: the JuraCore card template a mine creates its card from
 
   let ankiBound = false;
   function bindAnkiSetup() {
@@ -2883,13 +2945,91 @@
     $("anki-backdrop").addEventListener("click", closeAnkiSetup);
     $("anki-sheet").querySelector(".sheet-close").addEventListener("click", closeAnkiSetup);
     makeDraggable($("anki-sheet"), $("anki-sheet").querySelector(".sheet-scroll"), closeAnkiSetup);
-    $("anki-model").addEventListener("change", () => renderFieldRows($("anki-model").value, null));
+    $("anki-template").addEventListener("change", renderTemplateChoice);
+    $("anki-note-type").addEventListener("change", () => renderFieldRows($("anki-note-type").value, null));
     $("anki-save").addEventListener("click", saveAnkiSetup);
+    // JuraCore's refusal stays until the viewer changes something.
+    $("anki-own").addEventListener("input", () => { if ($("anki-message").dataset.error) ankiMessage(""); });
   }
 
-  function ankiMessage(text) {
+  function ankiMessage(text, error = false) {
     $("anki-message").textContent = text || "";
     $("anki-message").hidden = !text;
+    if (error) $("anki-message").dataset.error = "1";
+    else delete $("anki-message").dataset.error;
+  }
+
+  async function openAnkiSetup() {
+    bindAnkiSetup();
+    closeSettings();
+    if (state.sheet.open) closeSheet(false);
+    $("anki-sheet").classList.add("open");
+    $("anki-sheet").setAttribute("aria-hidden", "false");
+    $("anki-backdrop").classList.add("open");
+    ankiMessage(S.lookingUp);
+    $("anki-save").disabled = true;
+    $("anki-own").hidden = true;
+    $("anki-chosen").hidden = true;
+    const res = await getJSON("/api/card").catch(() => null);
+    const info = res && res.status === 200 && res.data && res.data.ok ? res.data : null;
+    if (!info || (info.error && !info.templates.length && !info.note_types)) {
+      ankiMessage((info && info.error) || (res && res.data && res.data.error) || S.ankiLoadFailed);
+      return;
+    }
+    state.cardSetup = info;
+    const select = $("anki-template");
+    const own = document.createElement("option");
+    own.value = info.own;
+    own.textContent = S.ownTemplate;
+    const others = info.templates.filter((t) => t.id !== info.own).map((t) => {
+      const o = document.createElement("option");
+      o.value = t.id;
+      o.textContent = t.name ? `${t.name} (${t.id})` : t.id;
+      return o;
+    });
+    select.replaceChildren(own, ...others);
+    select.value = info.mining.template && [...select.options].some((o) => o.value === info.mining.template) ? info.mining.template : info.own;
+    const locked = info.overrides || [];
+    select.disabled = locked.includes("template");
+    ankiMessage(locked.length ? S.ankiOverride(locked.join(", "), info.override_file) : "");
+    renderTemplateChoice();
+  }
+
+  // The portal's own template is edited here, a template string per field of the note type, as the
+  // portal always set its cards up; any other is JuraCore's, shown as it is.
+  function renderTemplateChoice() {
+    const info = state.cardSetup;
+    const id = $("anki-template").value;
+    const template = info.templates.find((t) => t.id === id) || null;
+    const own = id === info.own;
+    $("anki-own").hidden = !own;
+    $("anki-chosen").hidden = own;
+    $("anki-save").disabled = false;
+    if (!own) {
+      if (template) {
+        $("anki-chosen-summary").textContent = S.templateSummary(template);
+        $("anki-chosen-fields").textContent = S.templateFields(Object.values(template.fields || {}).join(", "));
+      }
+      return;
+    }
+    const locked = info.overrides || [];
+    if (!info.note_types) {
+      // Without JuraCore's note types there is nothing to pick a field from.
+      ankiMessage(info.error || S.noNoteTypes);
+      $("anki-own").hidden = true;
+      $("anki-save").disabled = true;
+      return;
+    }
+    const decks = info.decks || [];
+    const deck = (template && template.deck) || decks.find((d) => d !== "Default") || decks[0] || "";
+    fillSelect($("anki-deck"), decks.includes(deck) || !deck ? decks : [deck, ...decks], deck);
+    const names = info.note_types.map((n) => n.name);
+    const noteType = template && names.includes(template.note_type) ? template.note_type : names[0];
+    fillSelect($("anki-note-type"), names, noteType);
+    $("anki-tags").value = ((template && template.tags) || info.tags).join(" ");
+    $("anki-scope").value = (template && template.duplicate_scope) || "deck";
+    $("anki-fields").dataset.locked = locked.includes("layout") ? "1" : "";
+    renderFieldRows(noteType, template && template.note_type === noteType ? info.mining.layout : null);
   }
 
   function fillSelect(select, values, chosen) {
@@ -2902,59 +3042,23 @@
     }));
   }
 
-  async function openAnkiSetup() {
-    bindAnkiSetup();
-    closeSettings();
-    if (state.sheet.open) closeSheet(false);
-    $("anki-sheet").classList.add("open");
-    $("anki-sheet").setAttribute("aria-hidden", "false");
-    $("anki-backdrop").classList.add("open");
-    ankiMessage(S.lookingUp);
-    $("anki-save").disabled = true;
-    $("anki-fields").replaceChildren();
-    const [cardRes, optRes] = await Promise.all([getJSON("/api/card"), getJSON("/api/anki/options")]).catch(() => [null, null]);
-    if (!optRes || optRes.status !== 200 || !optRes.data || !cardRes || !cardRes.data) {
-      ankiMessage(S.ankiLoadFailed);
-      return;
-    }
-    const info = cardRes.data;
-    const card = info.card || info.saved || {};
-    state.cardSetup = info;
-    if (!optRes.data.decks.length) {
-      ankiMessage(S.ankiNoDecks);
-      return;
-    }
-    const preferDeck = card.deck && optRes.data.decks.includes(card.deck) ? card.deck : optRes.data.decks.find((d) => d !== "Default") || optRes.data.decks[0];
-    fillSelect($("anki-deck"), optRes.data.decks, preferDeck);
-    const preferModel = card.note_model && optRes.data.models.includes(card.note_model) ? card.note_model : optRes.data.models[0];
-    fillSelect($("anki-model"), optRes.data.models, preferModel);
-    const locked = info.overrides || [];
-    $("anki-deck").disabled = locked.includes("deck");
-    $("anki-model").disabled = locked.includes("note_model");
-    ankiMessage(locked.length ? S.ankiOverride(locked.join(", "), info.override_file) : "");
-    await renderFieldRows(preferModel, card.note_model === preferModel ? card.fields : null);
-  }
-
   // One select per field: empty, the portal's own sources, Yomitan's markers, or a custom template.
-  async function renderFieldRows(model, existing) {
+  // A field holding a role's marker is that role of JuraCore's template; the rest are rendered by
+  // the portal through the Yomitan API at each mine.
+  function renderFieldRows(noteType, existing) {
+    const info = state.cardSetup;
+    const type = info.note_types.find((n) => n.name === noteType);
     const box = $("anki-fields");
+    const locked = box.dataset.locked === "1";
     box.replaceChildren();
-    $("anki-save").disabled = true;
-    const res = await getJSON(`/api/anki/fields?model=${encodeURIComponent(model)}`).catch(() => null);
-    if (!res || res.status !== 200 || !res.data) {
-      ankiMessage(S.ankiLoadFailed);
-      return;
-    }
-    const info = state.cardSetup || {};
-    const locked = (info.overrides || []).includes("fields");
-    for (const name of res.data.fields) {
-      const value = existing && name in existing ? existing[name] : res.data.guess[name] || "";
+    if (!type) return;
+    for (const name of type.fields) {
+      const value = existing && name in existing ? existing[name] : type.guess[name] || "";
       const label = document.createElement("label");
       label.className = "row-item";
       const fieldName = document.createElement("span");
       fieldName.className = "field-name";
       fieldName.textContent = name;
-      label.append(fieldName);
       const select = document.createElement("select");
       select.className = "select";
       select.dataset.field = name;
@@ -2982,24 +3086,33 @@
         if (typed && ![...select.options].some((o) => o.value === typed)) select.insertBefore(option(typed, typed), select.lastChild);
         select.value = typed;
       });
-      label.append(select);
+      label.append(fieldName, select);
       box.append(label);
     }
-    $("anki-save").disabled = false;
   }
 
   async function saveAnkiSetup() {
-    const fields = {};
-    for (const select of $("anki-fields").querySelectorAll("select")) fields[select.dataset.field] = select.value === "\u0000custom" ? "" : select.value;
+    const info = state.cardSetup;
+    const template = $("anki-template").value;
+    const body = { template };
+    if (template === info.own) {
+      const layout = {};
+      for (const select of $("anki-fields").querySelectorAll("select")) layout[select.dataset.field] = select.value === "\u0000custom" ? "" : select.value;
+      Object.assign(body, { deck: $("anki-deck").value, note_type: $("anki-note-type").value, layout,
+        tags: $("anki-tags").value.split(/\s+/).filter(Boolean), duplicate_scope: $("anki-scope").value });
+    }
     $("anki-save").disabled = true;
-    const res = await api("/api/card", { deck: $("anki-deck").value, note_model: $("anki-model").value, fields }).catch(() => null);
+    const res = await api("/api/card", body).catch(() => null);
     $("anki-save").disabled = false;
     if (!res || res.status !== 200 || !res.data || !res.data.ok) {
-      ankiMessage((res && res.data && res.data.error) || S.ankiLoadFailed);
+      // JuraCore checked the template against Anki: its answer names the deck or field it lacks,
+      // above the form, where the sheet scrolls back to.
+      ankiMessage((res && res.data && res.data.error) || S.ankiLoadFailed, true);
+      $("anki-sheet").querySelector(".sheet-scroll").scrollTop = 0;
       return;
     }
-    const card = res.data.card;
-    state.info = { ...(state.info || {}), card: card ? { deck: card.deck, note_model: card.note_model } : null };
+    const saved = res.data.templates.find((t) => t.id === res.data.mining.template) || null;
+    state.info = { ...(state.info || {}), card: { template: res.data.mining.template, deck: saved && saved.deck, note_type: saved && saved.note_type } };
     state.inDeck.clear();
     toast(S.ankiSaved);
     closeAnkiSetup();
@@ -3016,17 +3129,17 @@
 
   function renderAnkiRow() {
     const card = state.info && state.info.card;
-    $("set-anki-text").textContent = card ? `${card.deck} · ${card.note_model}` : S.setupAnki;
+    $("set-anki-text").textContent = !card ? S.setupAnki : card.deck ? S.templateSummary(card) : card.template;
   }
 
-  // ---- Settings > Anki: the server's Anki sync after mining, read-only (its --anki-sync sets it)
+  // ---- Settings > Anki: JuraCore's Anki sync after mining, read-only (JuraCore's settings decide it)
 
   async function renderAnkiSync() {
     let sync = null;
     try {
       const res = await getJSON("/api/health");
-      const server = res.status === 200 && res.data.services ? res.data.services.shisuko : null;
-      sync = server && server.ok ? server.anki_sync : null;
+      const anki = res.status === 200 && res.data.services ? res.data.services.anki : null;
+      sync = anki ? anki.sync : null;
     } catch {
       sync = null;
     }

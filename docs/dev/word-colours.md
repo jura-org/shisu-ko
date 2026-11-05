@@ -639,13 +639,14 @@ Tests: `addon/tests/popup.test.js`.
 ### The portal (`portal/static/app.js`, `lib.js`)
 
 Settings > Word colours (`wordColours`, off by default like `cardStatus`). On, the page's
-`/api/sync` carries `deck: {since}`; `portal.py` asks the server for the card setup's deck (none:
-the server's automatic deck) with the note's first field as the word, so it shares the
-extension's index when the deck is the same, and passes the answer's `deck` back. The page keeps
+`/api/sync` carries `deck: {since}`; `portal.py` asks JuraCore (`GET /v1/deck`) for the card
+template's deck and word field (none: JuraCore's automatic deck and the note's usual fields), so it
+shares the extension's index when the deck is the same, and passes the answer's `deck` back
+unless JuraCore says `unchanged`. The page keeps
 the rows with `L.applyDeck()` and `L.deckEntries()` (the background's rules), builds the index
 with words.js's `buildIndex(entries, [])` (`portal.py` serves `addon/words.js` itself as
 `/words.js`, never a copy) and marks each line with `markWords()` without options;
 `L.statusAt()` and `L.markedSegs()` cut Yomitan's tokens where the status changes (a ruby piece
 stays whole). A status is a 2 px underline in the system colours (`.cue .wc[data-status]` in
 `app.css`), so the word sweep keeps the text's own light. Tests: `portal/tests/lib.test.js`,
-`test_portal.py`.
+`test_portal.py`, `test_juracore.py`.

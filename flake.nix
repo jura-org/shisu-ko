@@ -48,8 +48,8 @@
           '';
         };
 
-        # The phone portal: yt-dlp for the video, PyAV for the card's picture; no Whisper.
-        portalPython = pkgs.python3.withPackages (ps: with ps; [ yt-dlp av pytest ]);
+        # The phone portal: yt-dlp for the video; JuraCore makes the card's picture and audio.
+        portalPython = pkgs.python3.withPackages (ps: with ps; [ yt-dlp pytest ]);
         portal = pkgs.writeShellApplication {
           name = "shisu-ko-portal";
           runtimeInputs = runtimeTools;

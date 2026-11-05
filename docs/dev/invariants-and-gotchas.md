@@ -55,9 +55,11 @@ AGENTS.md states each rule in a line or two; this is the full text of each, with
   `added:2`, not `added:1`: Anki's day boundary empties `added:1`, and a note made seconds before
   it would leave the query before the next look found it. Its first answer is the baseline, never
   synced for. `addon/tests/settings.test.js` holds that `addon/` names no `sync` action, no
-  `alarms` and no `ankiAutoSync`; `portal/tests/test_portal.py` that the portal names no `sync`.
-  A stored `ankiAutoSync` (0.20.0, 0.21.0) is inert, and a leftover `auto_sync` in `portal.json`
-  is accepted with one warning (`RETIRED_KEYS`), where any other unknown key stops the portal.
+  `alarms` and no `ankiAutoSync`; `portal/tests/test_juracore.py` that the portal names no
+  AnkiConnect action at all (it is a JuraCore client, and JuraCore syncs). A stored
+  `ankiAutoSync` (0.20.0, 0.21.0) is inert, and a leftover `auto_sync` in `portal.json` is one of
+  the retired keys accepted with one warning (`RETIRED_KEYS`), where any other unknown key stops
+  the portal.
 - The server attaches; the extension never writes to Anki. `Miner` in `server.py` fills a new
   Yomitan note's empty picture and audio fields and never overwrites a filled one but the
   sentence: `grow_sentence()` replaces a fragment of the matched cue (Yomitan cuts at 。！？) with
