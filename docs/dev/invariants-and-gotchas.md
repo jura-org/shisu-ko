@@ -355,6 +355,11 @@ AGENTS.md states each rule in a line or two; this is the full text of each, with
   then takes the request as a local program's and asks no `requestPermission`, which only browser
   origins need (the server's `anki_connect()`). Find the newest card with `findNotes("added:1")`.
 - `data_collection_permissions` in the manifest requires `strict_min_version` 140 or later.
+- Firefox's default policy for an MV3 extension's pages carries `upgrade-insecure-requests`, and
+  Firefox applies it to a WebSocket even on loopback (`fetch()` to loopback is exempt): the
+  background's `ws://127.0.0.1` became `wss://` and closed with 1015. The manifest states
+  `content_security_policy.extension_pages` as `script-src 'self'` alone; the Chrome build drops
+  the key and keeps Chrome's default (`settings.test.js`, `build.test.mjs`).
 - GitHub allows sixty unauthenticated API requests an hour per address, shared with everything
   else on the connection: hence the server's one check a day, cached in
   `~/.shisu-ko/update-check.json` so restarts ask nothing, and a backoff after a failure (15 min,

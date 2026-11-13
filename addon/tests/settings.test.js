@@ -172,6 +172,18 @@ test("no request leaves the machine: one fetch, to JuraCore's loopback address, 
   assert.match(background, /const CORE_URL_RE = \/\^http:\\\/\\\/\(127\\\.0\\\.0\\\.1\|localhost\)\(:\\d\{1,5\}\)\?\$\/i;/, "the address is held to loopback");
 });
 
+// Firefox's default policy for an MV3 extension's pages is "script-src 'self';
+// upgrade-insecure-requests;", and Firefox applies the upgrade to a WebSocket even on loopback:
+// the background's ws://127.0.0.1 became wss://, JuraCore answered the TLS hello in plain HTTP and
+// the socket closed with 1015, so no mining.outcome ever reached a tab. fetch() to loopback is
+// exempt, which is why everything else worked. The extension loads nothing remote to upgrade.
+test("the extension pages' policy is script-src 'self' alone, without upgrade-insecure-requests", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(ADDON, "manifest.json"), "utf8"));
+  const csp = manifest.content_security_policy;
+  assert.ok(csp && typeof csp.extension_pages === "string", "the manifest states the policy, or Firefox's default applies");
+  assert.equal(csp.extension_pages, "script-src 'self'");
+});
+
 // The Anki sync after mining is JuraCore's job: the extension
 // never asks AnkiConnect for `sync`, needs no alarm, and has no setting for it. 0.20.0 and 0.21.0
 // stored `ankiAutoSync`; nothing reads it now, so a stored value is inert. The permissions

@@ -48,6 +48,9 @@ test("build emits Firefox and Chrome packages from the same version", () => {
   assert.equal(chrome.background.service_worker, "service-worker.js");
   assert.equal(chrome.minimum_chrome_version, "120");
   assert.equal(chrome.browser_specific_settings, undefined);
+  // Firefox states its pages' policy to drop upgrade-insecure-requests; Chrome keeps its default.
+  assert.equal(firefox.content_security_policy.extension_pages, "script-src 'self'");
+  assert.equal(chrome.content_security_policy, undefined);
   // Chrome refuses more than four suggested shortcuts; Firefox takes every one the source names.
   const keyed = (manifest) => Object.entries(manifest.commands).filter(([, cmd]) => cmd.suggested_key).map(([name]) => name);
   assert.deepEqual(Object.keys(chrome.commands), Object.keys(firefox.commands), "every command is there");

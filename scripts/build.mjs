@@ -71,6 +71,9 @@ function zipStore(files) {
 function chromeManifest(source) {
   const manifest = structuredClone(source);
   delete manifest.browser_specific_settings;
+  // Firefox's policy exists only to drop upgrade-insecure-requests from Firefox's default; Chrome's
+  // default never had it, so Chrome keeps its own and the store's package stays as published.
+  delete manifest.content_security_policy;
   manifest.minimum_chrome_version = "120";
   manifest.background = { service_worker: "service-worker.js" };
   for (const icons of [manifest.icons, manifest.action?.default_icon]) {
