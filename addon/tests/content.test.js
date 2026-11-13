@@ -2523,6 +2523,9 @@ test("statusText still says what upstream said about the work in progress", () =
   assert.deepEqual(says(api, { status: "error", error: null }), { text: "Shisu-ko: error", isError: true });
   // An error is shown with progress messages off; ordinary chatter is not.
   assert.equal(says(api, { showStatus: false, status: "error", error: "boom" }).text, "Shisu-ko: boom");
+  // Which local program answers is not known until the first sync does: JuraCore, or the old
+  // server for a viewer who has not moved. The line names neither.
+  assert.equal(says(api, { status: "connecting" }).text, "Connecting…");
   assert.equal(says(api, { showStatus: false, status: "connecting" }).text, null);
   assert.equal(says(api, { enabled: false, status: "connecting" }).text, null);
   assert.equal(says(api, { videoId: null, status: "connecting" }).text, null);

@@ -1696,7 +1696,7 @@
       } else {
         switch (view.status) {
           case "connecting":
-            text = "Connecting to JuraCore…";
+            text = "Connecting…"; // JuraCore or the old server: unknown until a sync answers
             break;
           case "pending":
           case "downloading":
