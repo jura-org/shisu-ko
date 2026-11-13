@@ -785,15 +785,9 @@ test("a lapsed registration is sent again", async () => {
   const core = fakeCore();
   const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) });
   await bg.dispatch(SYNC({ anki: ANKI }), 1);
-  for (const s of core.sessions.values()) s.anki = null; // JuraCore let it lapse
-  const realFetch = core.fetch;
-  bg.sandbox.fetch = async (url, init) => {
-    const res = await realFetch(url, init);
-    if (!url.endsWith("/sync")) return res;
-    const body = JSON.parse(await res.text());
-    body.enrichment = { active: false, expires_in: 0 };
-    return { ...res, text: async () => JSON.stringify(body) };
-  };
+  // JuraCore lets it lapse, and its sync answer then carries no `enrichment` at all: the field
+  // exists only while a registration does (api-v1.md), never as {active: false}.
+  for (const s of core.sessions.values()) s.anki = null;
   await bg.dispatch(SYNC({ anki: ANKI, cursor: "c_1" }), 1);
   assert.equal(core.calls.filter((c) => c.path.endsWith("/anki") && c.method === "PUT").length, 2);
 });

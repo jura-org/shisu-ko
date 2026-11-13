@@ -931,7 +931,11 @@ async function syncTab(tabId, body) {
   }
   if (!res.ok) return syncError(res, false);
   const data = res.data && typeof res.data === "object" ? res.data : {};
-  if (data.enrichment && data.enrichment.active === false) session.anki = null; // lapsed: register again
+  // A registration JuraCore accepted and then let lapse leaves no `enrichment` in the answer at
+  // all: the field exists only while a registration does. It is then sent again. A refused one
+  // (ankiError) never existed there and waits for the settings to change.
+  const lapsed = session.anki && !session.ankiError && !(data.enrichment && data.enrichment.active);
+  if (lapsed) session.anki = null;
   const ankiError = await registerEnrichment(session, body.anki, g);
   return { ok: true, data, opened, ankiError, noEngine: !capable(g.info, "transcription") };
 }
