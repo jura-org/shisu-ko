@@ -35,7 +35,13 @@ sends each card's word, state and pitch accent back with the cues. The text stay
 inside inline spans that carry only two data attributes.
 
 Nothing is sent to us or to any third party. The extension only ever contacts youtube.com (as a
-content script) and the local server; it makes no remote request at all. The update check is
+content script) and the local server; it makes no remote request at all. Its one WebSocket is
+JuraCore's event stream on loopback (ws://127.0.0.1:8780/v1/events, at the address the popup
+holds to 127.0.0.1 or localhost), read only for the toast that says a mined card got its audio
+and picture. The manifest states content_security_policy.extension_pages as script-src 'self'
+alone: Firefox's default for MV3 pages adds upgrade-insecure-requests, and Firefox applies that
+to a WebSocket even on loopback, so the socket was dialled as wss:// and closed at once. The
+extension loads nothing remote, so the upgrade protected nothing. The update check is
 the server's (one anonymous GET of GitHub's public API a day, see PERMISSIONS), reported to the
 extension in /health. It contains no remote code, no
 minified or generated code, no third-party libraries and no build step: the uploaded zip is the
