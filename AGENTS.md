@@ -144,7 +144,8 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
 - The add-on never installs itself: no `update_url`, no `.xpi` download or install
   (`addon/tests/settings.test.js`); its updates come from addons.mozilla.org. The extension makes
   no remote request: its `fetch()` calls go to JuraCore (`coreRequest()`) and, in the bridge, to the
-  old server (`legacyRequest()`, `legacyClip()`), both on loopback; the only remote addresses in the
+  old server (`legacyRequest()`, `legacyClip()`), both on loopback, and its one WebSocket is
+  JuraCore's event stream at `coreBase()` (`keepEvents()`); the only remote addresses in the
   code are the release page and the migration page, links opened on a click (`settings.test.js`,
   and `scripts/browser-smoke.mjs`'s request log). It checks for no update of JuraCore, which Nix or
   the viewer updates. The old server's daily anonymous `GET` of GitHub's `releases/latest`

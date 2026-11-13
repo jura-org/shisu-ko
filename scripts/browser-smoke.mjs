@@ -127,7 +127,7 @@ const api = await listen(async (req, res) => {
   if (path === "/v1/info") {
     infoCount++;
     return json(res, { service: "juracore", version: "0.0.0-smoke", contract: "1.0",
-      capabilities: ["clients", "sessions", "transcription", "deck", "anki.enrichment", "mining.attach", "media.clip", "media.frame", "models"],
+      capabilities: ["clients", "sessions", "transcription", "events", "deck", "anki.enrichment", "mining.attach", "media.clip", "media.frame", "models"],
       source_kinds: ["youtube", "file", "upload"], view_kinds: ["cues", "words"], needs: ["around", "spans", "all"], actions: ["anki.mine"] });
   }
   if (path === "/v1/clients/request" && req.method === "POST") {
@@ -287,6 +287,37 @@ const api = await listen(async (req, res) => {
     return res.end(mediaBytes);
   }
   return json(res, { error: { code: "not_found", message: "no such route" } }, 404);
+});
+// The fixture JuraCore's event stream (WS /v1/events): the handshake with the token in the
+// subprotocol list, then text frames this side sends. What the client sends (pongs, its close) is
+// not read.
+const events = { sockets: [], refused: 0 };
+function sendFrame(socket, message) {
+  const payload = Buffer.from(JSON.stringify(message));
+  const head = payload.length < 126 ? Buffer.from([0x81, payload.length]) : Buffer.from([0x81, 126, payload.length >> 8, payload.length & 255]);
+  socket.write(Buffer.concat([head, payload]));
+}
+api.server.on("upgrade", (req, socket) => {
+  socket.on("error", () => {});
+  const protocols = String(req.headers["sec-websocket-protocol"] || "").split(",").map((p) => p.trim());
+  const token = (protocols.find((p) => p.startsWith("juracore.token.")) || "").slice("juracore.token.".length);
+  if (new URL(req.url, "http://127.0.0.1").pathname !== "/v1/events" || !protocols.includes("juracore.v1") || !access.tokens.has(token)) {
+    events.refused++;
+    return socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
+  }
+  const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nSec-WebSocket-Protocol: juracore.v1\r\n\r\n`);
+  const entry = { socket, origin: req.headers.origin || null, protocols, seq: 0, closed: false };
+  socket.on("close", () => { entry.closed = true; });
+  // A client's close frame (opcode 8) ends the socket; nothing else it sends is read.
+  socket.on("data", (chunk) => {
+    if ((chunk[0] & 0x0f) === 8) {
+      entry.closed = true;
+      socket.end();
+    }
+  });
+  events.sockets.push(entry);
+  sendFrame(socket, { seq: entry.seq++, type: "hello", data: { grant: [...access.grants.keys()][0] || null, scopes: [], contract: "1.0" } });
 });
 const closedCore = await listen(() => {});
 await new Promise((resolveClose) => closedCore.server.close(resolveClose));
@@ -523,6 +554,18 @@ try {
   const registered = await poll(() => mining.registrations.find((r) => r.source === sourceOf(videoId)), Boolean, 5000);
   assert.deepEqual(registered.body, { auto: true, fields: { word: "", sentence: "", sentence_audio: "SentenceAudio", picture: "Picture" }, audio: { format: "mp3", pad_ms: 200 } });
 
+  // JuraCore attaches a Yomitan card by itself and says so on its event stream: the service
+  // worker holds one socket, with the token in the subprotocol list, and the outcome for this
+  // tab's session is this page's toast.
+  const stream = await poll(() => events.sockets.find((e) => !e.closed), Boolean, 10000);
+  assert.equal(stream.origin, `chrome-extension://${extensionId}`, "the socket carries the extension's origin");
+  assert.equal(stream.protocols[0], "juracore.v1");
+  assert.equal(events.refused, 0);
+  assert.equal(events.sockets.filter((e) => !e.closed).length, 1, "one socket, not one per sync");
+  const sessionId = [...sessions].find(([, s]) => s.source === sourceOf(videoId) && !s.closed)[0];
+  sendFrame(stream.socket, { seq: stream.seq++, type: "mining.outcome", session: sessionId, data: { note_id: 1, status: "attached", message: "Added SentenceAudio + Picture to the new Anki card" } });
+  await poll(() => page.locator(".shisuko-toast").textContent(), (value) => value === "Added SentenceAudio + Picture to the new Anki card", 5000);
+
   // The viewer's mine: a line's button is one JuraCore operation, attaching to the newest card
   // explicitly, with the line it was about. The fixture answers the first ask 202 pending; the
   // repeat carries the same operation id, and the done answer is the toast.
@@ -703,10 +746,11 @@ try {
   const local = /^(chrome-extension:|data:|blob:|http:\/\/127\.0\.0\.1:\d+\/|https:\/\/www\.youtube\.com\/watch\?v=)/;
   const remote = requests.filter((url) => !local.test(url));
   assert.deepEqual(remote, [], `the extension reached beyond this machine: ${remote.join(", ")}`);
-  console.log(`browser smoke passed (syncs=${syncCount}, requests=${requests.length}, remote=0, AnkiConnect calls=${anki.actions.length}, deck asks=${deck.asks.length}, mines=${mining.bodies.length}, ` +
+  console.log(`browser smoke passed (syncs=${syncCount}, event sockets=${events.sockets.length}, requests=${requests.length}, remote=0, AnkiConnect calls=${anki.actions.length}, deck asks=${deck.asks.length}, mines=${mining.bodies.length}, ` +
     `${[...syncSeen].map(([id, count]) => `${id}=${count}`).join(" ")})`);
 } finally {
   await context?.close();
+  for (const entry of events.sockets) entry.socket.destroy();
   await new Promise((resolveClose) => api.server.close(resolveClose));
   await new Promise((resolveClose) => legacyServer.server.close(resolveClose));
 }

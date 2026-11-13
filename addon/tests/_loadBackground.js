@@ -128,6 +128,8 @@ function loadBackground(overrides = {}) {
     fetch: overrides.fetch || (async () => {
       throw new Error("fetch() was not mocked for this test");
     }),
+    // JuraCore's event stream; absent unless a test supplies one, as in a browser without it.
+    ...(overrides.WebSocket ? { WebSocket: overrides.WebSocket } : {}),
     browser: {
       storage: {
         local: notifyingStorage(storage, listeners),
@@ -161,7 +163,7 @@ function loadBackground(overrides = {}) {
           opened.push(details.url);
           return { id: 99 };
         },
-        sendMessage: async () => {},
+        sendMessage: overrides.tabsSendMessage || (async () => {}),
         onRemoved: { addListener: (fn) => listeners.onTabRemoved.push(fn) },
         onActivated: { addListener: (fn) => listeners.onTabActivated.push(fn) },
       },

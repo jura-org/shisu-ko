@@ -792,6 +792,150 @@ test("a lapsed registration is sent again", async () => {
   assert.equal(core.calls.filter((c) => c.path.endsWith("/anki") && c.method === "PUT").length, 2);
 });
 
+// ------------------------------------------------------------------ JuraCore's events
+
+// A browser WebSocket the test drives: it opens, delivers and closes when the test says so.
+function fakeSockets() {
+  const sockets = [];
+  class FakeWebSocket {
+    constructor(url, protocols) {
+      this.url = url;
+      this.protocols = [].concat(protocols);
+      this.closed = false; // by the extension
+      sockets.push(this);
+    }
+    close() {
+      this.closed = true;
+    }
+    open() {
+      if (this.onopen) this.onopen({});
+    }
+    receive(message) {
+      if (this.onmessage) this.onmessage({ data: JSON.stringify(message) });
+    }
+    drop(code) {
+      if (this.onclose) this.onclose({ code });
+    }
+  }
+  return { FakeWebSocket, sockets };
+}
+
+// Long enough for the background's own work (a proof's fetch and WebCrypto) to finish.
+const quiet = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+// The timers the background sets, run only when the test says so.
+function heldTimers() {
+  const timers = [];
+  return { timers, setTimeout: (fn, ms) => timers.push({ fn, ms }), runAll: () => timers.splice(0).forEach((t) => t.fn()) };
+}
+
+const outcome = (session, status, message) => ({ seq: 1, type: "mining.outcome", session, data: { note_id: 1794493810178, status, message } });
+
+test("JuraCore's automatic enrichment reaches the tab whose session it was, and no other", async () => {
+  const core = fakeCore();
+  const { FakeWebSocket, sockets } = fakeSockets();
+  const sent = [];
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core), WebSocket: FakeWebSocket, tabsSendMessage: async (tab, msg) => sent.push([tab, plain(msg)]) });
+  await bg.dispatch(SYNC({ anki: ANKI }), 2);
+  await quiet();
+  assert.equal(sockets.length, 1);
+  // The token rides in the subprotocol list (api-v1.md, "Events"), to the proven loopback daemon.
+  assert.equal(sockets[0].url, "ws://127.0.0.1:8780/v1/events");
+  assert.deepEqual(sockets[0].protocols, ["juracore.v1", `juracore.token.${TOKEN}`]);
+  // Every later sync keeps the one socket, a lapsed registration's renewal included: anything
+  // that asks after the socket while the renewal is out (another tab's closed session) finds it
+  // still wanted.
+  for (const s of core.sessions.values()) s.anki = null;
+  const fetch = bg.sandbox.fetch;
+  bg.sandbox.fetch = async (url, init) => {
+    if (init.method === "PUT" && url.endsWith("/anki")) await bg.sandbox.keepEvents();
+    return fetch(url, init);
+  };
+  await bg.dispatch(SYNC({ anki: ANKI, cursor: "c_1" }), 2);
+  await quiet();
+  assert.equal(core.calls.filter((c) => c.path.endsWith("/anki") && c.method === "PUT").length, 2);
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].closed, false);
+  const socket = sockets[0];
+  socket.open();
+  socket.receive({ seq: 0, type: "hello", data: { grant: GRANT, scopes: ALL_SCOPES, contract: "1.0" } });
+  const session = bg.sandbox.tabSessions.get(2).id;
+  socket.receive(outcome(session, "attached", "Added SentenceAudio + Picture to the new Anki card"));
+  socket.receive(outcome(session, "error", "AnkiConnect did not answer"));
+  // Another grant's session, or one this background no longer holds: nobody hears it.
+  socket.receive(outcome(`s_${"f".repeat(32)}`, "attached", "Added Picture to the new Anki card"));
+  // The viewer's own mine: an operation record with no session, which the mine's own answer
+  // already toasts.
+  socket.receive({ seq: 4, type: "mining.outcome", data: { operation_id: "op_1234567890abcdef", state: "done", outcome: "attached" } });
+  socket.receive({ seq: 5, type: "session.changed", session, view: "subs", cursor: "c_2", data: {} });
+  socket.onmessage({ data: "not json" });
+  await quiet();
+  assert.deepEqual(sent, [
+    [2, { type: "enriched", status: "attached", message: "Added SentenceAudio + Picture to the new Anki card" }],
+    [2, { type: "enriched", status: "error", message: "AnkiConnect did not answer" }],
+  ]);
+});
+
+test("the events socket comes back after a drop, never after JuraCore closes it for the grant, and goes with the switch", async () => {
+  const core = fakeCore();
+  const { FakeWebSocket, sockets } = fakeSockets();
+  const clock = heldTimers();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core), WebSocket: FakeWebSocket, setTimeout: clock.setTimeout });
+  await bg.dispatch(SYNC({ anki: ANKI }), 1);
+  await quiet();
+  assert.equal(sockets.length, 1);
+  // A drop (a daemon restart): another socket after a wait, to a server that proves itself again.
+  const proofs = () => core.calls.filter((c) => c.path.startsWith("/v1/proof")).length;
+  const before = proofs();
+  sockets[0].open();
+  sockets[0].drop(1006);
+  await quiet();
+  assert.equal(sockets.length, 1, "not at once");
+  clock.runAll();
+  await quiet();
+  assert.equal(sockets.length, 2);
+  assert.equal(proofs(), before + 1, "the token goes only to a server that proved itself after the drop");
+  // 4401: the grant was revoked or expired. That token never opens a socket again.
+  sockets[1].open();
+  sockets[1].drop(4401);
+  clock.runAll();
+  await quiet();
+  await bg.dispatch(SYNC({ anki: ANKI, cursor: "c_1" }), 1);
+  clock.runAll();
+  await quiet();
+  assert.equal(sockets.length, 2);
+
+  // The master switch off closes the session, and with the last registration the socket.
+  const other = fakeCore();
+  const second = fakeSockets();
+  const bg2 = loadBackground({ fetch: other.fetch, storage: authorized(other), WebSocket: second.FakeWebSocket, setTimeout: clock.setTimeout });
+  await bg2.dispatch(SYNC({ anki: ANKI }), 1);
+  await quiet();
+  assert.equal(second.sockets.length, 1);
+  second.sockets[0].open();
+  await bg2.dispatch({ type: "saveSettings", settings: { enabled: false } });
+  await quiet();
+  assert.equal(second.sockets[0].closed, true);
+  second.sockets[0].drop(1000); // the close the extension asked for brings no new socket
+  clock.runAll();
+  await quiet();
+  assert.equal(second.sockets.length, 1);
+});
+
+test("a browser or a JuraCore without the event stream syncs as before", async () => {
+  const core = fakeCore();
+  const bg = loadBackground({ fetch: core.fetch, storage: authorized(core) }); // no WebSocket
+  const res = await bg.dispatch(SYNC({ anki: ANKI }), 1);
+  assert.equal(res.ok, true);
+  const other = fakeCore();
+  other.info.capabilities = other.info.capabilities.filter((c) => c !== "events");
+  const { FakeWebSocket, sockets } = fakeSockets();
+  const bg2 = loadBackground({ fetch: other.fetch, storage: authorized(other), WebSocket: FakeWebSocket });
+  assert.equal((await bg2.dispatch(SYNC({ anki: ANKI }), 1)).ok, true);
+  await quiet();
+  assert.equal(sockets.length, 0);
+});
+
 test("enrichmentBody keeps the contract's keys alone and clears a field name JuraCore would refuse", () => {
   const { sandbox } = loadBackground();
   assert.equal(sandbox.enrichmentBody(null), null);

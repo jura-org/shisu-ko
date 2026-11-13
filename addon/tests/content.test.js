@@ -717,6 +717,29 @@ test("a registration JuraCore refused is toasted once, and again only when the r
   assert.deepEqual(toasts, ["JuraCore refused the Anki settings: fields.picture: not a field name", "JuraCore refused the Anki settings: fields.picture: not a field name"]);
 });
 
+// JuraCore's automatic attach, which its event stream reports and the background hands on:
+// the toast the old server's sync gave, and an error toast for an attach that failed.
+test("JuraCore's automatic enrichment is toasted on the page, and nothing is while the switch is off", async () => {
+  const { api, sandbox, onCommand } = loadContent();
+  await settled();
+  api.state.toastEl = sandbox.document.createElement("div");
+  onCommand({ type: "enriched", status: "attached", message: "Added SentenceAudio + Picture to the new Anki card" });
+  assert.equal(api.state.toastEl.textContent, "Added SentenceAudio + Picture to the new Anki card");
+  assert.equal(api.state.toastEl.className, "shisuko-toast shisuko-toast-ok");
+  onCommand({ type: "enriched", status: "error", message: "AnkiConnect did not answer" });
+  assert.equal(api.state.toastEl.textContent, "Could not add the line to the new Anki card: AnkiConnect did not answer");
+  assert.equal(api.state.toastEl.className, "shisuko-toast shisuko-toast-error");
+  onCommand({ type: "enriched", status: "filled", message: "The new card already has its picture and audio; nothing changed" });
+  assert.equal(api.state.toastEl.textContent, "The new card already has its picture and audio; nothing changed");
+  assert.equal(api.state.toastEl.className, "shisuko-toast shisuko-toast-warn");
+  api.state.toastEl.textContent = "";
+  onCommand({ type: "enriched", status: "attached", message: 42 }); // not JuraCore's words
+  assert.equal(api.state.toastEl.textContent, "");
+  api.state.settings.enabled = false;
+  onCommand({ type: "enriched", status: "attached", message: "Added Picture to the new Anki card" });
+  assert.equal(api.state.toastEl.textContent, "");
+});
+
 test("a JuraCore without a transcription engine is said on the status line, even with progress messages off", async () => {
   const { api } = await syncWith({ ok: true, data: v1(), noEngine: true }, "");
   const el = statusElement();

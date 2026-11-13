@@ -506,6 +506,7 @@ async function pollAccess(access) {
 // asks for a new one. The sessions it opened are gone with it.
 async function forgetToken() {
   for (const id of tabSessions.keys()) tabSessions.delete(id);
+  closeEvents();
   await saveSessions();
   await saveAccess({ state: "none" });
 }
@@ -828,6 +829,7 @@ async function closeTabSession(tabId) {
   if (!session) return;
   tabSessions.delete(tabId);
   await saveSessions();
+  keepEvents();
   // Its enrichment registration ends with it (api-v1.md). A session JuraCore already closed
   // answers 404, which changes nothing.
   await authedRequest("DELETE", `/v1/sessions/${session.id}`);
@@ -937,6 +939,7 @@ async function syncTab(tabId, body) {
   const lapsed = session.anki && !session.ankiError && !(data.enrichment && data.enrichment.active);
   if (lapsed) session.anki = null;
   const ankiError = await registerEnrichment(session, body.anki, g);
+  keepEvents();
   return { ok: true, data, opened, ankiError, noEngine: !capable(g.info, "transcription") };
 }
 
@@ -947,6 +950,97 @@ function syncError(res, opening) {
   // A model JuraCore will not open a session with is the popup's to fix, so it is told apart.
   if (opening && res.error.details && res.error.details.field === "model") out.modelError = res.error.message;
   return out;
+}
+
+// ------------------------------------------------------------------ JuraCore's events
+
+// JuraCore attaches a mined note's audio and picture by itself, and says so only on its event
+// stream (WS /v1/events, api-v1.md "Events"): `mining.outcome` with the session's id and
+// {note_id, status, message}. One socket, read for that alone, opened by a sync and kept while
+// this background holds a session. Not while it holds a registration: a lapsed one is cleared for
+// the length of its renewal, and the socket would close and open again around it. The viewer's
+// own mine is answered by its own request and comes on the stream as an operation record without
+// a session: never a second toast.
+const EVENTS_PROTOCOL = "juracore.v1";
+const EVENTS_REVOKED = 4401; // the grant was revoked or expired
+const EVENTS_RETRY_MS = [2000, 5000, 15000, 60000];
+let events = null; // {socket, token, base} while one is open or opening
+let eventsRetry = null; // the reconnect waiting, {timer}
+let eventsFailures = 0;
+let eventsRefused = null; // the token JuraCore closed a socket for with 4401: never sent again
+
+function closeEvents() {
+  if (eventsRetry) clearTimeout(eventsRetry.timer);
+  eventsRetry = null;
+  if (!events) return;
+  const { socket } = events;
+  events = null;
+  socket.onclose = socket.onmessage = socket.onopen = null;
+  try {
+    socket.close(1000);
+  } catch (err) {
+    /* already closed */
+  }
+}
+
+// Open the socket when one is wanted and none is, close it when none is wanted. Called after
+// every sync and every closed session; never rejects.
+async function keepEvents() {
+  try {
+    if (typeof WebSocket !== "function" || !(await getSettings()).enabled || !tabSessions.size) return closeEvents();
+    if (events || eventsRetry) return;
+    const access = await loadAccess();
+    if (!access.token || access.token === eventsRefused || !hasScope(access, "anki.write")) return;
+    const info = await coreInfo();
+    if (!info.ok || !capable(info.info, "events")) return;
+    // The token rides in the subprotocol list, so it goes, like every token, only to a server that
+    // proved itself.
+    const proof = await proveServer(access);
+    const base = coreBase(await getSettings());
+    if (!proof.ok || events || eventsRetry) return; // no await from here to `events = entry`
+    const socket = new WebSocket(base.replace(/^http:/, "ws:") + "/v1/events", [EVENTS_PROTOCOL, `juracore.token.${access.token}`]);
+    const entry = { socket, token: access.token, base };
+    events = entry;
+    socket.onmessage = (ev) => {
+      if (events === entry) takeEvent(ev.data);
+    };
+    socket.onclose = (ev) => {
+      if (events !== entry) return;
+      events = null;
+      if (ev && ev.code === EVENTS_REVOKED) {
+        eventsRefused = entry.token;
+        return;
+      }
+      // Whatever answers on the port next proves itself again before it sees the token.
+      if (proven && proven.base === entry.base) proven = null;
+      const wait = EVENTS_RETRY_MS[Math.min(eventsFailures++, EVENTS_RETRY_MS.length - 1)];
+      const retry = { timer: setTimeout(() => {
+        if (eventsRetry === retry) eventsRetry = null;
+        keepEvents();
+      }, wait) };
+      eventsRetry = retry;
+    };
+  } catch (err) {
+    console.debug("Shisu-ko: JuraCore's event stream:", err);
+  }
+}
+
+function takeEvent(raw) {
+  let msg;
+  try {
+    msg = JSON.parse(raw);
+  } catch (err) {
+    return;
+  }
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "hello") eventsFailures = 0; // a socket that got this far is a connection
+  if (msg.type !== "mining.outcome" || typeof msg.session !== "string") return;
+  const data = msg.data && typeof msg.data === "object" ? msg.data : {};
+  if (typeof data.status !== "string" || typeof data.message !== "string") return;
+  for (const [tabId, session] of tabSessions) {
+    if (session.id !== msg.session) continue;
+    browser.tabs.sendMessage(tabId, { type: "enriched", status: data.status.slice(0, 40), message: data.message.slice(0, 2000) }).catch(() => {});
+  }
 }
 
 // ------------------------------------------------------------------ mining

@@ -1324,8 +1324,8 @@
     state.offline = false;
     state.coreProblem = null;
     state.noEngine = !!result.noEngine;
-    // bridge: the old server's automatic attaches, which it reports in its sync (JuraCore's come
-    // with its event stream, which this script does not read yet).
+    // bridge: the old server's automatic attaches, which it reports in its sync. JuraCore's come
+    // on its event stream, which the background reads and hands on as "enriched" (enrichedToast()).
     for (const toast of Array.isArray(result.toasts) ? result.toasts : []) {
       if (toast && typeof toast.text === "string" && toast.text) showToast(toast.text, "ok");
     }
@@ -2636,6 +2636,16 @@
     }
   }
 
+  // JuraCore attached a note Yomitan made by itself (its `mining.outcome` for this tab's session,
+  // handed on by the background): what it did, in its own words.
+  function enrichedToast(msg) {
+    const text = errorText(msg.message);
+    if (!text) return;
+    if (msg.status === "attached") showToast(text, "ok");
+    else if (msg.status === "error") showToast("Could not add the line to the new Anki card: " + text, "error", 6000);
+    else showToast(text, "warn", 6000);
+  }
+
   // JuraCore's answer to the open mine. A final state ends it; pending, uncertain or a request that
   // timed out leave it open for the next pump, with the same operation id.
   function takeMine(m, res) {
@@ -2793,6 +2803,10 @@
   // ------------------------------------------------------------ keyboard commands
 
   browser.runtime.onMessage.addListener((msg) => {
+    if (msg && msg.type === "enriched") {
+      if (state.settings.enabled) enrichedToast(msg);
+      return undefined;
+    }
     if (!msg || msg.type !== "command") return undefined;
     // Off means nothing happens on a YouTube page; only the switch itself keeps working. The cues
     // outlive the switch (applySettings only hides the overlay), so a mine would still find one and

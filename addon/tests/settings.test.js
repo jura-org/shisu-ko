@@ -142,16 +142,18 @@ test("notifications is a required permission, and the manifest names no update_u
 });
 
 // The extension makes no request beyond the viewer's machine: its one fetch() call,
-// coreRequest()'s, goes to JuraCore's address, which coreBase() keeps on loopback, and no remote
-// address is in the code at all.
+// coreRequest()'s, goes to JuraCore's address, which coreBase() keeps on loopback, and so does its
+// one WebSocket, JuraCore's event stream; no remote address is in the code at all.
 test("no request leaves the machine: one fetch, to JuraCore's loopback address, and no remote address", () => {
   const files = fs.readdirSync(ADDON).filter((name) => /\.(js|html)$/.test(name));
   const fetches = [];
+  const sockets = [];
   const remote = [];
   for (const name of files) {
     const text = fs.readFileSync(path.join(ADDON, name), "utf8");
     for (const match of text.matchAll(/\bfetch\s*\(([^)]*)\)/g)) fetches.push(`${name}: ${match[1]}`);
-    for (const word of ["XMLHttpRequest", "sendBeacon", "WebSocket", "EventSource"]) {
+    for (const match of text.matchAll(/\bnew WebSocket\((.*?), \[/g)) sockets.push(`${name}: ${match[1]}`);
+    for (const word of ["XMLHttpRequest", "sendBeacon", "EventSource"]) {
       assert.ok(!text.includes(word), `${name} uses ${word}`);
     }
     for (const match of text.matchAll(/https?:\/\/[^\s"'`)]+/g)) {
@@ -160,6 +162,9 @@ test("no request leaves the machine: one fetch, to JuraCore's loopback address, 
   }
   // Bridge: the old server's requests and its clip, at an address held to loopback the same way.
   assert.deepEqual(fetches.sort(), ["background.js: coreBase(settings", "legacy-server.js: legacyBase(settings", "legacy-server.js: legacyBase(settings"]);
+  // The event stream: JuraCore's own address with the scheme swapped, nothing else.
+  assert.deepEqual(sockets, ['background.js: base.replace(/^http:/, "ws:") + "/v1/events"']);
+  assert.match(fs.readFileSync(path.join(ADDON, "background.js"), "utf8"), /const base = coreBase\(await getSettings\(\)\);\n.*\n    const socket = new WebSocket\(/, "the socket's base is coreBase()'s");
   // Links the viewer opens with a click, never fetched: the old server's release page and the
   // migration page the nag points at (both bridge).
   assert.deepEqual(remote.sort(), [
