@@ -25,8 +25,9 @@ talks to nothing but JuraCore or the Shisu-ko server on your machine.
 Shisu-ko now runs on [JuraCore](docs/juracore.md), a local program that does the transcribing,
 the mining and the deck reading the Shisu-ko server did. JuraCore ships for Linux first.
 
-- **Linux: move to JuraCore.** Install it, start it, open the popup and allow Shisu-ko when
-  JuraCore asks (`juracore clients approve <request id> --always`). The popup reads *Waiting for
+- **Linux: migration is being prepared.** No JuraCore release tarball is published yet.
+  Keep the old server until your installation path is available. Once installed, start JuraCore,
+  open the popup and allow Shisu-ko when JuraCore asks (`juracore clients approve <request id> --always`). The popup reads *Waiting for
   access*, then *JuraCore online*. [docs/juracore.md](docs/juracore.md) has the steps, how to
   reuse the models in `~/.shisu-ko/models`, and what resets.
 - **Windows and macOS: keep the Shisu-ko server** below until JuraCore's installers for them are
@@ -154,8 +155,9 @@ takes that back and mishears a homophone rather more often.
 From then on the toolbar popup can start it for you: while the server is offline, the status
 line in the popup's header shows a **Start server** button. (With JuraCore the button reads
 **Start JuraCore** and asks JuraCore's launcher, the `juracore` native host its installer
-registers; the old `shisuko` launcher below is no longer asked.) The first click asks the browser for
-permission, Firefox to "exchange messages with programs other than Firefox", Chrome to
+registers. It starts the user service when installed, else `juracore serve`. If that host is
+not registered, the button tries the old `shisuko` launcher below.) The first click asks the
+browser for permission, Firefox to "exchange messages with programs other than Firefox", Chrome to
 "communicate with cooperating native applications"; allow it, and the button launches
 `server\run.cmd` in a window of its own (Windows) or `server/run.sh` in the background with its
 output in `~/.shisu-ko/server.log` (Linux/macOS), then waits for the server to answer.

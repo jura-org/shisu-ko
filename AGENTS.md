@@ -156,8 +156,10 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   by the viewer loading a newer one; this has no counterpart in `docs/amo/`, which is the AMO
   listing's text.
 - The Start button asks the native host `juracore` (`NATIVE_HOST` in `background.js`), which
-  JuraCore's installer registers and which launches the installed JuraCore with fixed arguments; it
-  is not built yet, so that half is unverified. Its rules below carry over to it unchanged. When
+  JuraCore's Linux installer or Nix setup registers and which launches the installed JuraCore
+  with fixed arguments (the user service when installed, else `juracore serve`). The Linux
+  tarball is prepared but not published; Windows and macOS installers remain unbuilt. See
+  JuraCore's `docs/install.md` for registration. Its rules below carry over unchanged. When
   the browser says `juracore` is not registered, the bridge asks the old native host
   (`server/native_host.py`, name `shisuko`, `LEGACY_NATIVE_HOST`). It answers only `status` and `start`. It
   never takes a path, program or argument from a message; it runs only the checkout's own
