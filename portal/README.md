@@ -1,6 +1,6 @@
 # Shisu-ko phone portal
 
-A phone-sized web page, served by the computer that runs the Shisu-ko server: a YouTube video with
+A phone-sized web page, served by the computer that runs JuraCore or the Shisu-ko server: a YouTube video with
 Shisu-ko's subtitles, word lookups through Yomitan, and one-tap mining into Anki.
 
 <p>
@@ -12,11 +12,12 @@ Shisu-ko's subtitles, word lookups through Yomitan, and one-tap mining into Anki
 
 ## Setting it up
 
-It uses the services the extension uses, so set those up first: the server, Anki with
-AnkiConnect, and Yomitan in a browser on the computer with the
+Set up [JuraCore](../docs/juracore.md) on Linux when its installer is available. The
+[Shisu-ko server](../README.md#shisu-ko-server) works as a fallback. For mining, also set up
+Anki with AnkiConnect and Yomitan in a browser on the computer with the
 [Yomitan API](https://github.com/yomidevs/yomitan-api) installed (the portal asks it for
-dictionary entries and card fields; that browser must stay open). Then start the portal next to the
-server. On Windows:
+dictionary entries and card fields; that browser must stay open). Then start the portal on the
+same computer. On Windows:
 
 ```
 server\portal.cmd --mode lan
@@ -30,6 +31,8 @@ bash server/portal.sh --mode lan
 
 With Nix: `nix run github:Multysquid/shisu-ko#portal -- --mode lan` (`nix run .#portal -- --mode lan`
 in a checkout).
+
+When JuraCore is running, approve the **Shisu-ko portal** client request on that computer.
 
 - `--mode local` (the default) answers this computer only, at `http://127.0.0.1:8791/`.
 - `--mode lan` answers phones and tablets on your network, once paired: the portal prints a link,
@@ -51,11 +54,10 @@ computer; the subtitles below it centre the line being said and light up its wor
 spoken. Drag the bar above the buttons to move through the video; the list shows the line you will land
 on. Tap a word for its dictionary entry (the video pauses, and closing the entry plays again from a
 second before the tap, or from the line's start: Settings), tap a definition to pick it, and Mine adds the card
-with that sentence, its audio and a picture of the video. The first Mine asks which deck and note
-type to use, and guesses what each field gets from its name; Settings > Anki changes it. The
-server syncs Anki with AnkiWeb a minute after the card appears (see
-[Sentence mining](../docs/guide.md#sentence-mining)), and Settings > Anki shows when it last did, or why it could
-not. The list of videos remembers how far you got, on every device; swipe a video left to mark it
+with that sentence, its audio and a picture of the video. With JuraCore, choose a card template
+or create one in **Settings > Anki**. With the Shisu-ko server, the first mine asks for a deck
+and note type and guesses the fields from their names. The Shisu-ko server syncs Anki with
+AnkiWeb a minute after the card appears, and **Settings > Anki** shows the result. The list of videos remembers how far you got, on every device; swipe a video left to mark it
 watched or delete it. A video watched to its end returns you to the list and moves from Up next to
 the Watched tab at the bottom, the computer's history of what you finished. How it works, and its security model:
 [docs/dev/portal.md](../docs/dev/portal.md).
@@ -93,9 +95,12 @@ Options (`portal.py --help`):
 | `--forget-devices` | | revoke every paired device, then exit |
 | `--watch-history on\|off` | `off` | report what you watch in the portal's own player to your YouTube history, through the server's YouTube cookies |
 | `--config PATH` | `~/.shisu-ko/portal.json` | card settings that override the page's (optional) |
-| `--server`, `--yomitan`, `--anki` | `127.0.0.1:8790`, `:19633`, `:8765` | where the services are |
+| `--core` | `127.0.0.1:8780` | JuraCore's loopback HTTP address |
+| `--core-socket` | JuraCore's default socket path | use the Unix socket when available |
+| `--server`, `--yomitan`, `--anki` | `127.0.0.1:8790`, `:19633`, `:8765` | legacy server, Yomitan API and legacy AnkiConnect addresses |
 
-A `portal.json` that fixes the card setup, for example:
+With JuraCore, set `"template"` in `portal.json` to the ID of an existing card template.
+With the Shisu-ko server, use the deck and fields instead:
 
 ```json
 {
@@ -106,8 +111,4 @@ A `portal.json` that fixes the card setup, for example:
 ```
 
 Settings > Word colours underlines each word by its Anki card (the card setup's deck), with the
-extension's own matcher; the Shisu-ko server reads the deck.
-
-The Shisu-ko server, not the portal, syncs Anki with AnkiWeb after mining; Settings > Anki shows
-how its last sync went. An `"auto_sync"` key left from 0.20.0 or 0.21.0 is ignored, with a warning
-at start.
+extension's own matcher. The active backend reads the deck.
