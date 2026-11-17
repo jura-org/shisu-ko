@@ -172,7 +172,7 @@ function renderUpdate() {
       showUpdate = !(updateFlow.state === "failed" && updateFlow.refused);
       showLater = !busy;
     } else if (decision.server === "cannot") {
-      message = `Shisu-ko ${latest} is available — the server runs ${server} and was not started by run.cmd / run.sh, so it cannot update itself; restart it by hand to update`;
+      message = `Shisu-ko ${latest} is available — the server runs ${server} and was not started by run.cmd / run.sh, so it cannot update itself; restart it by hand (Docker: update the folder, then docker compose up -d --build; Nix: nix run --refresh github:Multysquid/shisu-ko)`;
       showLater = true;
     } else if (decision.server === "behind") {
       message = `Shisu-ko ${latest} is available — the server runs ${server}, which cannot be updated from here; restart it by hand to update (run.cmd / run.sh update it at start)`;
