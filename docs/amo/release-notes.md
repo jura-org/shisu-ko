@@ -15,7 +15,7 @@
 - 0.16.0: Kitsune-Transcribe models beside Whisper, small and Japanese-only; setup installs PyTorch for them.
 - 0.15.0: Whisper on an AMD graphics card (experimental; 0.17.1: --ignore-old-graphics for older ones). Setup remembers which browser's YouTube cookies to send.
 - 0.14.6: mining finds the fields in any case, and a card without them names its own. "Particles count as known" also covers the copula and everyday grammar words.
-- 0.14.5: word colours show only what your Anki deck says. Particles (は, です), names and Latin text are coloured without a card only by switches, off by default.
+- 0.14.5: word colours show only what your Anki deck says; particles, names and Latin text get one without a card only by switches, off by default.
 - 0.14.0: your own known words (Alt+Shift+K); particles, katakana, names and Latin text can be coloured; a noun's card colours its する forms; 0.14.3: Alt+Shift+H hides the status badge; 0.14.4: speech Whisper skipped is filled in.
 - 0.10 to 0.13: word colours by each word's Anki card state and a pitch accent overbar, both off by default; only the tab you are watching is transcribed; sung lyrics get subtitles; lines are whole sentences, never cut inside a word; a mined card gets the line on screen; Left steps back a line; the popup offers server updates.
 - Also: live streams; a master switch (Alt+Shift+S); the Whisper model picked in the popup; any installed font for the subtitles; Chrome support.

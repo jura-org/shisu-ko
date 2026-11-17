@@ -48,7 +48,7 @@ function legacyStatusView() {
   const health = legacyHealth();
   if (!health) return null;
   if (health.model_loading) return { word: "Loading model", cls: "badge", evidence: String(health.model_loading) };
-  let evidence = [health.model, health.device, health.compute_type].filter(Boolean).join(" · ");
+  let evidence = [health.model, health.device, health.model_loaded === false ? "loads when a video needs it" : health.compute_type].filter(Boolean).join(" · ");
   if (updateFlow.state === "done") evidence = `Updated to ${updateFlow.version}`;
   else if (updateFlow.state === "stale") evidence = updateFlow.detail;
   return { word: "Server online", cls: "badge ok", evidence };
