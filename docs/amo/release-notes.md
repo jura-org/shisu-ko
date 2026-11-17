@@ -1,6 +1,6 @@
 0.7.0 was the last version on this listing; 0.8.0 to 0.14.0 came out on GitHub only (https://github.com/Multysquid/shisu-ko/releases has every release's full notes). What changed since 0.7.0:
 
-- 0.29.0: Shisu-ko now runs on JuraCore, a local program (Linux first). The extension and the phone portal use it when it runs and keep working with the Shisu-ko server until you move; on Linux the popup says how. A mine's toast names what it could not write.
+- 0.29.0: The extension and phone portal support JuraCore on Linux and still work with the Shisu-ko server. Mining reports which fields it could not fill.
 - 0.28.1: updates preserve executable files and the popup gives Docker and Nix update commands.
 - 0.28.0: the server loads the model on demand and frees it after use.
 - 0.27.0 to 0.27.2: the phone portal keeps your watch history; vertical subtitles stand digits upright; kotoba-whisper and Kitsune models run.
