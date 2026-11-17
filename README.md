@@ -20,7 +20,8 @@ server to send the transcriptions to the local browser and display them.
 
 ## Requirements
 
-Setup asks which model to download. Pick the one that fits your computer:
+For JuraCore on Linux, see the [JuraCore requirements](docs/juracore.md#1-install-juracore).
+The Shisu-ko server setup asks which model to download:
 
 | Your computer | Model | Download | Notes |
 |---|---|---|---|
@@ -37,8 +38,8 @@ models that run on an NVIDIA graphics card or on the CPU.
 You also need:
 
 - Firefox 140 or newer, or Chrome 120 or newer.
-- Windows, Linux or macOS with Python 3.10 or newer, and Node.js 20+ or Deno (yt-dlp needs one of
-  them for YouTube). Nix (on x86-64 Linux) and Docker work too.
+- For the Shisu-ko server, Python 3.10 or newer and Node.js 20+ or Deno. Nix on x86-64 Linux
+  and Docker also work.
 - Optional: [Yomitan](https://yomitan.wiki/) to look words up, and [Anki](https://apps.ankiweb.net/)
   with the [AnkiConnect](https://ankiweb.net/shared/info/2055492159) add-on for mining.
 
@@ -50,9 +51,8 @@ You also need:
 
 ### 1. Start the backend
 
-**Linux:** The migration to [JuraCore](docs/juracore.md) is being prepared. No JuraCore release
-tarball is published yet. Keep the Shisu-ko server until your installation path is available.
-Once installed, start JuraCore and approve the request from the extension popup with
+**Linux:** Install and start [JuraCore](docs/juracore.md). The guide covers the x86-64 Linux
+tarball, Nix, and source builds. Open the extension popup and approve its request with
 `juracore clients approve <request id> --always`. The popup changes from **Waiting for access**
 to **JuraCore online**. The [migration guide](docs/juracore.md) explains which data you can reuse.
 
@@ -145,7 +145,8 @@ card.
 
 ### Changing the model
 
-Open **Transcription model** in the popup and type a name into **Model**.
+Open **Transcription model** in the popup and pick a model. The Shisu-ko server also accepts
+a model name typed into **Model**.
 
 More about models, Apple Silicon and the server's options: [server.md](docs/server.md). Every
 popup setting is explained in [the guide](docs/guide.md#settings).

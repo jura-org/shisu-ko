@@ -12,7 +12,7 @@ Shisu-ko's subtitles, word lookups through Yomitan, and one-tap mining into Anki
 
 ## Setting it up
 
-Set up [JuraCore](../docs/juracore.md) on Linux when its installer is available. The
+Set up [JuraCore](../docs/juracore.md) on Linux. The
 [Shisu-ko server](../README.md#shisu-ko-server) works as a fallback. For mining, also set up
 Anki with AnkiConnect and Yomitan in a browser on the computer with the
 [Yomitan API](https://github.com/yomidevs/yomitan-api) installed (the portal asks it for
@@ -66,9 +66,10 @@ the Watched tab at the bottom, the computer's history of what you finished. How 
 
 `--watch-history on` (off by default) makes a video you watch in the portal count on your YouTube
 account, as if watched on YouTube: it lands in your watch history, and your recommendations see the
-time you actually watched. It reports through the YouTube cookies of the browser the server sends
-(`--save-cookies-from-browser firefox`; on Windows Chrome and Edge lock their cookies away) and
-does nothing without them. It asks YouTube once per video, signed in, for the addresses YouTube's
+time you actually watched. The portal reads the browser choice from `~/.shisu-ko/config.json` and sends that browser’s
+YouTube cookies. The Shisu-ko server command `--save-cookies-from-browser firefox` sets that
+choice. JuraCore’s own cookie setting applies to its downloads. The portal skips reporting when
+its browser choice is absent. It asks YouTube once per video, signed in, for the addresses YouTube's
 own player reports to. Then, from your computer and under your account (those cookies, and the
 header `X-Goog-AuthUser: 0`), it sends a playback ping when the video first plays, and a
 watch-time ping every 10 to 40 s of play, after a pause, and at once when a viewing ends (the end,
@@ -93,7 +94,7 @@ Options (`portal.py --help`):
 | `--port N` | `$PORTAL_PORT`, else 8791 | |
 | `--host-name NAME` | | another name the page may be reached by (repeatable) |
 | `--forget-devices` | | revoke every paired device, then exit |
-| `--watch-history on\|off` | `off` | report what you watch in the portal's own player to your YouTube history, through the server's YouTube cookies |
+| `--watch-history on\|off` | `off` | report what you watch in the portal's own player to your YouTube history, through the portal's configured browser cookies |
 | `--config PATH` | `~/.shisu-ko/portal.json` | card settings that override the page's (optional) |
 | `--core` | `127.0.0.1:8780` | JuraCore's loopback HTTP address |
 | `--core-socket` | JuraCore's default socket path | use the Unix socket when available |

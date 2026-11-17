@@ -4,10 +4,7 @@ Shisu-ko now runs on JuraCore. JuraCore is a local program that does what the Sh
 did: it fetches a video's audio, transcribes it, mines into Anki and reads your deck for the word
 colours. The extension and the phone portal still show the subtitles.
 
-**Linux is the first target.** The Linux installer and tarball are prepared, but no JuraCore
-release tarball is published yet. Keep the Shisu-ko server until the installation path you
-choose is available. **On Windows and macOS, keep the Shisu-ko server** until their installers
-are released.
+**On Linux, install JuraCore.** On Windows and macOS, keep using the Shisu-ko server.
 
 The extension works with either. It asks JuraCore first and uses the old server only when
 JuraCore does not answer. Run both and JuraCore wins; the old server sits idle. A later release
@@ -15,11 +12,20 @@ drops the old server, so do not wait for that one.
 
 ## 1. Install JuraCore
 
-Follow JuraCore's [installation guide](https://github.com/jura-org/juracore/blob/main/docs/install.md)
-for the release tarball, Nix/NixOS or a source build. The repository is private during beta;
-source and Nix installs need an account with access. The prepared tarball targets x86_64 Linux
-with glibc 2.28 or later; it is not available on the
-[releases page](https://github.com/jura-org/juracore/releases) yet.
+The tarball requires x86-64 Linux with glibc 2.28 or later. Download
+[JuraCore 0.1.0 for x86-64 Linux](https://github.com/jura-org/juracore/releases/download/v0.1.0/juracore-0.1.0-x86_64-linux.tar.gz)
+and its [SHA-256 checksum](https://github.com/jura-org/juracore/releases/download/v0.1.0/juracore-0.1.0-x86_64-linux.tar.gz.sha256).
+Compare the checksum, extract the tarball and run its installer:
+
+```sh
+sha256sum -c juracore-0.1.0-x86_64-linux.tar.gz.sha256
+tar -xzf juracore-0.1.0-x86_64-linux.tar.gz
+cd juracore-0.1.0-x86_64-linux
+./install.sh
+```
+
+JuraCore's [installation guide](https://github.com/jura-org/juracore/blob/v0.1.0/docs/install.md)
+lists the dependencies and covers Nix, NixOS and source builds.
 
 The Linux installer registers the Start button for Firefox, Chrome and Chromium unless passed
 `--no-browsers`. It installs a user service; `--enable` starts it now and at login. With NixOS,
@@ -86,7 +92,8 @@ Keep `~/.shisu-ko`: the phone portal keeps its paired devices, positions and car
 - **Access.** JuraCore lets in only what you approve. If you revoke Shisu-ko, or an *Allow once*
   runs out, the popup asks again.
 - **Updates.** JuraCore never updates itself and the extension never updates it. Nix updates it
-  with your system; a source install, with `git pull` and a new build. The old server's update
+  with your system. For a tarball install, run the installer from the next release. For a source
+  install, pull and rebuild. The old server's update
   banner shows only while that server answers.
 - **The Start button** asks JuraCore's launcher, registered by the Linux installer
   or the Nix setup above. It starts the user service when installed, else `juracore serve`.
