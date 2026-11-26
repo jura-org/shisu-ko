@@ -64,9 +64,9 @@ sends the YouTube cookies of the browser chosen there (see [YouTube sign-in](#yo
 | `--port 8791` | Listen on another port (default 8790; leave 8765 to AnkiConnect), and set the popup's **Shisu-ko server URL** to match. The **Start server** button always starts a server on 8790 |
 | `--cpu-threads 8` | Threads for decoding on the CPU (default 0: the library's own choice) |
 | `--log-level DEBUG` | Log more, for example why the server left a new Anki card alone (default `INFO`) |
-| `--check` | Print environment diagnostics (CUDA, the AMD engine where it is installed, MLX and the backend `--device auto` would pick, yt-dlp's JavaScript runtime, downloaded models, the model a bare start would run, whether the popup's Start button has its launcher registered) and exit |
+| `--check` | Print environment diagnostics (CUDA, the AMD engine where it is installed, MLX and the backend `--device auto` would pick, yt-dlp's version and each JavaScript runtime's, with whether yt-dlp takes it, downloaded models, the model a bare start would run, whether the popup's Start button has its launcher registered) and exit |
 | `--update-check on\|off` | `on` (default, Docker and Nix included): ask GitHub once a day, anonymously, for the newest release and report it in `/health` for the popup's badge and banner; nothing is downloaded. `off`: never (so does `SHISUKO_NO_UPDATE_CHECK=1`) |
-| `--no-update` | Start without looking for a newer version of Shisu-ko first (`run.cmd` / `run.sh`). The popup's **Update** button is refused too, since the launcher would restart the server without updating |
+| `--no-update` | Start without looking for a newer version of Shisu-ko first (`run.cmd` / `run.sh`), and without installing a newer yt-dlp when the installed one is older than the release needs. The popup's **Update** button is refused too, since the launcher would restart the server without updating |
 
 `run.cmd` / `run.sh` set `SHISUKO_LAUNCHER=1` for the server they start. Only with it does
 `POST /update` (the popup's **Update** button) answer yes: the server then exits with code 4,

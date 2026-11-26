@@ -17,9 +17,12 @@ install the extension, and where Shisu-ko keeps its files.
 ## Requirements
 
 - Firefox 140 or newer, or Chrome 120 or newer.
-- For the native server: Python 3.10 or newer (on Windows `setup.cmd` takes the `py` launcher
-  that the python.org installer registers, or a `python` that really runs), plus Node.js 20+
-  or Deno (yt-dlp needs a JavaScript runtime for YouTube). On Nix the flake provides all of this.
+- For the native server: Python 3.11 or newer, which yt-dlp has needed since October 2026 (on
+  Windows `setup.cmd` takes the `py` launcher that the python.org installer registers, or a
+  `python` that really runs; on Linux `setup.sh` takes `python3`, else `python3.11` to
+  `python3.14`, so Ubuntu 22.04, whose `python3` is 3.10, works after
+  `sudo apt install python3.11 python3.11-venv`), plus Deno 2.3+ or Node.js 22+ (yt-dlp needs a
+  JavaScript runtime for YouTube, and takes no older one). On Nix the flake provides all of this.
 - For the Docker server: Docker, and for the GPU variant the NVIDIA Container Toolkit (Docker
   Desktop on Windows has it built in); without an NVIDIA GPU, the CPU variant (see
   [Docker](#docker)). The image already contains Deno.
@@ -117,7 +120,8 @@ can update itself; clicking it updates the server. The line at the bottom of the
 and server* drawer says what the server found and when. Update, or a click on the notification,
 makes the server exit and its
 launcher take over: `run.cmd` / `run.sh` run `update.py` (a git clone is fast-forwarded, a zip
-install is replaced with the newest release) and start the server again, while the popup's
+install is replaced with the newest release; changed Python requirements are installed, and so is
+the newest yt-dlp whenever the installed one is older than the release needs) and start the server again, while the popup's
 status line reads "Updating server" until the new version answers, which can take up to two
 minutes (a server started with `--model-idle-minutes 0`, or on the AMD engine, also loads its
 model again before it answers). A server that `run.cmd` / `run.sh` did not

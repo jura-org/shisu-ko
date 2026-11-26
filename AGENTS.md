@@ -106,10 +106,22 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   by a `CACHE_FORMAT` bump. Detail: `docs/dev/cue-building.md`, "Model text".
 - A failed audio fetch is retried by the server with exponential backoff (`retry_delay()`: 2 s
   doubling, harder after a 429, never longer than `--retry-after`, with jitter) only while a client
-  syncs the video, and only when `fetch_error_kind()` calls it transient. A permanent error (private,
-  removed, members-only, a sign-in wall with no cookies sent) is never retried automatically, and
-  the language refusal stays a `ready` session, never an error. `/sync` adds `retrying` and
-  `retry_in` to an errored session's answer only. Detail: `docs/dev/server-runtime.md`.
+  syncs the video, and only when `record_failure()` leaves it transient: that is
+  `fetch_error_kind()`'s verdict, except that the first `PlayerUnreadable` in a row gets the
+  ordinary retry (`PLAYER_STRIKES`, `Session.unreadable`). A permanent error (private, removed,
+  members-only, a sign-in wall with no cookies sent, a YouTube player this yt-dlp cannot read on
+  the second attempt in a row) is never retried automatically, and the language refusal stays a
+  `ready` session, never an error. `/sync` adds `retrying` and `retry_in` to an errored session's
+  answer only. Detail: `docs/dev/server-runtime.md`.
+- `server/requirements.txt`'s yt-dlp floor is `YTDLP_MIN_VERSION` (`test_ytdlp_version.py`), and
+  it is how a release brings a newer yt-dlp: `update.py` installs the requirements when the file
+  changes and at any update step that finds an older yt-dlp (`ensure_ytdlp()`; `--no-update` and
+  `SHISUKO_NO_UPDATE` skip it with the rest). Raise it when YouTube outruns the installed one,
+  together with the flake's `ytDlpVersion` and its hash while the locked nixpkgs is older. yt-dlp
+  has needed Python 3.11 since 2026.10.26: setup, `update.py` (`MIN_PYTHON`) and CI's oldest Python
+  follow `YTDLP_MIN_PYTHON`. But environments made before 0.29.1 may run 3.10 until setup runs
+  again, and the launchers start `update.py` and `server.py` with it: both must keep loading on
+  3.10, to say how to get out (CI's `old-environment` job).
 - The add-on never installs itself: no `update_url`, no `.xpi` download or install
   (`addon/tests/settings.test.js`); its updates come from addons.mozilla.org. The extension makes
   no remote request: its `fetch()` calls go to the server (`apiRequest()`, `fetchClip()`), and the release page
@@ -524,7 +536,9 @@ Full text: `docs/dev/invariants-and-gotchas.md`.
   lacks it, and a span for tate-chu-yoko would break `renderText()`'s one-span rule.
 - Hugging Face's xet backend stalled on Windows; the server sets `HF_HUB_DISABLE_XET=1`, plus
   `HF_HUB_VERBOSITY=error` and `HF_HUB_DISABLE_SYMLINKS_WARNING=1` before the import.
-- yt-dlp needs a JavaScript runtime (Deno preferred, Node 20+ works) for YouTube.
+- yt-dlp needs a JavaScript runtime for YouTube: Deno 2.3+ (preferred) or Node.js 22+; it skips an
+  older one as if it were missing. And it has needed Python 3.11 since 2026.10.26, so setup takes
+  no older one (`YTDLP_MIN_PYTHON`).
 - YouTube's "Sign in to confirm you're not a bot" needs a signed-in browser's cookies: the Start
   button passes no cookie option (its Start server options cannot name one), so the browser lives in `config.json` (`cookies_from_browser`), never
   taken in the Docker image (`SHISUKO_CONTAINER`; toolbox and distrobox do take it). Offer

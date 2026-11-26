@@ -379,8 +379,11 @@ padding around the sentence, the clip format (MP3 or WAV), the Shisu-ko server U
 
 - Subtitles are hidden while YouTube plays an ad.
 - YouTube changes its player regularly. Downloads can then fail until a new yt-dlp is out, usually
-  within days, and you have installed it (see [Troubleshooting](troubleshooting.md)). Shisu-ko's
-  own updates do not upgrade yt-dlp.
+  within days, and you have installed it (see [Troubleshooting](troubleshooting.md)); the badge
+  then says that yt-dlp cannot read YouTube's current player. Shisu-ko's own updates bring a
+  newer yt-dlp only when they need one: at a start that finds yt-dlp older than the release
+  needs, `run.cmd` / `run.sh` install the newest one (not with `--no-update` or
+  `SHISUKO_NO_UPDATE`, which skip the whole update step).
 - Whisper sometimes invents a line over music or silence. Loud noise and songs in other languages
   stay blank.
 - Live streams work in Firefox only, and not on streams without DVR. On low-latency streams the

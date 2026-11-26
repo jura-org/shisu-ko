@@ -37,8 +37,8 @@ models that run on an NVIDIA graphics card or on the CPU.
 You also need:
 
 - Firefox 140 or newer, or Chrome 120 or newer.
-- Windows, Linux or macOS with Python 3.10 or newer, and Node.js 20+ or Deno (yt-dlp needs one of
-  them for YouTube). Nix (on x86-64 Linux) and Docker work too.
+- Windows, Linux or macOS with Python 3.11 or newer, and Deno 2.3+ or Node.js 22+ (yt-dlp needs one
+  of them for YouTube). Nix (on x86-64 Linux) and Docker work too.
 - Optional: [Yomitan](https://yomitan.wiki/) to look words up, and [Anki](https://apps.ankiweb.net/)
   with the [AnkiConnect](https://ankiweb.net/shared/info/2055492159) add-on for mining.
 
@@ -50,8 +50,8 @@ You also need:
 
 ### 1. Start the server
 
-First install [Python](https://www.python.org/downloads/) 3.10 or newer, and
-[Deno](https://deno.com/) or [Node.js](https://nodejs.org/) 20 or newer. On Windows, tick
+First install [Python](https://www.python.org/downloads/) 3.11 or newer, and
+[Deno](https://deno.com/) 2.3 or newer or [Node.js](https://nodejs.org/) 22 or newer. On Windows, tick
 **Add python.exe to PATH** in Python's installer.
 
 Then get Shisu-ko, into a folder you will keep. Either download **Source code (zip)** from the

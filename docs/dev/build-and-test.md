@@ -81,8 +81,17 @@ itself is the server's and is tested in `server/tests/test_mining.py` and `test_
 numpy): the tests fake faster-whisper, CTranslate2, PyTorch, yt-dlp and AnkiConnect where they need them;
 the frame decode test (`test_mining.py`) runs on a tiny MPEG-TS file it writes with PyAV, and is
 skipped without PyAV. CI
-runs them on Ubuntu with Python 3.10, 3.12 and 3.13 and on Windows with 3.12, none of them with a
-GPU.
+runs them on Ubuntu with Python 3.11, 3.12 and 3.13 and on Windows with 3.12, none of them with a
+GPU. The oldest is the oldest Python setup takes (`YTDLP_MIN_PYTHON`, yt-dlp's own since
+2026.10.26), and each job installs `server/requirements.txt` first, so a floor no Python of the
+matrix can install fails there rather than on a viewer's machine (`test_ytdlp_version.py`).
+One more job, `old-environment`, runs Python 3.10 without the requirements: an environment made
+before 0.29.1 may still run 3.10, and the launchers start `update.py` and `server.py` with it, so
+both must load there and say how to get out (it parses the entry points, runs `update.py`'s
+yt-dlp check, loads `server.py` with numpy alone, and registers, asks and unregisters the Start
+button's host in a profile of its own, since the popup runs it with that Python too).
+`test_setup_rebuild.py` runs setup's own rebuild lines (`setup.sh` under bash, `setup.cmd` under
+cmd.exe) against stub Pythons: the one place that wipes `~/.shisu-ko/venv` with `venv --clear`.
 
 They never touch the real data folder. `server.py` fixes `APP_DIR` and every path under it (the
 cache, `config.json`, `next-model`, `rocm-starts`, the instance locks) at import, from

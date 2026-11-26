@@ -356,8 +356,10 @@ AGENTS.md states each rule in a line or two; this is the full text of each, with
   huggingface_hub logs through its own bare handler and ours (twice on screen), and Windows
   without Developer Mode gets a symlink `UserWarning` per model. Download failures still reach
   the viewer through `friendly_model_error()`.
-- yt-dlp needs a JavaScript runtime (Deno preferred, Node 20+ works) for YouTube. The Docker image
-  ships Deno; the native setup relies on what is installed.
+- yt-dlp needs a JavaScript runtime for YouTube, at a version it supports: Deno 2.3+ (preferred)
+  or Node.js 22+ since 2026.06.09 (Bun 1.2.11+ works too). An older one is skipped as if it were
+  missing. The Docker image ships Deno; the native setup relies on what is installed, and
+  `--check` prints each runtime's version and whether yt-dlp takes it (`js_runtime_lines()`).
 - `http.server` sets `SO_REUSEADDR`, and on Windows that option does not mean what it means on
   POSIX: a socket that sets it may bind an address and port that another socket with the option
   already listens on, and both then listen, each getting some of the connections (on POSIX only

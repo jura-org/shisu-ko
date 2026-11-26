@@ -40,7 +40,7 @@ HOW TO TEST (about 10 minutes, no GPU or account needed)
 
 The demo recording in the README shows the expected behaviour: https://github.com/Multysquid/shisu-ko
 
-1. Get the server (Ubuntu 24.04, Python 3.10+, Node 20+ on PATH for yt-dlp):
+1. Get the server (Ubuntu 24.04, Python 3.11+, Deno 2.3+ or Node 22+ on PATH for yt-dlp):
      git clone https://github.com/Multysquid/shisu-ko && cd shisu-ko
      bash server/setup.sh          # creates ~/.shisu-ko/venv and installs faster-whisper, yt-dlp, numpy
                                    # (if it stops at "venv": sudo apt install python3-venv);
