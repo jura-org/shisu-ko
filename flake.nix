@@ -8,6 +8,32 @@
       systems = [ "x86_64-linux" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f system);
 
+      # yt-dlp 2026.11.23 is the first that reads the players YouTube rolled out in November 2026
+      # (YTDLP_MIN_VERSION in server/server.py): the locked nixpkgs has 2026.08.19, whose challenge
+      # solver crashes on them, and nixos-unstable had 2026.10.26 when this was written. nixpkgs' own
+      # build of the newer source (the hash is nixpkgs master's for that tag); a lock whose yt-dlp is
+      # as new or newer keeps its own, so this can go once the lock has moved past it.
+      ytDlpVersion = "2026.11.23";
+      ytDlpOverlay = final: prev: {
+        pythonPackagesExtensions = prev.pythonPackagesExtensions ++ [
+          (pyFinal: pyPrev: {
+            yt-dlp =
+              if nixpkgs.lib.versionOlder pyPrev.yt-dlp.version ytDlpVersion then
+                pyPrev.yt-dlp.overrideAttrs (old: {
+                  version = ytDlpVersion;
+                  src = final.fetchFromGitHub {
+                    owner = "yt-dlp";
+                    repo = "yt-dlp";
+                    tag = ytDlpVersion;
+                    hash = "sha256-BpxnzY9GOs9sTv/ZWAwYiiJS7VfaMtp5HHOtXDAGgc0=";
+                  };
+                })
+              else
+                pyPrev.yt-dlp;
+          })
+        ];
+      };
+
       mkPkgs = system: cuda:
         let
           cpuPkgs = import nixpkgs { inherit system; config.allowUnfree = true; };
@@ -20,7 +46,7 @@
           };
           # onnxruntime only runs the small VAD model; its CUDA build is huge and not cached,
           # so use the plain CPU build from the cache.
-          overlays = nixpkgs.lib.optional cuda (final: prev: {
+          overlays = [ ytDlpOverlay ] ++ nixpkgs.lib.optional cuda (final: prev: {
             pythonPackagesExtensions = prev.pythonPackagesExtensions ++ [
               (pyFinal: pyPrev: { onnxruntime = cpuPkgs.python3Packages.onnxruntime; })
             ];
