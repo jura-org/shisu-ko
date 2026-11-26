@@ -18,11 +18,25 @@ if not exist "%~dp0server.py" (
   exit /b 1
 )
 
-REM find-python.cmd sets PY to a Python 3.10+ that really runs (Windows answers "python" with a
+REM find-python.cmd sets PY to a Python 3.11+ that really runs (Windows answers "python" with a
 REM Microsoft Store shortcut when none is on the PATH, and `where` cannot tell the two apart).
 call "%~dp0find-python.cmd"
+REM A Python that runs but is older than 3.11 (setup took 3.10 before 0.29.1) is not the Store
+REM shortcut, so it gets words of its own. OLDPY is set before the block that prints it: cmd.exe
+REM reads a block whole, %OLDPY% included, before it runs any of it.
+set "OLDPY="
+if not defined PY for %%C in ("py -3" "python" "python3") do if not defined OLDPY %%~C -c "import sys" >nul 2>nul && set "OLDPY=%%~C"
+if not defined PY if defined OLDPY (
+  echo Python 3.11 or newer is required, and the Python found here is older:
+  %OLDPY% --version
+  echo yt-dlp has needed 3.11 since 2026.10.26. Install a newer Python from
+  echo https://www.python.org/downloads/ with "Add python.exe to PATH" ticked, then run this
+  echo script again.
+  pause
+  exit /b 1
+)
 if not defined PY (
-  echo Python 3.10 or newer is required, and none that runs was found.
+  echo Python 3.11 or newer is required, and none that runs was found.
   echo Install it from https://www.python.org/downloads/ and tick "Add python.exe to PATH",
   echo then run this script again. If Python is installed and this message still appears,
   echo Windows is answering "python" with its Store shortcut: turn python.exe off under
@@ -34,6 +48,27 @@ if not defined PY (
 
 if not exist "%ROOT%\cache" mkdir "%ROOT%\cache"
 if not exist "%ROOT%\models" mkdir "%ROOT%\models"
+
+REM yt-dlp has needed Python 3.11 since 2026.10.26, so an environment made with an older Python
+REM gets no yt-dlp that downloads from YouTube today: it is made again with PY, and so is one
+REM without pip or whose python.exe does not run at all (its Python was uninstalled). venv --clear
+REM empties the folder and builds it anew; the models, the cue cache and config.json live next to
+REM it, not in it. The test runs on the if's line, so the block after || runs only when the file
+REM exists and the test fails; the block names no path, since a ")" in one would end it early.
+set "REMAKE_VENV="
+if exist "%VENV%\Scripts\python.exe" "%VENV%\Scripts\python.exe" -c "import sys, pip; sys.exit(sys.version_info < (3, 11))" >nul 2>nul || set "REMAKE_VENV=1"
+if defined REMAKE_VENV (
+  echo The environment setup made before runs a Python older than 3.11, which yt-dlp needs
+  echo now, or cannot install packages. Making it again with the Python found here; every
+  echo package is installed anew ...
+  %PY% -m venv --clear "%VENV%"
+  if errorlevel 1 (
+    echo Could not make the environment again. Close every Shisu-ko window ^(the server and
+    echo the portal run from it^), then run setup.cmd again.
+    pause
+    exit /b 1
+  )
+)
 
 if not exist "%VENV%\Scripts\python.exe" (
   echo Creating virtual environment in %VENV% ...
