@@ -37,7 +37,7 @@
   position: absolute;
   left: 0;
   right: 0;
-  bottom: var(--shisuko-sub-bottom, 11%);
+  bottom: var(--shisuko-sub-bottom, max(11%, 60px));
   display: flex;
   justify-content: center;
   padding: 0 4%;

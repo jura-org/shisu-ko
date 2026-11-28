@@ -93,6 +93,9 @@
   const SUB_POSITION_MAX = 40;
   // How far the box drops once YouTube's controls fade out: 11% - 4% at the default position.
   const AUTOHIDE_DROP = 7;
+  // YouTube's control bar (48 px) with its progress bar above it: while they show, the box stays
+  // this far up however short the player is (a small window, the miniplayer).
+  const CONTROLS_CLEARANCE_PX = 60;
   // Where the subtitle may sit (the subDock setting). video-bottom is the placement from before
   // the setting; the others are dockLayout()'s.
   const SUB_DOCKS = ["video-bottom", "video-top", "window-bottom", "video-left", "video-right"];
@@ -506,11 +509,12 @@
     const font = oneOf(s.subFont, Object.keys(SUB_FONTS), DEFAULT_SETTINGS.subFont);
     const alpha = clampNumber(s.subBackgroundOpacity, 0, 100, DEFAULT_SETTINGS.subBackgroundOpacity) / 100;
     const style = root.style;
-    // Keep a control-bar's clearance even on a short player when the fixed position is on.
-    const fixed = s.subFixedBottom === true;
-    const offset = fixed ? `max(${bottom}%, 60px)` : `${bottom}%`;
-    style.setProperty("--shisuko-sub-bottom", offset);
-    style.setProperty("--shisuko-sub-bottom-autohide", fixed ? offset : `${Math.max(SUB_POSITION_MIN, bottom - AUTOHIDE_DROP)}%`);
+    // Clear of YouTube's controls while they show, on a short player too; once they fade out the
+    // box drops by AUTOHIDE_DROP, unless subFixedBottom keeps it where it was.
+    const shown = `max(${bottom}%, ${CONTROLS_CLEARANCE_PX}px)`;
+    style.setProperty("--shisuko-sub-bottom", shown);
+    style.setProperty("--shisuko-sub-bottom-autohide",
+      s.subFixedBottom === true ? shown : `${Math.max(SUB_POSITION_MIN, bottom - AUTOHIDE_DROP)}%`);
     style.setProperty("--shisuko-sub-font", fontStack(font, s.subFontFamily));
     style.setProperty("--shisuko-sub-weight", font === "gothic-bold" ? "700" : "400");
     style.setProperty("--shisuko-sub-color", hexColor(s.subTextColor, DEFAULT_SETTINGS.subTextColor));
@@ -732,7 +736,9 @@
     const bottomPct = clampNumber(o.bottomPct, SUB_POSITION_MIN, SUB_POSITION_MAX, DEFAULT_SETTINGS.subPosition);
     const rect = {
       left: bandLeft + bandWidth * 0.04, // the subwrap's 4% padding
-      top: top ? player.top + (player.height * DOCK_TOP_PCT) / 100 : player.top + player.height * (1 - bottomPct / 100) - row,
+      top: top
+        ? player.top + (player.height * DOCK_TOP_PCT) / 100
+        : player.top + player.height - Math.max((player.height * bottomPct) / 100, CONTROLS_CLEARANCE_PX) - row,
       width: bandWidth * 0.92,
       height: row,
     };
