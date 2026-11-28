@@ -104,7 +104,7 @@ def test_next_start_after_returns_none_when_nothing_later():
         ("ERROR: Sign in to confirm you're not a bot", "sign-in"),
         ("This video is Private video", "private"),
         ("This video is members-only, join this channel", "Members-only"),
-        ("No javascript runtime could be found", "Node.js or Deno"),
+        ("No javascript runtime could be found", "Deno 2.3+ or Node.js 22+"),
         ("ERROR: Video unavailable", "unavailable"),
     ],
 )

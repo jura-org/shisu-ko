@@ -1,5 +1,12 @@
 faster-whisper>=1.1.0
-yt-dlp[default]>=2025.11.12
+# The oldest yt-dlp that downloads from YouTube as it is now (YTDLP_MIN_VERSION in server.py, kept
+# equal by test_ytdlp_version.py). update.py installs this file when it changes and whenever its
+# update step finds an older yt-dlp (pip then takes the newest), so raising this floor is how a
+# Shisu-ko update brings a newer yt-dlp. 2026.11.23
+# reads the players YouTube rolled out in November 2026 (b485e332 and others); with any older one
+# every download fails ("n challenge solving failed", then "The page needs to be reloaded"). It needs
+# Python 3.11 or newer, and Deno 2.3+ or Node.js 22+ for YouTube's challenges.
+yt-dlp[default]>=2026.11.23
 numpy>=1.24
 # Apple Silicon only: CTranslate2 has no Metal backend, so without this Whisper decodes on the CPU.
 # faster-whisper stays required everywhere; the MLX backend still uses its Silero VAD and its decoder.

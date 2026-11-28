@@ -39,6 +39,13 @@ update = load_update()
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 
 
+@pytest.fixture(autouse=True)
+def current_ytdlp(monkeypatch):
+    """Every test's environment holds a yt-dlp newer than any floor unless it says otherwise, so
+    update() installs only what changed and nothing ever looks at the test Python's own yt-dlp."""
+    monkeypatch.setattr(update, "installed_version", lambda name: (9999,))
+
+
 # --- pure helpers ------------------------------------------------------------------------------
 
 def test_parse_version_orders_tags_numerically():
@@ -98,7 +105,8 @@ def install_calls(monkeypatch):
     calls = []
     # requirements.txt as the root alone, any other file as (root, name)
     monkeypatch.setattr(update, "install_requirements",
-                        lambda root, name="requirements.txt": calls.append(root if name == "requirements.txt" else (root, name)))
+                        lambda root, name="requirements.txt", reason=None:
+                        calls.append(root if name == "requirements.txt" else (root, name)))
     return calls
 
 
@@ -459,3 +467,83 @@ def test_install_requirements_never_touches_a_system_python(tmp_path, monkeypatc
     monkeypatch.setattr(update.subprocess, "call", lambda *a, **k: pytest.fail("pip must not run"))
     update.install_requirements(tmp_path)
     assert "pip install -r" in capsys.readouterr().out
+
+
+# --- yt-dlp held to its floor ------------------------------------------------------------------
+
+def test_requirement_floor_reads_the_yt_dlp_line():
+    assert update.requirement_floor("faster-whisper>=1.1.0\nyt-dlp[default]>=2026.11.23\n") == (2026, 11, 23)
+    assert update.requirement_floor("yt-dlp>=2025.11.12  # a comment\n") == (2025, 11, 12)
+    assert update.requirement_floor("YT-DLP[default] >= 2026.1.2\n") == (2026, 1, 2)
+    assert update.requirement_floor("# yt-dlp[default]>=2026.11.23\nnumpy>=1\n") is None
+    assert update.requirement_floor("yt-dlp-ejs>=0.8\nyt-dlp\n") is None
+    assert update.requirement_floor('yt-dlp>=2026.1.1; python_version < "3.11"\n') is None
+    real = (Path(__file__).resolve().parent.parent / "requirements.txt").read_text(encoding="utf-8")
+    assert update.requirement_floor(real), "the real file names a floor ensure_ytdlp() can read"
+
+
+def ensure_calls(monkeypatch, root, have, requirements="yt-dlp[default]>=2026.11.23\n"):
+    """A checkout whose requirements.txt is `requirements`, an environment holding yt-dlp `have`."""
+    write_checkout(root, requirements=requirements)
+    monkeypatch.setattr(update, "installed_version", lambda name: have if name == "yt-dlp" else None)
+    calls = []
+    monkeypatch.setattr(update, "install_requirements",
+                        lambda root, name="requirements.txt", reason=None: calls.append((name, reason)))
+    return calls
+
+
+def test_an_older_yt_dlp_installs_the_requirements_at_any_start(tmp_path, monkeypatch):
+    calls = ensure_calls(monkeypatch, tmp_path, (2026, 10, 26))
+    update.ensure_ytdlp(tmp_path, version_info=(3, 12, 6))
+    assert calls == [("requirements.txt",
+                      "yt-dlp 2026.10.26 is older than the 2026.11.23 Shisu-ko needs to download from YouTube")]
+    calls = ensure_calls(monkeypatch, tmp_path, None)
+    update.ensure_ytdlp(tmp_path, version_info=(3, 12, 6))
+    assert calls == [("requirements.txt", "yt-dlp is missing from this environment, and Shisu-ko needs 2026.11.23 or newer")]
+
+
+@pytest.mark.parametrize("have", [(2026, 11, 23), (2026, 11, 23, 4), (2027, 1, 5)])
+def test_a_yt_dlp_at_or_past_the_floor_installs_nothing(tmp_path, monkeypatch, have):
+    calls = ensure_calls(monkeypatch, tmp_path, have)
+    update.ensure_ytdlp(tmp_path, version_info=(3, 12))
+    assert calls == []
+    calls = ensure_calls(monkeypatch, tmp_path, (1,), requirements="yt-dlp[default]\n")  # no floor, nothing to hold
+    update.ensure_ytdlp(tmp_path, version_info=(3, 12))
+    assert calls == []
+
+
+def test_a_python_too_old_for_a_newer_yt_dlp_says_so_and_runs_no_pip(tmp_path, monkeypatch, capsys):
+    calls = ensure_calls(monkeypatch, tmp_path, (2026, 8, 19))
+    update.ensure_ytdlp(tmp_path, version_info=(3, 10, 12))
+    assert calls == []
+    out = capsys.readouterr().out
+    assert "yt-dlp 2026.8.19 is older than the 2026.11.23 Shisu-ko needs to download from YouTube" in out
+    assert "Python 3.11 or newer since 2026.10.26, and this environment runs 3.10" in out
+    assert "run setup.cmd / setup.sh again" in out
+
+
+def test_update_holds_yt_dlp_to_its_floor_whatever_the_update_found(tmp_path, monkeypatch, capsys):
+    write_checkout(tmp_path, requirements="yt-dlp[default]>=2026.11.23\n")
+    calls = install_calls(monkeypatch)
+    fake_github(monkeypatch, "v0.4.0", release_zip("0.4.0"))  # nothing newer to download
+    monkeypatch.setattr(update, "installed_version", lambda name: (2026, 10, 26))
+    assert update.update(tmp_path) is False
+    assert calls == [tmp_path]
+
+    def broken(name):
+        raise RuntimeError("metadata exploded")
+
+    monkeypatch.setattr(update, "installed_version", broken)
+    assert update.update(tmp_path) is False, "a check that fails never stops the start"
+    assert "checking the installed yt-dlp failed (metadata exploded)" in capsys.readouterr().out
+
+
+def test_install_requirements_names_the_file_when_it_did_not_change(tmp_path, monkeypatch, capsys):
+    pip = []
+    monkeypatch.setattr(update.subprocess, "call", lambda cmd: pip.append(cmd) or 0)
+    monkeypatch.setattr(update.sys, "prefix", "/venv")  # a venv, where installing is allowed
+    update.install_requirements(tmp_path, reason="yt-dlp 1 is older than the 2 Shisu-ko needs")
+    assert "yt-dlp 1 is older than the 2 Shisu-ko needs; installing server/requirements.txt ..." in capsys.readouterr().out
+    assert pip and pip[-1][-1].endswith("requirements.txt")
+    update.install_requirements(tmp_path)
+    assert "the Python requirements changed; installing them ..." in capsys.readouterr().out

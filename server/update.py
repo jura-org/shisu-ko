@@ -4,7 +4,9 @@
 run.cmd and run.sh run this first. A git clone is fast-forwarded to the branch it tracks
 (normally origin/main); a folder downloaded as a zip from GitHub is replaced file by file
 with the newest release. When server/requirements.txt changed, the new requirements are
-installed into the environment that runs this script (the venv under ~/.shisu-ko).
+installed into the environment that runs this script (the venv under ~/.shisu-ko), and so
+they are at any start that finds yt-dlp older than the floor that file names (pip then takes
+the newest yt-dlp there is). --no-update skips that too, with everything else here.
 
 Nothing here ever stops the server from starting: no network, local commits, local changes
 that would be overwritten, or any other failure just leave the current version in place and
@@ -37,6 +39,12 @@ FETCH_TIMEOUT = 60.0    # git fetch may have to negotiate a bit longer
 MAX_ZIP_BYTES = 64 * 1024 * 1024  # a release zip is a few MB; anything bigger is not ours
 KITSUNE_REQUIREMENTS = "requirements-kitsune.txt"
 REQUIREMENT_FILES = ("requirements.txt", KITSUNE_REQUIREMENTS)  # under server/, each installed when it changed
+# The oldest Python today's yt-dlp installs on (since 2026.10.26): YTDLP_MIN_PYTHON in server.py,
+# held equal by test_ytdlp_version.py.
+MIN_PYTHON = (3, 11)
+# requirements.txt's yt-dlp line, `yt-dlp[default]>=2026.11.23`: the floor ensure_ytdlp() holds the
+# environment to. A line with an environment marker is not this one.
+YTDLP_REQUIREMENT = re.compile(r"^\s*yt-dlp(?:\[[^\]]*\])?\s*>=\s*(\d[\d.]*)\s*(?:#.*)?$", re.MULTILINE | re.IGNORECASE)
 
 
 def say(message: str) -> None:
@@ -77,22 +85,73 @@ def looks_like_checkout(root: Path) -> bool:
     return (root / "server" / "server.py").is_file() and (root / "addon" / "manifest.json").is_file()
 
 
-def install_requirements(root: Path, name: str = "requirements.txt") -> None:
+def install_requirements(root: Path, name: str = "requirements.txt", reason: Optional[str] = None) -> None:
     """Install server/<name> into the interpreter running this script.
 
     requirements-kitsune.txt (the Kitsune models' transformers) only where kitsune_setup.py has
-    installed PyTorch: a Whisper-only venv never asked for it.
+    installed PyTorch: a Whisper-only venv never asked for it. `reason` says why, when it is not
+    that the file changed.
     """
     requirements = root / "server" / name
     if name == KITSUNE_REQUIREMENTS and importlib.util.find_spec("torch") is None:
         return
+    lead = f"{reason}; " if reason else "the Python requirements changed; "
     if sys.prefix == sys.base_prefix:  # not a venv: never touch a system Python
-        say(f"the Python requirements changed; install them with: python -m pip install -r {requirements}")
+        say(f"{lead}install {'them' if not reason else f'server/{name}'} with: python -m pip install -r {requirements}")
         return
-    say("the Python requirements changed; installing them ...")
+    say(f"{lead}installing {'them' if not reason else f'server/{name}'} ...")
     code = subprocess.call([sys.executable, "-m", "pip", "install", "-r", str(requirements)])
     if code != 0:
         say("installing the requirements failed; run setup.cmd / setup.sh again if the server does not start")
+
+
+def requirement_floor(text: str) -> Optional[tuple]:
+    """The yt-dlp version requirements.txt asks for at least, as a tuple; None when it names none."""
+    match = YTDLP_REQUIREMENT.search(text)
+    return parse_version(match.group(1)) or None if match else None
+
+
+def installed_version(name: str) -> Optional[tuple]:
+    """The installed version of the distribution `name` in the Python running this, None for none."""
+    try:
+        from importlib import metadata
+
+        return parse_version(metadata.version(name)) or None
+    except Exception:  # noqa: BLE001 - not installed, or metadata that cannot be read
+        return None
+
+
+def dotted(version: tuple) -> str:
+    return ".".join(map(str, version))
+
+
+def ensure_ytdlp(root: Path, version_info=None) -> None:
+    """Install requirements.txt when the environment's yt-dlp is missing or older than its floor.
+
+    yt-dlp is the requirement whose age breaks downloads: YouTube changes its player, a yt-dlp that
+    reads the new one follows within days, and Shisu-ko raises its floor. When the file changed
+    the update has already installed it; this catches an install that failed then (no network, a
+    Python too old) and an environment made some other way, at every start until it is right.
+    """
+    floor = requirement_floor(read_text(root / "server" / "requirements.txt"))
+    if floor is None:
+        return
+    have = installed_version("yt-dlp")
+    if have is not None and have >= floor:
+        return
+    if have is None:
+        found = f"yt-dlp is missing from this environment, and Shisu-ko needs {dotted(floor)} or newer"
+    else:
+        found = f"yt-dlp {dotted(have)} is older than the {dotted(floor)} Shisu-ko needs to download from YouTube"
+    version_info = tuple(sys.version_info if version_info is None else version_info)[:2]
+    if version_info < MIN_PYTHON:
+        say(found)
+        say(f"yt-dlp has needed Python {dotted(MIN_PYTHON)} or newer since 2026.10.26, and this environment runs "
+            f"{dotted(version_info)}: install a newer Python (on Debian and Ubuntu with its venv package too, "
+            f"python{dotted(MIN_PYTHON)}-venv), then run setup.cmd / setup.sh again, which makes the "
+            "environment anew with it")
+        return
+    install_requirements(root, reason=found)
 
 
 def report_extension_change(old_manifest: Optional[str], new_manifest: Optional[str]) -> None:
@@ -295,7 +354,11 @@ def skipped(argv: list[str], environ=os.environ) -> bool:
 
 
 def update(root: Path = ROOT) -> bool:
-    """Look for a newer version and install it. True when files changed; never raises."""
+    """Look for a newer version and install it, then hold yt-dlp to its floor (ensure_ytdlp()).
+
+    True when files changed; never raises.
+    """
+    changed = False
     try:
         if not looks_like_checkout(root):
             say(f"{root} is not a Shisu-ko checkout; skipping the update check")
@@ -303,12 +366,17 @@ def update(root: Path = ROOT) -> bool:
         if (root / ".git").exists():
             if shutil.which("git") is None:
                 say("this is a git checkout but git is not on the PATH; skipping the update check")
-                return False
-            return update_git(root)
-        return update_zip(root)
+            else:
+                changed = update_git(root)
+        else:
+            changed = update_zip(root)
     except Exception as exc:  # noqa: BLE001
         say(f"the update check failed ({exc}); starting the current version")
-        return False
+    try:
+        ensure_ytdlp(root)
+    except Exception as exc:  # noqa: BLE001
+        say(f"checking the installed yt-dlp failed ({exc}); starting the server all the same")
+    return changed
 
 
 def main(argv: Optional[list[str]] = None) -> int:

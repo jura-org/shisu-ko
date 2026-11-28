@@ -24,7 +24,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python-version: ["3.10", "3.12", "3.13"]
+        # The oldest is the oldest Python setup accepts, YTDLP_MIN_PYTHON in server.py: yt-dlp
+        # has needed 3.11 since 2026.10.26 (test_ytdlp_version.py holds the two together).
+        python-version: ["3.11", "3.12", "3.13"]
         include:
           # The Windows-only paths (the registry registration of the Start button's launcher,
           # the msvcrt instance lock, the .cmd wrapper and run.cmd) are skipped everywhere else.
@@ -44,7 +46,7 @@ jobs:
       - name: Install test dependencies
         run: pip install -r server/requirements-test.txt
       # The runtime dependencies are not needed by the tests, but every Python in the matrix
-      # must be able to install and import them: setup.cmd / setup.sh take whatever Python 3.10+
+      # must be able to install and import them: setup.cmd / setup.sh take whatever Python 3.11+
       # runs on the machine, so a version without wheels would fail the user, not CI.
       - name: Install and import the server's runtime dependencies
         run: |
@@ -52,6 +54,40 @@ jobs:
           python -c "import faster_whisper, av, yt_dlp, numpy"
       - name: Run server tests
         run: python -m pytest server/tests -v
+
+  old-environment:
+    # An environment setup made before 0.30.0 may run Python 3.10, and run.cmd / run.sh start
+    # update.py and server.py with it at every start until setup runs again. Both must still load
+    # there, or they could not say how to get out (yt-dlp needs 3.11: YTDLP_MIN_PYTHON).
+    name: Server on Python 3.10 (an environment from before 0.30.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+      - name: The entry points load, and the update and the server say what to do
+        shell: bash
+        run: |
+          for f in server/server.py server/update.py server/native_host.py; do
+            python -W error -c "import ast, sys; ast.parse(open(sys.argv[1], encoding='utf-8').read())" "$f"
+          done
+          python server/update.py --no-update
+          python -c "import sys; sys.path.insert(0, 'server'); import update; update.ensure_ytdlp(update.ROOT)" | tee update.out
+          grep -q "this environment runs 3.10" update.out
+          # The Start button's host runs on that Python too, at every popup status and start, and
+          # run.cmd / run.sh register it with it: in a profile of its own, so nothing real is touched.
+          (
+            export HOME="$(mktemp -d)"
+            export XDG_CONFIG_HOME="$HOME/xdg-config"
+            python server/native_host.py --register --verbose
+            python server/native_host.py --status | tee status.out
+            grep -q "Firefox registered at" status.out
+            python server/native_host.py --unregister --verbose
+          )
+          pip install numpy
+          python -c "import sys; sys.path.insert(0, 'server/tests'); from _serverlib import load_server; print(load_server().ytdlp_update_hint())" | tee hint.out
+          grep -q "this Python is 3.10" hint.out
 
   portal:
     name: Portal (${{ matrix.os }})

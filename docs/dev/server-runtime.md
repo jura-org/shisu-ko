@@ -317,10 +317,57 @@ refused this once) and serves the same video a minute later. The server retries 
   /sync after `retry_at` starts it again (`App.retry_due()`). Success, the language refusal and a
   live stream reset the count (`succeeded()`).
 - Never retried (`permanent`): a private, removed or unavailable video, members-only, an
-  unsupported URL, a missing JavaScript runtime, and the sign-in walls (bot check, age gate) when
-  no cookies are sent. With cookies the walls are transient: signing in to YouTube in that browser
-  cures them. Anything unrecognised counts as transient, as every failure did before. A permanent
-  error is asked again only of a viewer who comes back after `--idle-minutes`.
+  unsupported URL, a missing JavaScript runtime, the sign-in walls (bot check, age gate) when
+  no cookies are sent, and a player this yt-dlp cannot read (below). With cookies the walls are
+  transient: signing in to YouTube in that browser cures them. Anything unrecognised counts as
+  transient, as every failure did before. A permanent error is asked again only of a viewer who
+  comes back after `--idle-minutes`.
+- A player this yt-dlp cannot read (`PlayerUnreadable`, 0.30.0): YouTube's player hands out
+  JavaScript challenges (the n parameter, the signature) that yt-dlp solves in Deno or Node, and
+  when its solver fails (an outdated yt-dlp: in November 2026 every release before 2026.11.23
+  crashed on the new players with "a.addOnDisposeCallback is not a function") or finds no runtime
+  it supports, the formats go missing and the download fails on whatever YouTube said last.
+  That was "The page needs to be reloaded", which YouTube also answers on its own when yt-dlp
+  sends a player request with the wrong signature timestamp (`STALE_PLAYER_PHRASES`; 2026.08.19's
+  tv client got it with no warning before it, and 2026.11.23's "temporary STS workaround" is for
+  it). `YtdlpLogger.note()` keeps what yt-dlp says on the way: the verdict is only its line that a
+  challenge stayed unsolved after every runtime it has was tried (`UNSOLVED_PHRASES`; it drops the
+  formats behind it), while a runtime's own failure ('Error solving n challenge request using
+  "deno" provider: ...', which the next runtime may cure) is kept for the message alone, and one
+  that is the network's (`PLAYER_LOAD_PHRASE`: the player's script did not download) is no
+  verdict at all. `download_once()` turns into `PlayerUnreadable` the reload answer, and a
+  missing format (`MISSING_FORMAT_PHRASES`) after such a verdict (`unreadable_player()`: a sign-in
+  wall, a rate limit or a gone video stays YouTube's verdict, a 403 or a timeout stays transient,
+  and so do the language refusal and a 416); only those skip the second try with fresh URLs, which
+  a 403 on the formats that were left still gets, since they needed no solving. Signed in, yt-dlp
+  never says it found no runtime it supports (its signed-in clients all need one), so with a
+  challenge unsolved `usable_runtime()` asks the YoutubeDL's own runtime probes (`_js_runtimes`,
+  private), and none it takes makes the remedy a runtime (`no_runtime`). Waiting cures neither
+  cause and a new yt-dlp needs a new server, so it is permanent once two attempts in a row ended
+  so (`PLAYER_STRIKES`, `Session.unreadable`; the first gets the ordinary retry, which rides out a
+  runtime's crash or a one-off answer). The viewer reads "yt-dlp X cannot read YouTube's current
+  player: update yt-dlp (the server log says how), then restart the server", or that it finds no
+  runtime it supports on the server's PATH (`RUNTIME_PATH_NOTE`: a server the Start button starts
+  has the browser's PATH, which a runtime installed while the browser runs is not on yet), and
+  the log has yt-dlp's own line and the command for this install (`ytdlp_update_hint()`: pip in a
+  venv, a bare path on Windows where one runs in cmd.exe and PowerShell alike, a rebuild without
+  the build cache in Docker, `nix run --refresh`, and for a Python older than 3.11 a new
+  environment, since no yt-dlp as new as `YTDLP_MIN_VERSION` installs there: the newest for 3.10
+  is 2026.10.21). Both paths were reproduced against YouTube with the server's `Fetcher`:
+  2026.08.19 with its signed-in clients failed as reported, 2026.11.23 with its own downloaded the
+  audio.
+- The runtimes are found where yt-dlp finds them (`find_js_runtime()`, its `_find_exe()` order):
+  this Python's scripts folder first (a deno pip installed, the `yt-dlp[default,deno]` extra),
+  which `run.cmd` / `run.sh` never put on the PATH, then the PATH. `Fetcher.js_runtimes()` hands
+  yt-dlp deno always, as yt-dlp's own default does: an old node on the PATH must not leave out a
+  deno that works, and a deno that is not there is only a probe yt-dlp skips.
+- The start logs the yt-dlp it runs, from its metadata without importing it
+  (`installed_ytdlp_version()`, `ytdlp_status()`), and the runtimes it hands yt-dlp, without
+  claiming yt-dlp takes them (their versions decide that; `--check` asks yt-dlp's own probes,
+  `js_runtime_lines()`, of the runtime `--js-runtime` names when it names one). It warns when yt-dlp is older than `YTDLP_MIN_VERSION`, which
+  `server/requirements.txt` names as its floor. `update.py` holds the launcher's environment to
+  that floor (`ensure_ytdlp()`), so raising it is how a release brings a newer yt-dlp; the Nix
+  flake pins at least as new a source (`ytDlpVersion`, `test_ytdlp_version.py`).
 - The language refusal (`ForeignLanguage`) is not an error and never reaches any of this.
 - `/sync` adds `retrying` (bool) and `retry_in` (seconds, null when nothing is scheduled) to the
   answer of a session in `error`, and only there; every other answer keeps its keys.
@@ -328,7 +375,7 @@ refused this once) and serves the same video a minute later. The server retries 
   failed segments (`LIVE_MAX_ERRORS`) and `DashLiveSource` refreshes an expired URL on a 403; an
   error it leaves sets no `retry_at`, so the old rule applies, `--retry-after` after `error_at`.
 
-Tests: `server/tests/test_fetch_backoff.py`.
+Tests: `server/tests/test_fetch_backoff.py`, `server/tests/test_ytdlp_version.py`.
 
 ## How the Apple GPU works
 
@@ -792,8 +839,11 @@ it updated has `run.sh`, `setup.sh` and `portal.sh` without their executable bit
 update: the launchers' messages and the docs name `bash server/run.sh` and `bash server/setup.sh`,
 and `launch()` runs `bash run.sh`. Both paths reinstall `requirements.txt` into
 the running interpreter when it changed (only inside a venv) and point out a changed
-`addon/manifest.json` version. It always exits 0: the server must start even when the update
-fails. `--no-update` or `SHISUKO_NO_UPDATE=1` skips it; `server.py` accepts `--no-update` too
+`addon/manifest.json` version. After either, `ensure_ytdlp()` installs `requirements.txt` when
+the environment's yt-dlp is missing or older than its floor (pip takes the newest yt-dlp there
+is), so an install that failed is tried again at the next start; on a Python older than
+`MIN_PYTHON` it runs no pip and says how to get a newer one. It always exits 0: the server must
+start even when the update fails. `--no-update` or `SHISUKO_NO_UPDATE=1` skips all of it; `server.py` accepts `--no-update` too
 (`args.no_update`) so the launchers can pass all arguments through, and reads it, like the
 variable, as a reason to refuse `POST /update`.
 
