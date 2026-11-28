@@ -5150,7 +5150,10 @@ def mine_request(value) -> dict:
 FRAME_FORMAT = "bestvideo[height<=720][vcodec^=avc1]/bestvideo[height<=720]/best[height<=720]"
 FRAME_HLS_FORMAT = "bestvideo[protocol=m3u8_native][height<=720][vcodec^=avc1]"
 FRAME_HLS_MAX_BYTES = 16 * 1024 * 1024
-FRAME_REMOTE_TIMEOUT = 8.0
+# How long an open or a read of the stream may wait: av.open()'s timeout and the HLS segment's
+# socket timeout. 8 s cut off a direct open that 30 s served (2026-11-28), and the picture is
+# made ahead of its card (Premine), so a slow stream costs no viewer a wait.
+FRAME_OPEN_TIMEOUT = 30.0
 FRAME_STREAM_TTL = 4 * 3600.0  # googlevideo URLs live about 6 h
 FRAME_FRESH = 120.0  # a stream URL this young is not re-resolved when it fails to open
 # A resolve that raised (YouTube's bot check, the network) is tried again after this; a verdict
@@ -5188,18 +5191,28 @@ def encode_jpeg(frame) -> bytes:
     return data
 
 
+URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>]+")
+
+
+def without_urls(exc: BaseException) -> str:
+    """An error's text for the log with every URL in it replaced: a googlevideo URL carries the
+    viewer's IP address and a signature, and server.log gets pasted into issues."""
+    text = URL_IN_TEXT_RE.sub("<url>", str(exc)).strip()
+    return text[:160] or type(exc).__name__
+
+
 def frame_jpeg(source, t: float, *, relative: bool = False) -> bytes:
-    """A JPEG at `t`; for an HLS segment, measure from its first decoded frame."""
+    """A JPEG of the first frame at or after `t` seconds of `source`: a stream URL, a file, or a
+    file-like object. `relative`: `t` counts from the source's first frame (an HLS segment, whose
+    timestamps continue the whole stream's); else it is the stream's own time, reached by a seek."""
     try:
         import av
     except ImportError:
         raise FrameUnavailable("PyAV is not installed in this Python") from None
     try:
-        remote = isinstance(source, str) and source.startswith(("http://", "https://"))
-        timeout = FRAME_REMOTE_TIMEOUT if remote else 30
-        container = av.open(source, timeout=timeout, options={"request_size": str(FRAME_REQUEST_SIZE)})
+        container = av.open(source, timeout=FRAME_OPEN_TIMEOUT, options={"request_size": str(FRAME_REQUEST_SIZE)})
     except Exception as exc:  # noqa: BLE001 - av.error.* and OSError alike: the stream did not open
-        raise FrameUnavailable(f"the video stream did not open ({type(exc).__name__})") from None
+        raise FrameUnavailable(f"the video stream did not open ({without_urls(exc)})") from None
     with container:
         stream = container.streams.video[0]
         base = stream.time_base
@@ -5321,13 +5334,18 @@ class FrameGrabber:
                 self.streams[video_id] = (None, now, str(exc), FRAME_RETRY if hls else FRAME_STREAM_TTL)
                 raise
             except Exception as exc:  # noqa: BLE001 - yt-dlp raises its own types; all mean no picture
-                reason = f"the stream did not resolve ({type(exc).__name__})"
+                reason = f"the stream did not resolve ({without_urls(exc)})"
                 self.streams[video_id] = (None, now, reason, FRAME_RETRY)
                 raise FrameUnavailable(reason) from None
             self.streams[video_id] = (url, now, None, FRAME_STREAM_TTL)
             return url
 
     def grab(self, video_id: str, t: float) -> bytes:
+        """The JPEG at `t`. A stream that will not open is resolved once more when its URL is older
+        than FRAME_FRESH (an expired URL), and then the HLS segment at `t` is tried: yt-dlp hands out
+        direct URLs that answer 403 (two of four anonymous resolves of one video on 2026-11-28),
+        while the HLS playlist of the same resolve still serves the frame. Once HLS has served it,
+        the video's slot holds the HLS source, so its later pictures skip the direct stream."""
         source = self.stream(video_id)
         try:
             return self.decode_source(source, t)
@@ -5352,11 +5370,11 @@ class FrameGrabber:
 
         url, offset = source.segment_at(t)
         try:
-            with YoutubeDL({"quiet": True, "socket_timeout": FRAME_REMOTE_TIMEOUT}) as ydl:
+            with YoutubeDL({"quiet": True, "socket_timeout": FRAME_OPEN_TIMEOUT}) as ydl:
                 data = self.read_hls(ydl, url, source.headers)
             return frame_jpeg(io.BytesIO(data), offset, relative=True)
-        except Exception as exc:  # noqa: BLE001 - the frame is optional, and URLs must stay out of logs
-            raise FrameUnavailable(f"HLS frame unavailable ({type(exc).__name__})") from None
+        except Exception as exc:  # noqa: BLE001 - the frame is optional; without_urls() keeps URLs out of the log
+            raise FrameUnavailable(f"HLS frame unavailable ({without_urls(exc)})") from None
 
 
 # --------------------------------------------------------------------------- mining: media made ahead

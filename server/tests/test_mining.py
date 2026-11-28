@@ -975,6 +975,23 @@ def test_a_failed_direct_stream_uses_the_hls_segment_at_the_cue(tmp_path, monkey
                         "https://media.example/v/a.ts"]
 
 
+def test_a_frame_failure_keeps_its_words_but_not_its_urls():
+    leak = OSError("[Errno 858797304] Server returned 403 Forbidden (access denied): "
+                   "'https://rr3---sn-x.googlevideo.com/videoplayback?ip=203.0.113.7&sig=AB'")
+    assert server.without_urls(leak) == "[Errno 858797304] Server returned 403 Forbidden (access denied): '<url>'"
+    wall = RuntimeError("ERROR: [youtube] abc: Sign in to confirm you're not a bot")
+    assert server.without_urls(wall) == str(wall)
+    assert server.without_urls(TimeoutError()) == "TimeoutError"
+    assert len(server.without_urls(RuntimeError("x" * 500))) == 160
+
+    def refuse(video_id):
+        raise wall
+
+    frames = server.FrameGrabber(resolve=refuse)
+    with pytest.raises(server.FrameUnavailable, match="Sign in to confirm you're not a bot"):
+        frames.grab(VIDEO, 5.0)
+
+
 @pytest.mark.parametrize("tag", ["#EXT-X-KEY:METHOD=AES-128", "#EXT-X-DISCONTINUITY", "#EXT-X-MAP:URI=init.mp4"])
 def test_the_hls_fallback_skips_unsupported_segments(tag):
     with pytest.raises(server.FrameUnavailable, match="unsupported HLS"):

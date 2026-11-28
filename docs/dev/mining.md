@@ -310,12 +310,22 @@ FFmpeg before 8 ignores the option and is slow again. A URL is kept per video fo
 (4 h). A verdict (`FrameUnavailable`: DRM via `has_drm`, a live stream, no stream up to 720p) is
 kept as long, so it costs one resolve, not one per card; any other failure (YouTube's bot check, the
 network) is kept for `FRAME_RETRY` (10 min) and then tried again. A kept URL that no longer opens
-and is older than `FRAME_FRESH` (120 s) gets one fresh resolve. The remote reader times out after
-`FRAME_REMOTE_TIMEOUT` so an unreachable stream cannot hold the fallback for 30 s. If the direct stream still fails,
-the grabber tries the H.264 HLS media playlist. It selects the segment by the sum of earlier
-segment durations and decodes relative to that segment's first frame. The playlist is cached in
-the same slot, so subsequent frames can use it without another direct-stream attempt. A
-live stream gets no picture: its past frames are not there to seek to. `--mine-picture off` builds
+and is older than `FRAME_FRESH` (120 s) gets one fresh resolve.
+
+When the direct stream still will not open, the grabber resolves the video's H.264 HLS media
+playlist (`FRAME_HLS_FORMAT`, `hls_frame_segments()`: an on-demand playlist of plain segments,
+nothing encrypted, no init section, no discontinuity), picks the segment holding the time by the
+sum of the segment durations before it (`HlsFrameSource.segment_at()`), reads that one segment
+(at most `FRAME_HLS_MAX_BYTES`, 16 MB) and decodes from its first frame (`frame_jpeg(relative=True)`,
+the phone portal's way of cutting a frame from the segment its player shows). The video's slot
+then holds the HLS source, so its later pictures skip the direct stream. The reason is measured:
+on 2026-11-28 two of four anonymous resolves of one video gave a direct URL that answered 403 at
+once, and the HLS segment gave the same frame byte for byte; four frames of two videos taken
+both ways matched (a mean grey difference of 0.0 and 0.8 of 255). The open waits
+`FRAME_OPEN_TIMEOUT` (30 s): 8 s cut off a direct open that 30 s served, and the premine makes the
+picture before its card exists anyway. A failure is logged without its URLs (`without_urls()`): a
+googlevideo URL carries the viewer's IP address, and logs get pasted into issues. A live stream
+gets no picture: its past frames are not there to seek to. `--mine-picture off` builds
 the miner without a grabber, and nothing is resolved.
 
 The extension's pre-mined frames and clips (the background's `premined`) are gone with it; the

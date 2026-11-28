@@ -442,7 +442,9 @@ AGENTS.md states each rule in a line or two; this is the full text of each, with
 - A mined card's picture comes from YouTube's stream through yt-dlp (`FrameGrabber`), not from the
   browser: a DRM-protected video, or one yt-dlp cannot resolve, gets the audio alone. A DRM,
   live or no-stream verdict is kept for the stream's 4 hours; any other failed resolve for
-  `FRAME_RETRY` (10 min).
+  `FRAME_RETRY` (10 min). A direct URL can answer 403 while the same video's HLS playlist serves
+  the frame (two of four anonymous resolves of one video on 2026-11-28, the same frame byte for
+  byte): the grabber then cuts the picture from the HLS segment at that time (`mining.md`).
 - The native server and the container both use port 8790; run one at a time.
 - Firefox runs a `.cmd` native host through `cmd.exe /s /c "<host> <manifest path> <extension id>"`,
   Chrome through `cmd.exe` too, with the extension's origin and, on Windows,

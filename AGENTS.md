@@ -600,6 +600,8 @@ Full text: `docs/dev/invariants-and-gotchas.md`.
   the browser: a DRM-protected video, or one yt-dlp cannot resolve, gets the audio alone. A DRM,
   live or no-stream verdict is kept for the stream's 4 hours; any other failed resolve for
   `FRAME_RETRY` (10 min), so a bot check or a network blip does not cost the afternoon's pictures.
+  A direct URL can answer 403 while the same video's HLS playlist serves the frame (two of four
+  anonymous resolves on 2026-11-28): the grabber then cuts it from the HLS segment at that time.
 - The native server and the container both use port 8790; run one at a time.
 - Firefox and Chrome run a `.cmd` native host through `cmd.exe`: the wrapper must print nothing
   (`@echo off` first), the host must accept the browsers' arguments (Firefox's two, Chrome's origin
