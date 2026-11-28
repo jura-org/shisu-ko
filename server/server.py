@@ -5394,8 +5394,14 @@ def clip_span(cue: dict, pad_ms: int) -> tuple:
     return start, max(start + 0.3, float(cue["end"]) + pad)
 
 
+# anki.context: a neighbour joins the mined line only across a pause this short (seconds).
+MINE_CONTEXT_GAP = 1.5
+
+
 def mining_neighbors(cues: list, cue: dict) -> tuple:
-    """One cue on each side, stopping at a long pause or a two-speaker seam."""
+    """(cue before, cue after) for anki.context, either None: a neighbour more than MINE_CONTEXT_GAP
+    away, or one holding seam_for()'s newline (two utterances, maybe two speakers), is left out,
+    and a cue holding one gets none at all."""
     if "\n" in cue["text"]:
         return None, None
     ordered = sorted(cues, key=lambda item: item["start"])
@@ -5405,9 +5411,9 @@ def mining_neighbors(cues: list, cue: dict) -> tuple:
         return None, None
     before = ordered[index - 1] if index else None
     after = ordered[index + 1] if index + 1 < len(ordered) else None
-    if before and ("\n" in before["text"] or cue["start"] - before["end"] > 1.5):
+    if before and ("\n" in before["text"] or cue["start"] - before["end"] > MINE_CONTEXT_GAP):
         before = None
-    if after and ("\n" in after["text"] or after["start"] - cue["end"] > 1.5):
+    if after and ("\n" in after["text"] or after["start"] - cue["end"] > MINE_CONTEXT_GAP):
         after = None
     return before, after
 
@@ -5761,6 +5767,9 @@ class Miner:
         return key, grow_sentence(have, text)
 
     def mining_context(self, s: Session, settings: dict, cue: dict, fields: dict, sentence_key, sentence):
+        """(span, sentence HTML, file-name suffix) of the cue with its neighbours, or None: anki.context
+        off, no neighbour, a clip over MAX_CLIP_SECONDS, or a sentence field holding neither this
+        cue nor a fragment of it (the viewer's own text stays, as with grow_sentence())."""
         if not settings.get("context") or not sentence_key:
             return None
         have = field_value(fields, sentence_key)
@@ -5794,7 +5803,7 @@ class Miner:
         base = f"shisuko_{s.video_id}_{int(round(float(cue['start']) * 1000))}"
         update, notes = {}, []
         ready = self.premine.take(s, cue, settings)
-        contextual = False
+        plain_sentence, contextual = sentence, False
         if audio_key:
             context = self.mining_context(s, settings, cue, fields, sentence_key, sentence)
             clip = self.clip(s, context[0], settings) if context else None
@@ -5825,14 +5834,30 @@ class Miner:
             return self.outcome(s, nonce, "no_note", f"The {what} card is no longer in Anki; nothing attached", note_id)
         update = {key: value for key, value in update.items() if field_value(latest["fields"], key) == field_value(fields, key)}
         if contextual and not (audio_key in update and sentence_key in update):
-            update.pop(audio_key, None)
-            update.pop(sentence_key, None)
+            # The longer clip and the longer sentence go in together or not at all. The field
+            # changed meanwhile keeps its change; the other gets what the line alone would give.
+            contextual = False
+            if sentence_key in update:
+                if plain_sentence is None:
+                    del update[sentence_key]
+                else:
+                    update[sentence_key] = plain_sentence
+            if audio_key in update:
+                plain = ready["clip"] or self.clip(s, cue, settings)
+                if plain is None:
+                    del update[audio_key]
+                    notes.append("no audio")
+                else:
+                    data, _, ext = plain
+                    update[audio_key] = f"[sound:{escape_html(self.store(f'{base}.{ext}', data))}]"
         if not update:
             return self.outcome(s, nonce, "error", f"Nothing to attach to the {what} card"
                                 + (f" ({'; '.join(notes)})" if notes else ""), note_id)
         self.call("updateNoteFields", {"note": {"id": note_id, "fields": update}}, ANKI_REQUEST_TIMEOUT)
-        if sentence_key in update and field_value(fields, sentence_key):
-            notes.insert(0, "neighboring subtitles included" if contextual else "sentence extended to the whole line")
+        if contextual:
+            notes.insert(0, "with the lines either side")
+        elif sentence_key in update and field_value(fields, sentence_key):
+            notes.insert(0, "sentence extended to the whole line")
         message = f"Added {' + '.join(update)} to the {what} Anki card" + (f" ({'; '.join(notes)})" if notes else "")
         log.info("[%s] anki mine: %s (note %d, line at %.2f s)", s.video_id, message, note_id, float(cue["start"]))
         return self.outcome(s, nonce, "attached", message, note_id)

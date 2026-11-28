@@ -425,7 +425,8 @@ def test_context_expands_audio_and_sentence_but_keeps_the_selected_image(rig):
     rig.miner.premine.run_once(wait=0)
     nid = fresh_id()
     rig.anki.add(nid, note_fields(Sentence=LINES[1]["text"]))
-    assert rig.miner.attach_new(nid)["ok"]
+    event = rig.miner.attach_new(nid)
+    assert event["ok"] and "with the lines either side" in event["message"]
     assert rig.clips == [(VIDEO, 12.8, 15.2, "mp3"), (VIDEO, 9.8, 18.2, "mp3")]
     assert rig.grabs == [(f"stream-{VIDEO}", 13.75)]
     fields = rig.anki.notes[nid]
@@ -453,8 +454,30 @@ def test_context_preserves_a_sentence_edited_while_the_clip_is_cut(rig):
             rig.anki.notes[nid]["Sentence"]["value"] = "Own sentence"
 
     rig.anki.on_update = edit_on_second_read
+    event = rig.miner.attach_new(nid)
+    assert event["ok"] and "either side" not in event["message"]
+    # The edit stays, and the audio is the line's own clip, not the longer one cut for the context.
+    assert rig.anki.updates[-1]["fields"].keys() == {"Picture", "SentenceAudio"}
+    assert rig.anki.notes[nid]["Sentence"]["value"] == "Own sentence"
+    assert rig.anki.notes[nid]["SentenceAudio"]["value"] == f"[sound:shisuko_{VIDEO.lower()}_13000.mp3]"
+
+
+def test_context_gives_the_plain_grown_sentence_when_the_audio_was_filled_meanwhile(rig):
+    rig.session(settings={"context": True})
+    nid = fresh_id()
+    rig.anki.add(nid, note_fields(Sentence="テスト字幕"))
+    reads = []
+
+    def fill_on_second_read():
+        reads.append(1)
+        if len(reads) == 2:
+            rig.anki.notes[nid]["SentenceAudio"]["value"] = "[sound:own.mp3]"
+
+    rig.anki.on_update = fill_on_second_read
     assert rig.miner.attach_new(nid)["ok"]
-    assert rig.anki.updates[-1]["fields"].keys() == {"Picture"}
+    assert rig.anki.updates[-1]["fields"].keys() == {"Picture", "Sentence"}
+    assert rig.anki.notes[nid]["Sentence"]["value"] == LINES[1]["text"]  # grown to the line, no neighbours
+    assert rig.anki.notes[nid]["SentenceAudio"]["value"] == "[sound:own.mp3]"
 
 
 def test_only_empty_fields_are_filled(rig):

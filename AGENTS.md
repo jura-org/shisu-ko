@@ -221,12 +221,15 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   `anki_sync: {state, last, error}`. The extension's `enabled` has no say in it. Detail:
   `docs/dev/server-runtime.md`, "How the Anki sync after mining works".
 - The server attaches; the extension never writes to Anki. `Miner` in `server.py` gives a note
-  Yomitan made its line's audio and picture, in empty fields only. Normally a filled sentence field
-  can only grow through `grow_sentence()`: a fragment of the matched cue (Yomitan cuts at
+  Yomitan made its line's audio and picture, in empty fields only. The writes into a filled field
+  are two. `grow_sentence()`: a sentence that is a fragment of the matched cue (Yomitan cuts at
   。！？) becomes the cue's row, escaped, with Yomitan's `<b>` kept and never past the newline
-  seam; any other text stays. With `anki.context` on, nearby cues can extend a matched sentence
-  and its new audio together. A field that changed between the first read and the write is never
-  written. The viewer's own mine reaches it as `/sync`'s `mine`. `addon/tests/settings.test.js` holds that no file in `addon/` names `updateNoteFields`,
+  seam; any other text stays. And, only with `/sync`'s opt-in `anki.context`
+  (`Miner.mining_context()`), that sentence, or Yomitan's own when it is the whole cue, between
+  the cues either side (`mining_neighbors()`: within `MINE_CONTEXT_GAP`, none across a newline
+  seam), written only together with the clip of the same span; when one of the two changed
+  meanwhile, the other gets what the line alone gives. A field that changed between the first
+  read and the write is never written. The viewer's own mine reaches it as `/sync`'s `mine`. `addon/tests/settings.test.js` holds that no file in `addon/` names `updateNoteFields`,
   `storeMediaFile` or `addNote`, and that `browser.downloads` is used by `saveMine()` alone: the
   no-Anki fallback, which saves the line's `/clip` audio and the frame the tab drew at the mine to
   `Downloads/shisu-ko-mining` when the server's mine answer is `unreachable` or `off`. `--mine auto|off` decides it, off by default
@@ -378,9 +381,12 @@ lines of 3 videos; `Miner.attach_new()` matches a fresh note to a watched sessio
 (`best_cue()`, the port of 0.21.1's `match.js`, `MIN_SIMILARITY` 0.6) and `Miner.attach()` writes
 its empty fields, with the media made ahead or, failing that, made then; `Miner.mine_now()` takes
 `/sync`'s `mine`; `FrameGrabber` takes the picture from YouTube's stream, in bounded ranges
-(`FRAME_REQUEST_SIZE`: googlevideo trickles an open-ended one). A mined card gets exactly the cue:
-`Miner.clip()` cuts that cue's start to end, `grow_sentence()` grows Yomitan's fragment to that cue
-and no further, and cues are never rejoined by `seg`. In `content.js`, `ankiForSync()` builds
+(`FRAME_REQUEST_SIZE`: googlevideo trickles an open-ended one), or, when that stream will not
+open, from the HLS media playlist's segment at that time (`hls_frame_segments()`,
+`HlsFrameSource`: one whole segment, at most `FRAME_HLS_MAX_BYTES`). A mined card gets exactly the
+cue unless `anki.context` asks for the cues either side: `Miner.clip()` cuts that cue's start to
+end, `grow_sentence()` grows Yomitan's fragment to that cue and no further, and cues are never
+rejoined by `seg`. In `content.js`, `ankiForSync()` builds
 `/sync`'s `anki`, `mineCue()` / `pendingMine()` send a mine until `takeMined()` reads its answer.
 
 **Word colours** (`docs/dev/word-colours.md`). `DeckIndexes` / `DeckIndex` in `server.py` read

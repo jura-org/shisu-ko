@@ -81,7 +81,9 @@ AGENTS.md states each rule in a line or two; this is the full text of each, with
 - The server attaches; the extension never writes to Anki. `Miner` in `server.py` fills a new
   Yomitan note's empty picture and audio fields and never overwrites a filled one but the
   sentence: `grow_sentence()` replaces a fragment of the matched cue (Yomitan cuts at 。！？) with
-  the cue's row, Yomitan's `<b>` kept, and leaves any other text alone (see `mining.md`); the viewer's
+  the cue's row, Yomitan's `<b>` kept, and leaves any other text alone, and only `/sync`'s opt-in
+  `anki.context` puts the cues either side around that sentence, together with their clip (see
+  `mining.md`, "The lines either side"); the viewer's
   own mine reaches it as `/sync`'s `mine`, so mining added no endpoint. `addon/tests/settings.test.js`
   holds that no file in `addon/` names `updateNoteFields`, `storeMediaFile` or `addNote`, and
   that `browser.downloads` is called from `downloadBytes()` alone, for `saveMine()`: the no-Anki

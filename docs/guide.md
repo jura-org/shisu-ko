@@ -58,9 +58,11 @@ beside it) pauses the same way, and leaving it for the page around it resumes th
 
 The server mines, not the extension. A card gets two things for its line: an MP3 clip of that
 line's audio, cut from the original track with a little padding on both sides, and a picture of
-the video a moment into the line. By default the clip covers just that subtitle. In **Anki, clips and
-server**, **Include neighboring subtitles in mined text and audio** can add the previous and next
-subtitles within 1.5 seconds. The picture still comes from the selected subtitle.
+the video a moment into the line. The clip covers exactly the seconds of that one subtitle,
+unless you turn on **Include neighbouring subtitles in a mined card** in **Anki, clips and
+server**: then the card's sentence and audio also take the subtitle just before and the one just
+after, each only when no more than 1.5 seconds of pause lies between. The picture stays the line's
+own, and a card saved to Downloads without Anki keeps the line alone.
 
 **Anki.** Normally you never trigger mining at all:
 

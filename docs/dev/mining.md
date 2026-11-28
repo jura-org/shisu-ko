@@ -208,14 +208,11 @@ attached to to `DeckIndexes.note_mined()`, which learns the note's deck (see `wo
 
 ### What a mined card gets
 
-By default the mine uses the cue that was on screen. The clip runs from that cue's `start` to its `end`,
+The cue that was on screen, and nothing more, unless the viewer asks for the lines either side
+(below). The clip runs from that cue's `start` to its `end`,
 padded by `pad_ms` (`Miner.clip()`), and the picture is taken at `frame_time(start, end)`, a
 little into the line. A mine by hand names the cue by id; an automatic attach takes the cue the
 matcher picked. Cues are never rejoined by `seg`.
-
-With `anki.context` on, the server may add one nearby cue on either side across a gap of at most
-1.5 seconds, stopping at a speaker seam. The expanded clip is cut on demand and written together
-with the expanded sentence, using the selected cue's picture from the normal premine cache.
 
 They used to be, on the premise that a Whisper segment is a sentence. It is not, and there is no
 second signal to fall back on. Whisper punctuates a fluent narrator barely at all (7 marks in
@@ -224,20 +221,46 @@ second signal to fall back on. Whisper punctuates a fluent narrator barely at al
 and a clause that was never displayed. The VAD is a worse witness, not a better one: Silero cuts
 at 300 ms of silence, a breath, and that narrator ran 14.26 s across three cues between breaths.
 
-Without context enabled, Yomitan's sentence grows to the cue (`grow_sentence()`, the port of 0.21.1's
+Yomitan's sentence grows to the cue, never past it (`grow_sentence()`, the port of 0.21.1's
 `extendSentenceField()`; `test_mining.py` holds its old cases). Yomitan cuts the sentence it puts
 on a card out of the line on screen at 。！？, so a cue holding two sentences gives the card one
 of them. When the card's sentence, normalised as the matcher does, is a strict piece of the cue,
 the field gets the cue's text, escaped, with Yomitan's `<b>` around the same word (plain when the
 word cannot be found in the raw text). Anything else, the whole cue already or text the viewer
-wrote, is left alone. It is the one write into a filled field, and it is safe for the same
-reason: only text that the cue itself contains is ever replaced, and only by that cue.
+wrote, is left alone. Without `anki.context` it is the one write into a filled field, and it is
+safe for the same reason: only text that the cue itself contains is ever replaced, and only by
+that cue.
 
 A merged cue can hold two utterances either side of the newline `seam_for()` put between them,
 and Yomitan ends its sentence at that newline, so the grow stops at the row the fragment came
 from. `match_normalize()` strips whitespace, so the seam is invisible to the comparison and
 `grow_sentence()` splits on it itself; without that it put the other speaker's line on the card,
 which is the one thing the seam exists to prevent.
+
+### The lines either side (`anki.context`)
+
+Off by default. The popup's **Include neighbouring subtitles in a mined card** sends `/sync`'s
+`anki.context: true` (`ankiForSync()` leaves the key out otherwise), and only then does a card
+get more than its line. `mining_neighbors()` takes one cue on each side in time, each only
+across a pause of at most `MINE_CONTEXT_GAP` (1.5 s) and only when it holds no `seam_for()`
+newline; a line holding one gets no neighbours at all, since the newline may be a change of
+speaker. This is not the `seg` rejoin above coming back: the viewer asked for the lines around
+the one they mined, and gets the lines they saw, not a clause cut by Whisper's segmenting.
+
+`Miner.mining_context()` adds them only where the line's own sentence would be written or
+already is the whole line: an empty sentence field the settings name, a fragment
+`grow_sentence()` grows, or Yomitan's sentence equal to the cue. Text of the viewer's own stays,
+and so does a span whose padded clip would run past `MAX_CLIP_SECONDS`. The sentence becomes the
+three rows joined by `<br>`, the neighbours escaped; the clip runs from the first one's start to
+the last one's end, padded as usual, under its own file name (`-context-<start ms>-<end ms>`).
+It is cut when the card is attached, since the premined clip is the line's alone, so such a card
+takes as long as one mined without the premine. The picture is the line's own.
+
+The longer clip and the longer sentence go in together or not at all. When the read just before
+the write finds one of the two fields changed, that field keeps the change and the other gets
+what the line alone would have given it: the line's own clip, or the grown sentence (nothing,
+when the sentence already was the whole line). The toast adds "with the lines either side" when
+both went in. The phone portal and the no-Anki fallback (`saveMine()`) save the line alone.
 
 ### Matching a card to its subtitle (`best_cue()` in `server.py`)
 
