@@ -2922,8 +2922,9 @@ def ytdlp_status(version: Optional[str], runtimes: list) -> tuple:
     does not import yt-dlp to ask, so the line names them without claiming yt-dlp uses them.
     """
     if version is None:
+        # The same command as for an old one: a bare `pip` would install into some other Python.
         return logging.WARNING, ("yt-dlp is not installed, so nothing can be downloaded: run setup.cmd / "
-                                 "setup.sh, or pip install -r server/requirements.txt")
+                                 f"setup.sh, or {ytdlp_update_hint()}")
     if ytdlp_behind(version):
         return logging.WARNING, (f"yt-dlp {version} is older than {YTDLP_MIN_VERSION}, the first that reads "
                                  f"YouTube's current player, and downloads fail with it: {ytdlp_update_hint()}")

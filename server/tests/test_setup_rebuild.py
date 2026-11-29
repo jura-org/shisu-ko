@@ -32,6 +32,10 @@ def sh_rebuild_lines() -> str:
     return text[start:text.index("\nfi\n", create) + len("\nfi\n")]
 
 
+# The probe setup.sh asks an existing environment's Python: is it 3.11 or newer, with pip.
+SH_PROBE = "import sys, pip; sys.exit(sys.version_info < (3, 11))"
+
+
 def run_sh(tmp_path, state, ensurepip=True):
     """Run those lines with VENV in `state` (none, healthy, old, no-pip-or-python, dangling); returns
     (the finished process, PY's -m venv calls, whether the marker in VENV survived)."""
@@ -53,7 +57,10 @@ def run_sh(tmp_path, state, ensurepip=True):
         if state != "dangling":  # dangling: bin/python points at a Python that is gone
             (venv / "bin").mkdir()
             stub = venv / "bin" / "python"
-            stub.write_text(f"#!/bin/sh\nexit {0 if state == 'healthy' else 1}\n", encoding="utf-8")
+            # The stand-in answers setup.sh's own probe and nothing else: a probe that loses its pip
+            # or its floor reaches exit 97, so the healthy environment is rebuilt and the test fails.
+            stub.write_text("#!/bin/sh\n" f'[ "$1" = "-c" ] && [ "$2" = "{SH_PROBE}" ] || exit 97\n'
+                            f"exit {0 if state == 'healthy' else 1}\n", encoding="utf-8")
             stub.chmod(0o755)
     script = f'set -euo pipefail\nVENV="{venv}"\nPY="{py}"\n{sh_rebuild_lines()}echo END\n'
     done = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60)
