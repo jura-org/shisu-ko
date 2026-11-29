@@ -317,14 +317,20 @@ playlist (`FRAME_HLS_FORMAT`, `hls_frame_segments()`: an on-demand playlist of p
 nothing encrypted, no init section, no discontinuity), picks the segment holding the time by the
 sum of the segment durations before it (`HlsFrameSource.segment_at()`), reads that one segment
 (at most `FRAME_HLS_MAX_BYTES`, 16 MB) and decodes from its first frame (`frame_jpeg(relative=True)`,
-the phone portal's way of cutting a frame from the segment its player shows). The video's slot
-then holds the HLS source, so its later pictures skip the direct stream. The reason is measured:
+the phone portal's way of cutting a frame from the segment its player shows). Once the HLS source
+has served a frame it takes the video's slot, so its later pictures skip the direct stream, until
+it too fails once older than `FRAME_FRESH` and the direct stream is resolved anew. A fallback that
+fails goes to `hls_failed`, apart from the slot: the direct URL stays (one timed-out open of a
+working URL must not cost ten minutes of pictures), and no HLS resolve is tried for that video
+for `FRAME_RETRY`, so a direct URL that keeps answering 403 costs no resolve per card. The reason is measured:
 on 2026-11-28 two of four anonymous resolves of one video gave a direct URL that answered 403 at
 once, and the HLS segment gave the same frame byte for byte; four frames of two videos taken
 both ways matched (a mean grey difference of 0.0 and 0.8 of 255). The open waits
 `FRAME_OPEN_TIMEOUT` (30 s): 8 s cut off a direct open that 30 s served, and the premine makes the
 picture before its card exists anyway. A failure is logged without its URLs (`without_urls()`): a
-googlevideo URL carries the viewer's IP address, and logs get pasted into issues. A live stream
+googlevideo URL carries the viewer's IP address, and logs get pasted into issues. That covers a
+seek or a read that fails after the open, which `frame_jpeg()` turns into `FrameUnavailable`
+too, so `grab()` tries its fallbacks for it as for a failed open. A live stream
 gets no picture: its past frames are not there to seek to. `--mine-picture off` builds
 the miner without a grabber, and nothing is resolved.
 

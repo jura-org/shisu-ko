@@ -83,7 +83,9 @@ made a few lines later, or while the video kept playing, still gets the right au
 The server only touches a card made in the last three minutes, while a video was syncing, whose
 sentence matches one of that video's lines. It fills only empty fields, with one exception: when
 Yomitan cut the card's sentence short at a 。 or ！ inside the line, the server writes the whole
-line in its place, keeping Yomitan's bold word. It reads the card again right before writing,
+line in its place, keeping Yomitan's bold word. With **Include neighbouring subtitles in a mined
+card** on, a sentence that is the line, or a piece of it, becomes that line between the
+subtitles either side; text of your own is still never touched. It reads the card again right before writing,
 leaves a field you changed meanwhile alone, and judges each card once. Several cards appearing at
 once (an import, a sync from another device) are left alone, and so is a card without a sentence.
 A card that matches no line is left alone too (the server log says why only with
@@ -104,8 +106,8 @@ Japanese mining note types, and match whatever case your note type writes them i
 `sentenceAudio` in Eminent); change them in the popup when yours are named differently. The popup
 sends them to the server with every `/sync`. An optional sentence field is filled with the
 subtitle text by a mine by hand, and only when it is empty. A sentence Yomitan cut short grows to
-the whole line, by hand or automatically, but only when it is a piece of that line: text of your
-own is never touched. An optional word field names the field holding the expression, used to tell two similar
+the whole line (with the neighbouring subtitles, to the three lines), by hand or automatically,
+but only when it is a piece of that line: text of your own is never touched. An optional word field names the field holding the expression, used to tell two similar
 lines apart and, by the [word colours](#word-colours), to read each card's word; left empty, the
 note's first field is read.
 

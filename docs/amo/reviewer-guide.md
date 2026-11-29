@@ -230,7 +230,8 @@ CODE THAT MAY NEED A WORD
 - background.js, apiRequest(): the requests to the server (saveMine's GET /clip, above, aside), POST /sync with
   {video_id, url, t, paused, since, model, anki, mined_since} and, after the viewer's mine,
   mine: {cue_id, nonce, session} until the server answers it (anki is the popup's field names,
-  padding and clip format; the answer's mined lists what the server wrote, which the content
+  padding and clip format, and context: true while "Include neighbouring subtitles in a mined
+  card" is on; the answer's mined lists what the server wrote, which the content
   script toasts; see docs/dev/mining.md), GET /health
   (the popup's status line, every 2 s while it is open; once at browser start and at install
   or update of the extension, from startupCheck(), for the badge and the start-up notification,
