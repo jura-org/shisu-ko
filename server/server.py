@@ -5210,8 +5210,15 @@ def frame_jpeg(source, t: float, *, relative: bool = False) -> bytes:
         import av
     except ImportError:
         raise FrameUnavailable("PyAV is not installed in this Python") from None
+    options = {"request_size": str(FRAME_REQUEST_SIZE)}
+    if isinstance(source, str) and source.startswith(("http://", "https://")):
+        # PyAV's timeout guards the open and each read, not a seek, and FFmpeg's mov demuxer reads
+        # the target fragment inside its seek (YouTube's avc1 formats are fragmented MP4): without
+        # FFmpeg's own I/O timeout (microseconds) a stream that goes quiet there holds the premine's
+        # or the miner's one thread for good. FFmpeg's reconnects make the wait a few timeouts long.
+        options["rw_timeout"] = str(int(FRAME_OPEN_TIMEOUT * 1_000_000))
     try:
-        container = av.open(source, timeout=FRAME_OPEN_TIMEOUT, options={"request_size": str(FRAME_REQUEST_SIZE)})
+        container = av.open(source, timeout=FRAME_OPEN_TIMEOUT, options=options)
     except Exception as exc:  # noqa: BLE001 - av.error.* and OSError alike: the stream did not open
         raise FrameUnavailable(f"the video stream did not open ({without_urls(exc)})") from None
     with container:
@@ -5236,8 +5243,9 @@ def frame_jpeg(source, t: float, *, relative: bool = False) -> bytes:
         except FrameUnavailable:
             raise
         except Exception as exc:  # noqa: BLE001 - a seek's or a read's av.error.* names the stream's URL
-            # A range request after the open can answer 403 or stall, as the open can: the same
-            # FrameUnavailable, so grab() tries its fallbacks, and the log gets no URL.
+            # A range request after the open can answer 403 or stall (a read past PyAV's timeout, a
+            # seek past rw_timeout), as the open can: the same FrameUnavailable, so grab() tries
+            # its fallbacks, and the log gets no URL.
             raise FrameUnavailable(f"the video stream did not decode ({without_urls(exc)})") from None
     raise FrameUnavailable("no video frame at that time")
 
@@ -5300,6 +5308,8 @@ class FrameGrabber:
         # video_id -> (when, why): an HLS fallback that failed, not tried again for FRAME_RETRY. Kept
         # apart from the slot, so a failed fallback never replaces a direct URL that may still work.
         self.hls_failed: dict = {}
+        # video_id -> (HlsFrameSource, resolved at): an HLS resolve whose segment did not serve yet.
+        self.hls_pending: dict = {}
 
     def resolve_stream(self, video_id: str, hls: bool = False):
         import yt_dlp
@@ -5352,6 +5362,8 @@ class FrameGrabber:
                 del self.streams[vid]
             for vid in [v for v, (when, _) in self.hls_failed.items() if now - when >= FRAME_RETRY]:
                 del self.hls_failed[vid]
+            for vid in [v for v, (_, when) in self.hls_pending.items() if now - when >= FRAME_STREAM_TTL]:
+                del self.hls_pending[vid]
             try:
                 url = self.resolve(video_id)
             except FrameUnavailable as exc:
@@ -5390,26 +5402,53 @@ class FrameGrabber:
         return self.hls_frame(video_id, t, failure)
 
     def hls_frame(self, video_id: str, t: float, failure: FrameUnavailable) -> bytes:
-        """The frame from the HLS segment at `t`, once the direct stream failed with `failure`. A
-        fallback that fails is not tried again for FRAME_RETRY, so a direct URL that keeps answering
-        403 costs no resolve per card; the direct stream keeps its slot meanwhile."""
+        """The frame from the HLS segment at `t`, once the direct stream failed with `failure`.
+
+        The HLS source is the slot's when another grab's fallback has just served one (Premine and
+        an attach at once), else the last resolve's whose segment did not serve (hls_pending: one
+        timed-out read must not cost the next card a resolve, nor ten minutes of pictures), else a
+        new resolve. A resolve that fails, or a pending source whose segment fails a second time,
+        holds off HLS for the video for FRAME_RETRY (hls_failed), so a direct URL that keeps
+        answering 403 costs no HLS resolve per card; the direct stream keeps its slot meanwhile."""
         if self.resolve_hls is None:
             raise failure
         with self.lock:
+            now = self.clock()
+            cached = self.streams.get(video_id)
+            pending = self.hls_pending.get(video_id)
             failed = self.hls_failed.get(video_id)
-            if failed and self.clock() - failed[0] < FRAME_RETRY:
+            if cached and isinstance(cached[0], HlsFrameSource) and now - cached[1] < cached[3]:
+                source, kept = cached[0], "slot"
+            elif pending and now - pending[1] < FRAME_STREAM_TTL:
+                source, kept = pending[0], "pending"
+            elif failed and now - failed[0] < FRAME_RETRY:
                 raise FrameUnavailable(f"{failure}; the HLS stream failed too ({failed[1]})")
+            else:
+                source, kept = None, "new"
         try:
-            source = self.resolve_hls(video_id)
-            jpeg = self.decode_source(source, t)
-        except Exception as exc:  # noqa: BLE001 - yt-dlp and PyAV raise their own types; all mean no picture
+            if source is None:
+                source = self.resolve_hls(video_id)
+        except Exception as exc:  # noqa: BLE001 - yt-dlp raises its own types; all mean no picture
             reason = str(exc) if isinstance(exc, FrameUnavailable) else without_urls(exc)
             with self.lock:
                 self.hls_failed[video_id] = (self.clock(), reason)
+                self.hls_pending.pop(video_id, None)
+            raise FrameUnavailable(f"{failure}; the HLS stream failed too ({reason})") from None
+        try:
+            jpeg = self.decode_source(source, t)
+        except Exception as exc:  # noqa: BLE001 - decode_source() raises FrameUnavailable, a stand-in may not
+            reason = str(exc) if isinstance(exc, FrameUnavailable) else without_urls(exc)
+            with self.lock:
+                if kept == "new":  # one segment that did not serve: the next card tries this source again
+                    self.hls_pending[video_id] = (source, self.clock())
+                elif kept == "pending":  # its segments failed twice: no HLS for FRAME_RETRY
+                    self.hls_pending.pop(video_id, None)
+                    self.hls_failed[video_id] = (self.clock(), reason)
             raise FrameUnavailable(f"{failure}; the HLS stream failed too ({reason})") from None
         with self.lock:
             self.streams[video_id] = (source, self.clock(), None, FRAME_STREAM_TTL)
             self.hls_failed.pop(video_id, None)
+            self.hls_pending.pop(video_id, None)
         return jpeg
 
     def decode_source(self, source, t):
