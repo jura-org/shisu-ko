@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import io
 import math
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -973,6 +974,111 @@ def test_a_failed_direct_stream_uses_the_hls_segment_at_the_cue(tmp_path, monkey
     assert opened == ["https://media.example/direct.mp4"]
     assert requests == ["https://media.example/v/playlist.m3u8", "https://media.example/v/b.ts",
                         "https://media.example/v/a.ts"]
+
+
+def test_a_failed_hls_fallback_leaves_the_direct_url_in_place():
+    # One open of a young, working URL times out and the video has no HLS stream: the next card
+    # gets the direct picture, and a direct URL that keeps failing costs one HLS resolve per
+    # FRAME_RETRY, not one per card.
+    clock = SimpleNamespace(t=1000.0)
+    failing, hls = [True], []
+
+    def decode(url, t):
+        if failing[0]:
+            raise server.FrameUnavailable("the video stream did not open (timed out)")
+        return b"\xff\xd8" + url.encode()
+
+    def resolve_hls(video_id):
+        hls.append(clock.t)
+        raise server.FrameUnavailable("no HLS video stream")
+
+    frames = server.FrameGrabber(resolve=lambda vid: f"url-{vid}", decode=decode, clock=lambda: clock.t,
+                                 resolve_hls=resolve_hls)
+    with pytest.raises(server.FrameUnavailable, match="timed out.*the HLS stream failed too .no HLS video stream"):
+        frames.grab(VIDEO, 5.0)
+    assert frames.streams[VIDEO][0] == f"url-{VIDEO}"  # the failed fallback did not take the slot
+    failing[0] = False
+    clock.t += 60
+    assert frames.grab(VIDEO, 5.0) == b"\xff\xd8" + f"url-{VIDEO}".encode()
+    failing[0] = True
+    clock.t += 60
+    with pytest.raises(server.FrameUnavailable, match="the HLS stream failed too"):
+        frames.grab(VIDEO, 5.0)
+    assert hls == [1000.0]  # within FRAME_RETRY of the failed fallback
+    clock.t = 1000.0 + server.FRAME_RETRY
+    with pytest.raises(server.FrameUnavailable):
+        frames.grab(VIDEO, 5.0)
+    assert hls == [1000.0, 1000.0 + server.FRAME_RETRY]
+
+
+def test_an_hls_source_takes_the_slot_once_it_served_and_an_old_one_gives_way_to_the_direct_stream():
+    clock = SimpleNamespace(t=1000.0)
+    resolves, hls_serves = [], [True, False]
+    source = server.HlsFrameSource({}, [(10.0, "https://media.example/seg.ts")])
+
+    def resolve(video_id):
+        resolves.append("direct")
+        return f"url-{len(resolves)}"
+
+    def decode(url, t):
+        if url == "url-1":  # the first direct URL answers 403, a later resolve's works
+            raise server.FrameUnavailable("the video stream did not open (Server returned 403 Forbidden)")
+        return b"\xff\xd8" + url.encode()
+
+    def resolve_hls(video_id):
+        resolves.append("hls")
+        return source
+
+    frames = server.FrameGrabber(resolve=resolve, decode=decode, clock=lambda: clock.t, resolve_hls=resolve_hls)
+    direct_or_hls = frames.decode_source
+
+    def decode_source(src, t):
+        if isinstance(src, server.HlsFrameSource):
+            if hls_serves.pop(0):
+                return b"\xff\xd8hls"
+            raise server.FrameUnavailable("HLS frame unavailable (TransportError)")
+        return direct_or_hls(src, t)
+
+    frames.decode_source = decode_source
+    assert frames.grab(VIDEO, 5.0) == b"\xff\xd8hls"
+    assert frames.streams[VIDEO][0] is source and resolves == ["direct", "hls"]
+    clock.t += server.FRAME_FRESH + 1  # the HLS source fails once it is old: the direct stream again
+    assert frames.grab(VIDEO, 5.0) == b"\xff\xd8url-3"
+    assert frames.streams[VIDEO][0] == "url-3" and resolves == ["direct", "hls", "direct"]
+
+    # An HLS resolve whose segment does not serve leaves the slot to the direct URL.
+    hls_serves[:] = [False]
+    other = "ZyXwVuTsRqP"
+    resolves[:] = []  # its first resolve is url-1 again, which answers 403
+    with pytest.raises(server.FrameUnavailable, match="the HLS stream failed too .HLS frame unavailable"):
+        frames.grab(other, 5.0)
+    assert frames.streams[other][0] == "url-1" and other in frames.hls_failed
+
+
+def test_a_seek_that_fails_is_frame_unavailable_without_its_url(monkeypatch):
+    url = "https://rr3---sn-x.googlevideo.com/videoplayback?ip=203.0.113.7&sig=AB"
+
+    class Container:
+        streams = SimpleNamespace(video=[SimpleNamespace(time_base=0.001)])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def seek(self, *args, **kwargs):
+            raise OSError(f"[Errno 1414092869] Immediate exit requested: '{url}'")
+
+        def decode(self, stream):
+            return iter(())
+
+    monkeypatch.setitem(sys.modules, "av", SimpleNamespace(open=lambda *args, **kwargs: Container()))
+    with pytest.raises(server.FrameUnavailable) as caught:
+        server.frame_jpeg(url, 30.0)
+    text = str(caught.value)
+    assert text == "the video stream did not decode ([Errno 1414092869] Immediate exit requested: '<url>')"
+    assert "203.0.113.7" not in text
 
 
 def test_a_frame_failure_keeps_its_words_but_not_its_urls():

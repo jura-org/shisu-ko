@@ -5214,23 +5214,30 @@ def frame_jpeg(source, t: float, *, relative: bool = False) -> bytes:
     except Exception as exc:  # noqa: BLE001 - av.error.* and OSError alike: the stream did not open
         raise FrameUnavailable(f"the video stream did not open ({without_urls(exc)})") from None
     with container:
-        stream = container.streams.video[0]
-        base = stream.time_base
-        if not relative and t > 1:
-            container.seek(int(t / base), stream=stream)
-        last = None
-        origin = None if relative else 0.0
-        for frame in container.decode(stream):
-            if frame.pts is None:
-                continue
-            last = frame
-            timestamp = float(frame.pts * base)
-            if origin is None:
-                origin = timestamp
-            if timestamp - origin >= t - 0.001:
-                return encode_jpeg(frame)
-        if last is not None:
-            return encode_jpeg(last)
+        try:
+            stream = container.streams.video[0]
+            base = stream.time_base
+            if not relative and t > 1:
+                container.seek(int(t / base), stream=stream)
+            last = None
+            origin = None if relative else 0.0
+            for frame in container.decode(stream):
+                if frame.pts is None:
+                    continue
+                last = frame
+                timestamp = float(frame.pts * base)
+                if origin is None:
+                    origin = timestamp
+                if timestamp - origin >= t - 0.001:
+                    return encode_jpeg(frame)
+            if last is not None:
+                return encode_jpeg(last)
+        except FrameUnavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a seek's or a read's av.error.* names the stream's URL
+            # A range request after the open can answer 403 or stall, as the open can: the same
+            # FrameUnavailable, so grab() tries its fallbacks, and the log gets no URL.
+            raise FrameUnavailable(f"the video stream did not decode ({without_urls(exc)})") from None
     raise FrameUnavailable("no video frame at that time")
 
 
@@ -5273,16 +5280,25 @@ class HlsFrameSource:
 
 class FrameGrabber:
     """Pictures for mined cards. `resolve(video_id)` is the stream URL (yt-dlp), `decode(url, t)` the
-    JPEG (frame_jpeg); both are replaceable for tests. One resolve per video per FRAME_STREAM_TTL;
-    a failed one is tried again after FRAME_RETRY."""
+    JPEG (frame_jpeg), `resolve_hls(video_id)` the HLS fallback's HlsFrameSource (yt-dlp; none
+    without a fetcher); all are replaceable for tests. One resolve per video per FRAME_STREAM_TTL;
+    a failed one is tried again after FRAME_RETRY, and so is a failed HLS fallback."""
 
-    def __init__(self, fetcher=None, resolve=None, decode=None, clock=time.time):
+    def __init__(self, fetcher=None, resolve=None, decode=None, clock=time.time, resolve_hls=None):
         self.fetcher = fetcher
         self.resolve = resolve or self.resolve_stream
         self.decode = decode or frame_jpeg
+        if resolve_hls is None and fetcher is not None:
+            resolve_hls = self.resolve_hls_stream
+        self.resolve_hls = resolve_hls
         self.clock = clock
         self.lock = threading.Lock()
-        self.streams: dict = {}  # video_id -> (url or None, resolved at, why it failed, kept for)
+        # video_id -> (direct URL, HlsFrameSource that served a frame, or None; resolved at, why it
+        # failed, kept for)
+        self.streams: dict = {}
+        # video_id -> (when, why): an HLS fallback that failed, not tried again for FRAME_RETRY. Kept
+        # apart from the slot, so a failed fallback never replaces a direct URL that may still work.
+        self.hls_failed: dict = {}
 
     def resolve_stream(self, video_id: str, hls: bool = False):
         import yt_dlp
@@ -5306,6 +5322,9 @@ class FrameGrabber:
             playlist = self.read_hls(ydl, url, headers).decode("utf-8-sig")
             return HlsFrameSource(headers, hls_frame_segments(url, playlist))
 
+    def resolve_hls_stream(self, video_id: str) -> "HlsFrameSource":
+        return self.resolve_stream(video_id, hls=True)
+
     @staticmethod
     def read_hls(ydl, url, headers):
         from yt_dlp.networking import Request
@@ -5316,22 +5335,26 @@ class FrameGrabber:
             raise FrameUnavailable("HLS response too large")
         return data
 
-    def stream(self, video_id: str, fresh: bool = False, hls: bool = False):
+    def stream(self, video_id: str, fresh: bool = False):
+        """The video's kept source (a direct URL, or the HLS source that served its last picture), or
+        a new direct resolve: when none is kept, when it is out of date, or with `fresh`. A resolve
+        that fails is kept as the answer, a verdict for FRAME_STREAM_TTL, any other for FRAME_RETRY."""
         with self.lock:
             now = self.clock()
             cached = self.streams.get(video_id)
-            if cached and not fresh and now - cached[1] < cached[3] and (
-                    not hls or isinstance(cached[0], HlsFrameSource) or cached[0] is None):
+            if cached and not fresh and now - cached[1] < cached[3]:
                 if cached[0] is None:
                     raise FrameUnavailable(cached[2])
                 return cached[0]
-            # Out of date entries go, so the dict holds the videos of the last hours alone.
+            # Out of date entries go, so the dicts hold the videos of the last hours alone.
             for vid in [v for v, entry in self.streams.items() if now - entry[1] >= entry[3]]:
                 del self.streams[vid]
+            for vid in [v for v, (when, _) in self.hls_failed.items() if now - when >= FRAME_RETRY]:
+                del self.hls_failed[vid]
             try:
-                url = self.resolve_stream(video_id, hls=True) if hls else self.resolve(video_id)
+                url = self.resolve(video_id)
             except FrameUnavailable as exc:
-                self.streams[video_id] = (None, now, str(exc), FRAME_RETRY if hls else FRAME_STREAM_TTL)
+                self.streams[video_id] = (None, now, str(exc), FRAME_STREAM_TTL)
                 raise
             except Exception as exc:  # noqa: BLE001 - yt-dlp raises its own types; all mean no picture
                 reason = f"the stream did not resolve ({without_urls(exc)})"
@@ -5341,26 +5364,52 @@ class FrameGrabber:
             return url
 
     def grab(self, video_id: str, t: float) -> bytes:
-        """The JPEG at `t`. A stream that will not open is resolved once more when its URL is older
-        than FRAME_FRESH (an expired URL), and then the HLS segment at `t` is tried: yt-dlp hands out
-        direct URLs that answer 403 (two of four anonymous resolves of one video on 2026-11-28),
-        while the HLS playlist of the same resolve still serves the frame. Once HLS has served it,
-        the video's slot holds the HLS source, so its later pictures skip the direct stream."""
+        """The JPEG at `t`. A source that will not serve it gets one fresh direct resolve when it is
+        older than FRAME_FRESH (an expired URL); a resolve that fails is the answer. A direct stream
+        that still will not serve falls back to the HLS segment at `t`: yt-dlp hands out direct URLs
+        that answer 403 (two of four anonymous resolves of one video on 2026-11-28), while the HLS
+        playlist of the same video still serves the frame. An HLS source that served a frame takes
+        the video's slot, so its later pictures skip the direct stream, until it too fails once older
+        than FRAME_FRESH and the direct stream is resolved anew."""
         source = self.stream(video_id)
         try:
             return self.decode_source(source, t)
-        except FrameUnavailable:
+        except FrameUnavailable as exc:
+            failure = exc
+        with self.lock:
+            age = self.clock() - self.streams.get(video_id, (None, 0.0))[1]
+        if age >= FRAME_FRESH:
+            fresh = self.stream(video_id, fresh=True)  # raises when the resolve fails: that answer stands
+            try:
+                return self.decode_source(fresh, t)
+            except FrameUnavailable as exc:
+                failure = exc
+        elif isinstance(source, HlsFrameSource):
+            raise failure  # a young HLS source that failed once: no resolve for this card
+        return self.hls_frame(video_id, t, failure)
+
+    def hls_frame(self, video_id: str, t: float, failure: FrameUnavailable) -> bytes:
+        """The frame from the HLS segment at `t`, once the direct stream failed with `failure`. A
+        fallback that fails is not tried again for FRAME_RETRY, so a direct URL that keeps answering
+        403 costs no resolve per card; the direct stream keeps its slot meanwhile."""
+        if self.resolve_hls is None:
+            raise failure
+        with self.lock:
+            failed = self.hls_failed.get(video_id)
+            if failed and self.clock() - failed[0] < FRAME_RETRY:
+                raise FrameUnavailable(f"{failure}; the HLS stream failed too ({failed[1]})")
+        try:
+            source = self.resolve_hls(video_id)
+            jpeg = self.decode_source(source, t)
+        except Exception as exc:  # noqa: BLE001 - yt-dlp and PyAV raise their own types; all mean no picture
+            reason = str(exc) if isinstance(exc, FrameUnavailable) else without_urls(exc)
             with self.lock:
-                age = self.clock() - self.streams.get(video_id, (None, 0.0))[1]
-            if age >= FRAME_FRESH:
-                try:
-                    return self.decode_source(self.stream(video_id, fresh=True, hls=isinstance(source, HlsFrameSource)), t)
-                except FrameUnavailable:
-                    if self.fetcher is None or isinstance(source, HlsFrameSource):
-                        raise
-            if self.fetcher is None or isinstance(source, HlsFrameSource):
-                raise
-        return self.decode_source(self.stream(video_id, hls=True), t)
+                self.hls_failed[video_id] = (self.clock(), reason)
+            raise FrameUnavailable(f"{failure}; the HLS stream failed too ({reason})") from None
+        with self.lock:
+            self.streams[video_id] = (source, self.clock(), None, FRAME_STREAM_TTL)
+            self.hls_failed.pop(video_id, None)
+        return jpeg
 
     def decode_source(self, source, t):
         if not isinstance(source, HlsFrameSource):
