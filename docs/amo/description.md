@@ -20,7 +20,7 @@ The extension does nothing on its own. Download the server from the project page
 - Linux and macOS: `bash server/setup.sh` once, then `server/run.sh`.
 - Also available as a Nix flake and as a Docker image with GPU support.
 
-Requirements: Python 3.10 or newer, Node.js 20+ or Deno (yt-dlp needs a JavaScript runtime for YouTube), and a GPU for the large models: an NVIDIA card with about 4 GB of free VRAM, or any Apple Silicon Mac, where the server decodes on the Mac's own GPU with large-v3-turbo. On Windows and Linux the server can use a recent AMD graphics card instead, experimental and not yet tested on AMD hardware by the maintainer: Radeon RX 7000 and 9000, on Linux also RX 6800 and 6900, and the graphics of Ryzen AI 300 (Radeon 890M, 880M) and Ryzen AI Max; setup offers it when it finds one. Without any of them, pick the small model at setup and run on the CPU. Optional: Yomitan for lookups, Anki with the AnkiConnect add-on for mining and the word colours.
+Requirements: Python 3.11 or newer, Deno 2.3+ or Node.js 22+ (yt-dlp needs a JavaScript runtime for YouTube), and a GPU for the large models: an NVIDIA card with about 4 GB of free VRAM, or any Apple Silicon Mac, where the server decodes on the Mac's own GPU with large-v3-turbo. On Windows and Linux the server can use a recent AMD graphics card instead, experimental and not yet tested on AMD hardware by the maintainer: Radeon RX 7000 and 9000, on Linux also RX 6800 and 6900, and the graphics of Ryzen AI 300 (Radeon 890M, 880M) and Ryzen AI Max; setup offers it when it finds one. Without any of them, pick the small model at setup and run on the CPU. Optional: Yomitan for lookups, Anki with the AnkiConnect add-on for mining and the word colours.
 
 **Shortcuts**
 

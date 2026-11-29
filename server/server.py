@@ -102,7 +102,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 try:
     import msvcrt  # Windows: byte-range locks for the instance lock
@@ -113,7 +113,7 @@ try:
 except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
 
-VERSION = "0.29.1"
+VERSION = "0.30.0"
 # Exit codes run.cmd / run.sh act on: 0 stops the loop, 2 is a startup error that must not be retried
 # (finish(); a failed --download-model ends on it too), 3 asks for a plain restart (hard_exit(): a
 # broken GPU context, no model left, a model switch with the AMD engine on Windows, an AMD engine
@@ -2556,6 +2556,7 @@ class Session:
     fail_count: int = 0
     retry_at: float = 0.0
     permanent: bool = False
+    unreadable: int = 0  # attempts in a row that ended in PlayerUnreadable (PLAYER_STRIKES makes it permanent)
     # What Transcriber.choose_path() knows of the video beyond one window, kept in memory, never
     # cached: the loudest speech a talk window measured (a whole-song window's loudness floor, 0.0
     # until one has), and the audio the detector heard nothing in but the head heard the target
@@ -2774,9 +2775,200 @@ def plan_window(s: Session, args) -> Optional[tuple]:
 
 # --------------------------------------------------------------------------- audio fetching
 
+# The oldest yt-dlp that downloads from YouTube as it is now. server/requirements.txt names the same
+# floor (test_ytdlp_version.py), and update.py installs it when that file changes and at any update
+# step that finds an older yt-dlp (not with --no-update). 2026.11.23 reads the players YouTube rolled out in November 2026
+# (b485e332 and others): every older challenge solver crashed on them ("a.addOnDisposeCallback is
+# not a function"), and each download then ended in "The page needs to be reloaded".
+YTDLP_MIN_VERSION = "2026.11.23"
+# yt-dlp has needed Python 3.11 since 2026.10.26: setup.cmd / find-python.cmd and setup.sh refuse an
+# older one, and CI's oldest Python is this one (test_ytdlp_version.py holds them together).
+YTDLP_MIN_PYTHON = (3, 11)
+# The JavaScript runtimes yt-dlp solves YouTube's challenges in, at the oldest versions it accepts
+# (MIN_SUPPORTED_VERSION in yt_dlp/utils/_jsruntime.py since 2026.06.09; Bun 1.2.11 works as well).
+JS_RUNTIME_HINT = "Deno 2.3+ or Node.js 22+"
+JS_RUNTIMES = ("deno", "node", "bun")  # --js-runtime auto passes those on the PATH, in this order
+# yt-dlp's words, once every runtime it has was tried, that a YouTube challenge stayed unsolved: the
+# formats behind it are dropped (YtdlpLogger.unsolved). Only these say yt-dlp could not read the
+# player. A runtime's own failure ('Error solving n challenge request using "deno" provider: ...',
+# "Unexpected error solving ...") may be cured by the next runtime, and is kept for the message alone.
+UNSOLVED_PHRASES = ("n challenge solving failed", "signature solving failed")
+SOLVER_ERROR_PHRASE = "error solving"
+# A runtime's failure that is the network's, not the solver's: the player's script did not download
+# (yt-dlp tries it once), so the next attempt may well read the player.
+PLAYER_LOAD_PHRASE = "failed to load player for js challenge"
+# yt-dlp's word that it found no runtime it supports. It says so only when it is not signed in, and
+# then falls back to a client that needs none; signed in, unreadable_player() asks the YoutubeDL's
+# own runtime probes instead (usable_runtime()).
+NO_RUNTIME_PHRASE = "no supported javascript runtime"
+# Where a runtime yt-dlp does not find has to be, in words: a server the Start button starts has the
+# browser's PATH, which a runtime installed while the browser runs is not on yet.
+RUNTIME_PATH_NOTE = ("where the server's PATH finds it (one the popup's Start button starts has the browser's PATH: "
+                     "restart the browser after installing)")
+# What a download fails on once the formats are gone (yt-dlp's format selection and extractor).
+MISSING_FORMAT_PHRASES = ("requested format is not available", "no video formats found", "only images are available")
+# YouTube's own words when a player request does not fit the player yt-dlp read: its signature
+# timestamp is the wrong one, so no format comes back (2026.11.23's "temporary STS workaround" is
+# for exactly this). It came with or without a solver warning on the November 2026 players, and
+# every time before that it was an outdated yt-dlp too, which no reload or wait cures.
+STALE_PLAYER_PHRASES = ("the page needs to be reloaded",)
+# Attempts in a row that must end in PlayerUnreadable before it is permanent: one more try, a couple
+# of seconds later, costs little and rides out a crash of the runtime or a one-off answer.
+PLAYER_STRIKES = 2
+
+
+def version_parts(text) -> tuple:
+    """The leading numbers of a version: "2026.08.19" and "2026.8.19" give (2026, 8, 19), a
+    nightly's "2026.11.22.232654" (2026, 11, 22, 232654); () when it starts with none."""
+    parts = []
+    for piece in str(text or "").strip().split("."):
+        match = re.match(r"\d+", piece)
+        if match is None:
+            break
+        parts.append(int(match.group()))
+        if match.end() != len(piece):
+            break
+    return tuple(parts)
+
+
+def installed_ytdlp_version() -> Optional[str]:
+    """The installed yt-dlp's version as yt-dlp writes it (2026.08.19); None when none is installed.
+
+    An imported yt-dlp answers for itself. Otherwise its package metadata does, so the start does
+    not import yt-dlp (that waits for the first download); the metadata's "2026.8.19" is written
+    the way yt-dlp names its releases.
+    """
+    own = getattr(sys.modules.get("yt_dlp.version"), "__version__", None)
+    if isinstance(own, str) and own.strip():
+        return own.strip()
+    try:
+        from importlib import metadata
+
+        found = metadata.version("yt-dlp")
+    except Exception:  # noqa: BLE001 - not installed, or metadata that cannot be read
+        return None
+    parts = version_parts(found)
+    if len(parts) < 3:
+        return found
+    return ".".join([str(parts[0]), f"{parts[1]:02d}", f"{parts[2]:02d}", *map(str, parts[3:])])
+
+
+def ytdlp_behind(version: Optional[str]) -> bool:
+    """Whether this yt-dlp is older than YTDLP_MIN_VERSION; False when its version cannot be read."""
+    parts = version_parts(version)
+    return bool(parts) and parts < version_parts(YTDLP_MIN_VERSION)
+
+
+# A pip command a Windows console runs as it is, quotes or none: cmd.exe and PowerShell both run
+# a bare path (PowerShell refuses a quoted one without &, cmd.exe refuses &).
+PLAIN_WINDOWS_PATH = re.compile(r"[A-Za-z0-9_.:\\-]+")
+
+
+def ytdlp_update_hint(prefix=None, version_info=None, executable=None, environ=os.environ, windows=None) -> str:
+    """How this install gets a newer yt-dlp, in words for the log: the command, or what to do first.
+
+    The Docker image and Nix bring their own yt-dlp; a Python older than YTDLP_MIN_PYTHON gets none as
+    new as YTDLP_MIN_VERSION (the newest for 3.10 is 2026.10.21); everywhere else pip updates the
+    Python that runs the server, the venv's included.
+    """
+    prefix = sys.prefix if prefix is None else prefix
+    version_info = sys.version_info if version_info is None else version_info
+    executable = sys.executable if executable is None else executable
+    windows = os.name == "nt" if windows is None else windows
+    if in_container(environ):
+        # An unchanged folder rebuilds from the build cache, pip layer and old yt-dlp included, and
+        # `docker compose up` (docker\up.cmd) takes no --no-cache.
+        return ("update the Shisu-ko folder, then rebuild the image without its build cache so that pip "
+                "fetches the newest yt-dlp: docker compose build --no-cache, then docker compose up -d "
+                "(add -f compose.cpu.yaml to both for the CPU image; with Docker in WSL, run them through "
+                "wsl -d Ubuntu --)")
+    if prefix.startswith("/nix/store/"):
+        return "run the newest Shisu-ko: nix run --refresh github:Multysquid/shisu-ko (in a checkout, git pull first)"
+    have = tuple(version_info)[:2]
+    if have < YTDLP_MIN_PYTHON:
+        need = ".".join(map(str, YTDLP_MIN_PYTHON))
+        return (f"this Python is {have[0]}.{have[1]}, and yt-dlp has needed {need} or newer since 2026.10.26: "
+                f"install Python {need}+ (on Debian and Ubuntu with its venv package too, python{need}-venv), "
+                "then run setup.cmd / setup.sh again, which makes the environment anew with it")
+    pip = '-m pip install -U "yt-dlp[default]"'
+    if not windows:
+        return f'"{executable}" {pip}, then start the server again'
+    if PLAIN_WINDOWS_PATH.fullmatch(executable):
+        return f"{executable} {pip}, then start the server again"
+    return f'in the Command Prompt "{executable}" {pip} (in PowerShell with & before it), then start the server again'
+
+
+def find_js_runtime(name: str) -> Optional[str]:
+    """Where yt-dlp finds the runtime `name`, as its own _find_exe() looks: this Python's scripts
+    folder first (a deno that pip installed there, yt-dlp[default,deno]), then the PATH."""
+    scripts = sysconfig.get_path("scripts")
+    if scripts:
+        candidate = os.path.join(scripts, name + (sysconfig.get_config_var("EXE") or ""))
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return shutil.which(name)
+
+
+def js_runtimes_on_path() -> list:
+    """The JavaScript runtimes yt-dlp could solve YouTube's challenges with that it would find here."""
+    return [name for name in JS_RUNTIMES if find_js_runtime(name)]
+
+
+def ytdlp_status(version: Optional[str], runtimes: list) -> tuple:
+    """(logging level, line) for the start: the yt-dlp that fetches the audio, or what stops it.
+
+    `version` is installed_ytdlp_version(), `runtimes` the JavaScript runtimes it is handed. Whether
+    yt-dlp takes them depends on their versions, which --check asks (js_runtime_lines()); a start
+    does not import yt-dlp to ask, so the line names them without claiming yt-dlp uses them.
+    """
+    if version is None:
+        # The same command as for an old one: a bare `pip` would install into some other Python.
+        return logging.WARNING, ("yt-dlp is not installed, so nothing can be downloaded: run setup.cmd / "
+                                 f"setup.sh, or {ytdlp_update_hint()}")
+    if ytdlp_behind(version):
+        return logging.WARNING, (f"yt-dlp {version} is older than {YTDLP_MIN_VERSION}, the first that reads "
+                                 f"YouTube's current player, and downloads fail with it: {ytdlp_update_hint()}")
+    if not runtimes:
+        return logging.WARNING, (f"yt-dlp {version} has no JavaScript runtime ({', '.join(JS_RUNTIMES)}) on the "
+                                 f"PATH, and YouTube's challenges need one: install {JS_RUNTIME_HINT} "
+                                 f"{RUNTIME_PATH_NOTE}, then start the server again")
+    return logging.INFO, (f"yt-dlp {version} fetches the audio; JavaScript runtimes for it: {', '.join(runtimes)} "
+                          f"(it takes {JS_RUNTIME_HINT}; --check says which)")
+
+
+def usable_runtime(ydl) -> Optional[bool]:
+    """Whether a YoutubeDL had a JavaScript runtime it takes, by yt-dlp's own probe; None when it cannot tell.
+
+    `_js_runtimes` (private) holds the runtime objects yt-dlp built from the js_runtimes option and
+    asked for their versions (`info`, cached) before choosing a challenge solver.
+    """
+    try:
+        runtimes = ydl._js_runtimes.values()
+        return any(rt is not None and rt.info is not None and rt.info.supported for rt in runtimes)
+    except Exception:  # noqa: BLE001 - no YoutubeDL, a yt-dlp without them, a runtime that will not answer
+        return None
+
+
 class YtdlpLogger:
     def __init__(self):
         self.warned = set()
+        self.unsolved = ""      # yt-dlp's line that a challenge stayed unsolved after every runtime; "" for none
+        self.solver_error = ""  # the first runtime's own failure on the way, for the message
+        self.player_load_failed = False  # ... because the player's script did not download: the network's
+        self.no_runtime = False  # yt-dlp's (signed-out) word that it found no JavaScript runtime it supports
+
+    def note(self, msg) -> None:
+        """Remember what yt-dlp said about YouTube's JavaScript challenge (UNSOLVED_PHRASES and the rest)."""
+        text = str(msg)
+        low = text.lower()
+        first = (text.strip().splitlines() or [""])[0][:300]
+        if any(p in low for p in UNSOLVED_PHRASES):
+            self.unsolved = self.unsolved or first
+        elif SOLVER_ERROR_PHRASE in low:
+            self.solver_error = self.solver_error or first
+            self.player_load_failed = self.player_load_failed or PLAYER_LOAD_PHRASE in low
+        if NO_RUNTIME_PHRASE in low:
+            self.no_runtime = True
 
     def debug(self, msg):
         log.debug("yt-dlp: %s", msg)
@@ -2791,10 +2983,75 @@ class YtdlpLogger:
             if msg in self.warned:
                 return
             self.warned.add(msg)
+        self.note(msg)
         log.warning("yt-dlp: %s", msg)
 
     def error(self, msg):
+        self.note(msg)  # "Unexpected error solving ... challenge request(s)" comes as an error
         log.error("yt-dlp: %s", msg)
+
+
+class PlayerUnreadable(Exception):
+    """A download that failed because this yt-dlp cannot read YouTube's current player.
+
+    Either its JavaScript challenge stayed unsolved and the formats went with it (`warning`, the
+    first word yt-dlp said on it: an outdated solver, or `no_runtime`, no runtime it takes), or
+    YouTube answered "The page needs to be reloaded" (STALE_PLAYER_PHRASES). Waiting cures neither:
+    an outdated yt-dlp needs updating, a missing or too old runtime installing, and either takes a
+    new server, since yt-dlp is imported once. So it is permanent (fetch_error_kind()) once
+    PLAYER_STRIKES attempts in a row ended so (Fetcher.record_failure()), and friendly_error() says
+    what to do instead of YouTube's last word, which no reload cures.
+    """
+
+    def __init__(self, cause: BaseException, warning: str, no_runtime: bool, version: Optional[str]):
+        self.cause, self.warning, self.no_runtime = cause, warning, no_runtime
+        self.version = version or "?"
+        said = (str(cause).strip() or cause.__class__.__name__).splitlines()[-1]
+        if no_runtime:
+            problem = "has no JavaScript runtime it takes for YouTube's challenge"
+            remedy = (f"install {JS_RUNTIME_HINT} {RUNTIME_PATH_NOTE}, then start the server again "
+                      "(run --check in a terminal shows what that finds)")
+        else:
+            problem = "cannot read YouTube's current player"
+            remedy = (f"update it, {ytdlp_update_hint()} (after a change to YouTube's player the yt-dlp "
+                      "that reads it usually follows within days)")
+        if warning:
+            problem += f" ({warning})"
+        super().__init__(f"{said} - yt-dlp {self.version} {problem}: {remedy}")
+
+    def viewer_text(self) -> str:
+        """friendly_error()'s line: within the overlay's 160 characters, so the command is in the log."""
+        if self.no_runtime:
+            return (f"yt-dlp finds no JavaScript runtime it supports on the server's PATH: install {JS_RUNTIME_HINT}, "
+                    "then restart the browser and the server")
+        return (f"yt-dlp {self.version} cannot read YouTube's current player: update yt-dlp (the server log "
+                "says how), then restart the server")
+
+
+def unreadable_player(exc: BaseException, logger, ydl=None) -> Optional[PlayerUnreadable]:
+    """What a failed download reports when this yt-dlp could not read YouTube's player, or None.
+
+    That is YouTube's "The page needs to be reloaded", or a download that found no format after
+    yt-dlp said a challenge stayed unsolved (YtdlpLogger.unsolved) for a reason of its own, not a
+    player script that failed to download. Never for a reason YouTube gave of its own: a sign-in
+    wall, a rate limit, a private or removed video stays what YouTube said, and so do the language
+    refusal and a stale .part that download() starts over (416); any other failure (a 403, a
+    timeout) stays transient. `logger` is the download's YtdlpLogger, `ydl` its YoutubeDL: with a
+    challenge unsolved and no runtime it takes (usable_runtime(), asked only then), the remedy is a
+    runtime, which yt-dlp signed in never says itself.
+    """
+    if isinstance(exc, (ForeignLanguage, PlayerUnreadable)) or is_range_error(exc):
+        return None
+    low = (str(exc) or exc.__class__.__name__).lower()
+    if any(p in low for p in (*RATE_LIMIT_PHRASES, *SIGN_IN_PHRASES, *PERMANENT_PHRASES)):
+        return None
+    unsolved = bool(getattr(logger, "unsolved", "")) and not getattr(logger, "player_load_failed", False)
+    if not any(p in low for p in STALE_PLAYER_PHRASES) and not (
+            unsolved and any(p in low for p in MISSING_FORMAT_PHRASES)):
+        return None
+    no_runtime = bool(getattr(logger, "no_runtime", False)) or (unsolved and usable_runtime(ydl) is False)
+    warning = getattr(logger, "solver_error", "") or getattr(logger, "unsolved", "")
+    return PlayerUnreadable(exc, warning, no_runtime, installed_ytdlp_version())
 
 
 COOKIES_FILE_NOTE = "the cookies file (--cookies)"
@@ -2825,6 +3082,8 @@ def friendly_error(exc: Exception, cookies: str = "") -> str:
     rest). `cookies` names what the download sent (cookies_note()), "" for none: a sign-in wall then
     asks for cookies the way this install takes them (save_cookies_command(), or Docker's file), and
     for a signed-in browser (or a fresh cookies file) once they are sent."""
+    if isinstance(exc, PlayerUnreadable):
+        return exc.viewer_text()
     msg = str(exc) or exc.__class__.__name__
     low = msg.lower()
     if "sign in to confirm" in low or "not a bot" in low:
@@ -2847,7 +3106,7 @@ def friendly_error(exc: Exception, cookies: str = "") -> str:
             return f"Members-only video. Export a cookies.txt from a member's browser into the data folder and add {DOCKER_COOKIES_FILE}"
         return f"Members-only video. Run {save_cookies_command()} once with a member signed in there and start the server again"
     if "javascript runtime" in low:
-        return "yt-dlp needs Node.js or Deno installed to download from YouTube"
+        return f"yt-dlp needs {JS_RUNTIME_HINT} installed to download from YouTube"
     if "video unavailable" in low:
         return "Video unavailable"
     if "live stream" in low:
@@ -2885,7 +3144,11 @@ def fetch_error_kind(exc: BaseException, cookies: str = "") -> str:
     and anything unrecognised, since the server retried every failure before and an unknown message
     is likelier a hiccup than a verdict. Rate limiting is tested first: YouTube's "This content
     isn't available, try again later" also reads "Video unavailable". `cookies` is cookies_note().
+    A player this yt-dlp cannot read (PlayerUnreadable) is permanent: it needs a new yt-dlp or a
+    JavaScript runtime, and a restart.
     """
+    if isinstance(exc, PlayerUnreadable):
+        return "permanent"
     low = (str(exc) or exc.__class__.__name__).lower()
     if any(p in low for p in RATE_LIMIT_PHRASES):
         return "rate_limited"
@@ -3020,15 +3283,21 @@ class Fetcher:
         return ""
 
     def js_runtimes(self) -> dict:
-        spec = (self.args.js_runtime or "auto").strip()
+        spec = (getattr(self.args, "js_runtime", "") or "auto").strip()
         if spec and spec != "auto":
             name, _, path = spec.partition(":")
             return {name.strip().lower(): ({"path": path.strip()} if path.strip() else {})}
-        runtimes = {}
-        for name in ("deno", "node", "bun"):
-            if shutil.which(name):
-                runtimes[name] = {}
-        return runtimes or {"deno": {}}
+        # deno always, as yt-dlp's own default: it finds one the PATH does not hold (pip's, in this
+        # Python's scripts folder), and one that is not there is only a probe that fails, which
+        # yt-dlp skips. An old node on the PATH must not leave yt-dlp without it.
+        return {"deno": {}, **{name: {} for name in js_runtimes_on_path()}}
+
+    def runtime_names(self) -> list:
+        """The JavaScript runtimes this server hands yt-dlp, for the start's line; [] for none."""
+        spec = (getattr(self.args, "js_runtime", "") or "auto").strip()
+        if spec and spec != "auto":
+            return list(self.js_runtimes())  # the operator's own choice, as given
+        return js_runtimes_on_path()
 
     def ytdlp_options(self, video_id: str, progress_hook=None, resume: bool = True) -> dict:
         opts = {
@@ -3093,7 +3362,7 @@ class Fetcher:
 
     def succeeded(self, s: Session) -> None:
         """Forget earlier failures. Call with s.lock held."""
-        s.fail_count, s.retry_at, s.permanent = 0, 0.0, False
+        s.fail_count, s.retry_at, s.permanent, s.unreadable = 0, 0.0, False, 0
 
     def record_failure(self, s: Session, exc: BaseException) -> None:
         """Set the session's error and schedule the next attempt, or none for a permanent error."""
@@ -3106,6 +3375,11 @@ class Fetcher:
             s.error_at = self.clock()
             s.preview = None  # a preview from a partial download must not outlive the failure
             s.fail_count += 1
+            # A player this yt-dlp cannot read is permanent only once it was so twice in a row: the
+            # first gets the ordinary retry, a couple of seconds later.
+            s.unreadable = s.unreadable + 1 if isinstance(exc, PlayerUnreadable) else 0
+            if kind == "permanent" and 0 < s.unreadable < PLAYER_STRIKES:
+                kind = "transient"
             s.permanent = kind == "permanent"
             delay = 0.0 if s.permanent else retry_delay(s.fail_count, kind, cap, self.rng())
             s.retry_at = 0.0 if s.permanent else s.error_at + delay
@@ -3272,41 +3546,53 @@ class Fetcher:
 
         url = f"https://www.youtube.com/watch?v={s.video_id}"
         state = {"fired": False, "abr": 0.0}  # shared with the progress hook below
-        with yt_dlp.YoutubeDL(self.ytdlp_options(s.video_id, self.progress_hook(s, state), resume)) as ydl:
-            info = ydl.extract_info(url, download=False)
-            hint, abr = info.get("duration"), info.get("abr")
-            state["abr"] = float(abr) if isinstance(abr, (int, float)) else 0.0
-            language = declared_language(info)
-            with s.lock:
-                s.title = info.get("title") or ""
-                s.duration_hint = float(hint) if isinstance(hint, (int, float)) else 0.0
-                s.declared_language = language
-            # Before a single byte: a video YouTube itself calls another language would otherwise
-            # cost the whole download and decode, and sixty seconds of forced Japanese out of
-            # English speech, before the audio detector's patience ran out.
-            if language is not None and language != self.args.language and self.args.language_patience > 0:
-                raise ForeignLanguage(language)
-            if info.get("is_live"):
-                return None
-            # A copy: process_ie_result() goes on filling `info` on this thread.
-            self.start_human_check(s, {k: copy.deepcopy(info.get(k)) for k in ("id", "subtitles", "language")})
-            try:
-                ydl.process_ie_result(info, download=True)
-            except Exception as exc:  # noqa: BLE001
-                # A 403 on the media request is most often a format URL that went stale or a player
-                # client YouTube refused this once: download() extracts the info anew, so the second
-                # try gets fresh URLs. Waiting cures neither a permanent error nor a rate limit, and
-                # a second request straight away would only feed the latter.
-                if find_cached_audio(s.video_id) is None:
-                    if fetch_error_kind(exc, self.cookies_note()) != "transient":
-                        raise
-                    log.info("[%s] the download failed (%s); trying once more with fresh format URLs",
-                             s.video_id, exc)
-                    ydl.download([url])
-        path = find_cached_audio(s.video_id)
-        if path is None:
-            raise RuntimeError("yt-dlp finished but no audio file was produced")
-        return path
+        opts = self.ytdlp_options(s.video_id, self.progress_hook(s, state), resume)
+        logger = opts.get("logger")  # what yt-dlp said on the way: an unsolved challenge changes the verdict
+        ydl = None  # its runtimes say whether a runtime is the remedy (usable_runtime())
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+                hint, abr = info.get("duration"), info.get("abr")
+                state["abr"] = float(abr) if isinstance(abr, (int, float)) else 0.0
+                language = declared_language(info)
+                with s.lock:
+                    s.title = info.get("title") or ""
+                    s.duration_hint = float(hint) if isinstance(hint, (int, float)) else 0.0
+                    s.declared_language = language
+                # Before a single byte: a video YouTube itself calls another language would otherwise
+                # cost the whole download and decode, and sixty seconds of forced Japanese out of
+                # English speech, before the audio detector's patience ran out.
+                if language is not None and language != self.args.language and self.args.language_patience > 0:
+                    raise ForeignLanguage(language)
+                if info.get("is_live"):
+                    return None
+                # A copy: process_ie_result() goes on filling `info` on this thread.
+                self.start_human_check(s, {k: copy.deepcopy(info.get(k)) for k in ("id", "subtitles", "language")})
+                try:
+                    ydl.process_ie_result(info, download=True)
+                except Exception as exc:  # noqa: BLE001
+                    # A 403 on the media request is most often a format URL that went stale or a player
+                    # client YouTube refused this once: download() extracts the info anew, so the second
+                    # try gets fresh URLs. Waiting cures neither a permanent error nor a rate limit, and
+                    # a second request straight away would only feed the latter. Nor does a second try
+                    # find the formats an unsolved challenge took away (unreadable_player()); a 403 on
+                    # the formats left gets it, since those needed no solving.
+                    if find_cached_audio(s.video_id) is None:
+                        if unreadable_player(exc, logger) is not None or \
+                                fetch_error_kind(exc, self.cookies_note()) != "transient":
+                            raise
+                        log.info("[%s] the download failed (%s); trying once more with fresh format URLs",
+                                 s.video_id, exc)
+                        ydl.download([url])
+            path = find_cached_audio(s.video_id)
+            if path is None:
+                raise RuntimeError("yt-dlp finished but no audio file was produced")
+            return path
+        except Exception as exc:  # noqa: BLE001
+            unreadable = unreadable_player(exc, logger, ydl)
+            if unreadable is None:
+                raise
+            raise unreadable from exc
 
     def start_human_check(self, s: Session, info=None) -> None:
         """Ask for the creator's subtitles on a thread of their own, once per session: the audio
@@ -4802,7 +5088,7 @@ def missing_fields_error(what: str, missing: list, fields: dict) -> str:
 # at most 64 characters with none of the ones Anki refuses in a field name ("{}:) and no markup.
 ANKI_FIELD_NAME_RE = re.compile(r'[^\x00-\x1f\x7f"{}:<>]{0,64}')
 ANKI_SETTINGS_DEFAULT = {"auto": True, "picture": "Picture", "audio": "SentenceAudio", "sentence": "",
-                         "word": "", "pad_ms": 200, "format": "mp3"}
+                         "word": "", "pad_ms": 200, "format": "mp3", "context": False}
 ANKI_PAD_MAX_MS = 2000
 MINE_NONCE_RE = re.compile(r"[A-Za-z0-9_-]{1,40}")
 
@@ -4823,6 +5109,10 @@ def anki_settings(value) -> dict:
         if not isinstance(value["auto"], bool):
             raise ValueError("anki.auto must be true or false")
         out["auto"] = value["auto"]
+    if "context" in value:
+        if not isinstance(value["context"], bool):
+            raise ValueError("anki.context must be true or false")
+        out["context"] = value["context"]
     if "pad_ms" in value:
         pad = value["pad_ms"]
         if isinstance(pad, bool) or not isinstance(pad, (int, float)) or not 0 <= pad <= ANKI_PAD_MAX_MS:
@@ -4859,6 +5149,12 @@ def mine_request(value) -> dict:
 # every minute.
 
 FRAME_FORMAT = "bestvideo[height<=720][vcodec^=avc1]/bestvideo[height<=720]/best[height<=720]"
+FRAME_HLS_FORMAT = "bestvideo[protocol=m3u8_native][height<=720][vcodec^=avc1]"
+FRAME_HLS_MAX_BYTES = 16 * 1024 * 1024
+# How long an open or a read of the stream may wait: av.open()'s timeout and the HLS segment's
+# socket timeout. 8 s cut off a direct open that 30 s served (2026-11-28), and the picture is
+# made ahead of its card (Premine), so a slow stream costs no viewer a wait.
+FRAME_OPEN_TIMEOUT = 30.0
 FRAME_STREAM_TTL = 4 * 3600.0  # googlevideo URLs live about 6 h
 FRAME_FRESH = 120.0  # a stream URL this young is not re-resolved when it fails to open
 # A resolve that raised (YouTube's bot check, the network) is tried again after this; a verdict
@@ -4896,63 +5192,164 @@ def encode_jpeg(frame) -> bytes:
     return data
 
 
-def frame_jpeg(source: str, t: float) -> bytes:
-    """A JPEG of the first frame at or after `t` seconds of `source`, a stream URL or a file."""
+URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>]+")
+
+
+def without_urls(exc: BaseException) -> str:
+    """An error's text for the log with every URL in it replaced: a googlevideo URL carries the
+    viewer's IP address and a signature, and server.log gets pasted into issues."""
+    text = URL_IN_TEXT_RE.sub("<url>", str(exc)).strip()
+    return text[:160] or type(exc).__name__
+
+
+def frame_jpeg(source, t: float, *, relative: bool = False) -> bytes:
+    """A JPEG of the first frame at or after `t` seconds of `source`: a stream URL, a file, or a
+    file-like object. `relative`: `t` counts from the source's first frame (an HLS segment, whose
+    timestamps continue the whole stream's); else it is the stream's own time, reached by a seek."""
     try:
         import av
     except ImportError:
         raise FrameUnavailable("PyAV is not installed in this Python") from None
+    options = {"request_size": str(FRAME_REQUEST_SIZE)}
+    if isinstance(source, str) and source.startswith(("http://", "https://")):
+        # PyAV's timeout guards the open and each read, not a seek, and FFmpeg's mov demuxer reads
+        # the target fragment inside its seek (YouTube's avc1 formats are fragmented MP4): without
+        # FFmpeg's own I/O timeout (microseconds) a stream that goes quiet there holds the premine's
+        # or the miner's one thread for good. FFmpeg's reconnects make the wait a few timeouts long.
+        options["rw_timeout"] = str(int(FRAME_OPEN_TIMEOUT * 1_000_000))
     try:
-        container = av.open(source, timeout=30, options={"request_size": str(FRAME_REQUEST_SIZE)})
+        container = av.open(source, timeout=FRAME_OPEN_TIMEOUT, options=options)
     except Exception as exc:  # noqa: BLE001 - av.error.* and OSError alike: the stream did not open
-        raise FrameUnavailable(f"the video stream did not open ({exc})") from None
+        raise FrameUnavailable(f"the video stream did not open ({without_urls(exc)})") from None
     with container:
-        stream = container.streams.video[0]
-        base = stream.time_base
-        if t > 1:
-            container.seek(int(t / base), stream=stream)
-        last = None
-        for frame in container.decode(stream):
-            if frame.pts is None:
-                continue
-            last = frame
-            if float(frame.pts * base) >= t - 0.001:
-                return encode_jpeg(frame)
-        if last is not None:
-            return encode_jpeg(last)
+        try:
+            stream = container.streams.video[0]
+            base = stream.time_base
+            if not relative and t > 1:
+                container.seek(int(t / base), stream=stream)
+            last = None
+            origin = None if relative else 0.0
+            for frame in container.decode(stream):
+                if frame.pts is None:
+                    continue
+                last = frame
+                timestamp = float(frame.pts * base)
+                if origin is None:
+                    origin = timestamp
+                if timestamp - origin >= t - 0.001:
+                    return encode_jpeg(frame)
+            if last is not None:
+                return encode_jpeg(last)
+        except FrameUnavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a seek's or a read's av.error.* names the stream's URL
+            # A range request after the open can answer 403 or stall (a read past PyAV's timeout, a
+            # seek past rw_timeout), as the open can: the same FrameUnavailable, so grab() tries
+            # its fallbacks, and the log gets no URL.
+            raise FrameUnavailable(f"the video stream did not decode ({without_urls(exc)})") from None
     raise FrameUnavailable("no video frame at that time")
+
+
+def hls_frame_segments(url: str, text: str) -> list:
+    """The cumulative end and URL of each segment in a plain on-demand media playlist."""
+    lines = text.splitlines()
+    unsupported = ("#EXT-X-KEY:", "#EXT-X-MAP:", "#EXT-X-BYTERANGE:", "#EXT-X-DISCONTINUITY")
+    if not lines or lines[0] != "#EXTM3U" or "#EXT-X-ENDLIST" not in lines:
+        raise FrameUnavailable("no on-demand HLS media playlist")
+    segments, end, duration = [], 0.0, None
+    for line in lines[1:]:
+        if line.startswith(unsupported):
+            raise FrameUnavailable("unsupported HLS segments")
+        if line.startswith("#EXTINF:"):
+            duration = float(line[8:].partition(",")[0])
+        elif line and not line.startswith("#"):
+            segment_url = urljoin(url, line)
+            if duration is None or not math.isfinite(duration) or duration <= 0 or urlsplit(segment_url).scheme != "https":
+                raise FrameUnavailable("invalid HLS segment")
+            end += duration
+            segments.append((end, segment_url))
+            duration = None
+    if not segments:
+        raise FrameUnavailable("empty HLS media playlist")
+    return segments
+
+
+@dataclass
+class HlsFrameSource:
+    headers: dict
+    segments: list
+
+    def segment_at(self, t: float) -> tuple:
+        start = 0.0
+        for end, url in self.segments:
+            if t < end or end == self.segments[-1][0]:
+                return url, max(0.0, t - start)
+            start = end
 
 
 class FrameGrabber:
     """Pictures for mined cards. `resolve(video_id)` is the stream URL (yt-dlp), `decode(url, t)` the
-    JPEG (frame_jpeg); both are replaceable for tests. One resolve per video per FRAME_STREAM_TTL;
-    a failed one is tried again after FRAME_RETRY."""
+    JPEG (frame_jpeg), `resolve_hls(video_id)` the HLS fallback's HlsFrameSource (yt-dlp; none
+    without a fetcher); all are replaceable for tests. One resolve per video per FRAME_STREAM_TTL;
+    a failed one is tried again after FRAME_RETRY, and so is a failed HLS fallback."""
 
-    def __init__(self, fetcher=None, resolve=None, decode=None, clock=time.time):
+    def __init__(self, fetcher=None, resolve=None, decode=None, clock=time.time, resolve_hls=None):
         self.fetcher = fetcher
         self.resolve = resolve or self.resolve_stream
         self.decode = decode or frame_jpeg
+        if resolve_hls is None and fetcher is not None:
+            resolve_hls = self.resolve_hls_stream
+        self.resolve_hls = resolve_hls
         self.clock = clock
         self.lock = threading.Lock()
-        self.streams: dict = {}  # video_id -> (url or None, resolved at, why it failed, kept for)
+        # video_id -> (direct URL, HlsFrameSource that served a frame, or None; resolved at, why it
+        # failed, kept for)
+        self.streams: dict = {}
+        # video_id -> (when, why): an HLS fallback that failed, not tried again for FRAME_RETRY. Kept
+        # apart from the slot, so a failed fallback never replaces a direct URL that may still work.
+        self.hls_failed: dict = {}
+        # video_id -> (HlsFrameSource, resolved at): an HLS resolve whose segment did not serve yet.
+        self.hls_pending: dict = {}
 
-    def resolve_stream(self, video_id: str) -> str:
+    def resolve_stream(self, video_id: str, hls: bool = False):
         import yt_dlp
 
-        opts = dict(self.fetcher.ytdlp_options(video_id), format=FRAME_FORMAT)
+        opts = dict(self.fetcher.ytdlp_options(video_id), format=FRAME_HLS_FORMAT if hls else FRAME_FORMAT)
         opts.pop("progress_hooks", None)
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
-        if info.get("is_live"):
-            raise FrameUnavailable("a live stream")
-        if info.get("has_drm"):
-            raise FrameUnavailable("the video is DRM-protected")
-        url = info.get("url")
-        if not url:
-            raise FrameUnavailable("no video stream up to 720p")
-        return url
+            if info.get("is_live"):
+                raise FrameUnavailable("a live stream")
+            if info.get("has_drm"):
+                raise FrameUnavailable("the video is DRM-protected")
+            url = info.get("url")
+            if not url:
+                raise FrameUnavailable("no video stream up to 720p")
+            if not hls:
+                return url
+            if info.get("protocol") != "m3u8_native":
+                raise FrameUnavailable("no HLS video stream")
+            headers = info.get("http_headers", {})
+            playlist = self.read_hls(ydl, url, headers).decode("utf-8-sig")
+            return HlsFrameSource(headers, hls_frame_segments(url, playlist))
 
-    def stream(self, video_id: str, fresh: bool = False) -> str:
+    def resolve_hls_stream(self, video_id: str) -> "HlsFrameSource":
+        return self.resolve_stream(video_id, hls=True)
+
+    @staticmethod
+    def read_hls(ydl, url, headers):
+        from yt_dlp.networking import Request
+
+        with ydl.urlopen(Request(url, headers=headers)) as response:
+            data = response.read(FRAME_HLS_MAX_BYTES + 1)
+        if len(data) > FRAME_HLS_MAX_BYTES:
+            raise FrameUnavailable("HLS response too large")
+        return data
+
+    def stream(self, video_id: str, fresh: bool = False):
+        """The video's kept source (a direct URL, or the HLS source that served its last picture), or
+        a new direct resolve: when none is kept, when it is out of date, or with `fresh`. A resolve
+        that fails is kept as the answer, a verdict for FRAME_STREAM_TTL, any other for FRAME_RETRY."""
         with self.lock:
             now = self.clock()
             cached = self.streams.get(video_id)
@@ -4960,32 +5357,113 @@ class FrameGrabber:
                 if cached[0] is None:
                     raise FrameUnavailable(cached[2])
                 return cached[0]
-            # Out of date entries go, so the dict holds the videos of the last hours alone.
+            # Out of date entries go, so the dicts hold the videos of the last hours alone.
             for vid in [v for v, entry in self.streams.items() if now - entry[1] >= entry[3]]:
                 del self.streams[vid]
+            for vid in [v for v, (when, _) in self.hls_failed.items() if now - when >= FRAME_RETRY]:
+                del self.hls_failed[vid]
+            for vid in [v for v, (_, when) in self.hls_pending.items() if now - when >= FRAME_STREAM_TTL]:
+                del self.hls_pending[vid]
             try:
                 url = self.resolve(video_id)
             except FrameUnavailable as exc:
                 self.streams[video_id] = (None, now, str(exc), FRAME_STREAM_TTL)
                 raise
             except Exception as exc:  # noqa: BLE001 - yt-dlp raises its own types; all mean no picture
-                reason = f"the stream did not resolve ({str(exc)[:160]})"
+                reason = f"the stream did not resolve ({without_urls(exc)})"
                 self.streams[video_id] = (None, now, reason, FRAME_RETRY)
                 raise FrameUnavailable(reason) from None
             self.streams[video_id] = (url, now, None, FRAME_STREAM_TTL)
             return url
 
     def grab(self, video_id: str, t: float) -> bytes:
-        url = self.stream(video_id)
+        """The JPEG at `t`. A source that will not serve it gets one fresh direct resolve when it is
+        older than FRAME_FRESH (an expired URL); a resolve that fails is the answer. A direct stream
+        that still will not serve falls back to the HLS segment at `t`: yt-dlp hands out direct URLs
+        that answer 403 (two of four anonymous resolves of one video on 2026-11-28), while the HLS
+        playlist of the same video still serves the frame. An HLS source that served a frame takes
+        the video's slot, so its later pictures skip the direct stream, until it too fails once older
+        than FRAME_FRESH and the direct stream is resolved anew."""
+        source = self.stream(video_id)
         try:
-            return self.decode(url, t)
-        except FrameUnavailable:
+            return self.decode_source(source, t)
+        except FrameUnavailable as exc:
+            failure = exc
+        with self.lock:
+            age = self.clock() - self.streams.get(video_id, (None, 0.0))[1]
+        if age >= FRAME_FRESH:
+            fresh = self.stream(video_id, fresh=True)  # raises when the resolve fails: that answer stands
+            try:
+                return self.decode_source(fresh, t)
+            except FrameUnavailable as exc:
+                failure = exc
+        elif isinstance(source, HlsFrameSource):
+            raise failure  # a young HLS source that failed once: no resolve for this card
+        return self.hls_frame(video_id, t, failure)
+
+    def hls_frame(self, video_id: str, t: float, failure: FrameUnavailable) -> bytes:
+        """The frame from the HLS segment at `t`, once the direct stream failed with `failure`.
+
+        The HLS source is the slot's when another grab's fallback has just served one (Premine and
+        an attach at once), else the last resolve's whose segment did not serve (hls_pending: one
+        timed-out read must not cost the next card a resolve, nor ten minutes of pictures), else a
+        new resolve. A resolve that fails, or a pending source whose segment fails a second time,
+        holds off HLS for the video for FRAME_RETRY (hls_failed), so a direct URL that keeps
+        answering 403 costs no HLS resolve per card; the direct stream keeps its slot meanwhile."""
+        if self.resolve_hls is None:
+            raise failure
+        with self.lock:
+            now = self.clock()
+            cached = self.streams.get(video_id)
+            pending = self.hls_pending.get(video_id)
+            failed = self.hls_failed.get(video_id)
+            if cached and isinstance(cached[0], HlsFrameSource) and now - cached[1] < cached[3]:
+                source, kept = cached[0], "slot"
+            elif pending and now - pending[1] < FRAME_STREAM_TTL:
+                source, kept = pending[0], "pending"
+            elif failed and now - failed[0] < FRAME_RETRY:
+                raise FrameUnavailable(f"{failure}; the HLS stream failed too ({failed[1]})")
+            else:
+                source, kept = None, "new"
+        try:
+            if source is None:
+                source = self.resolve_hls(video_id)
+        except Exception as exc:  # noqa: BLE001 - yt-dlp raises its own types; all mean no picture
+            reason = str(exc) if isinstance(exc, FrameUnavailable) else without_urls(exc)
             with self.lock:
-                age = self.clock() - self.streams.get(video_id, (None, 0.0))[1]
-            if age < FRAME_FRESH:
-                raise
-        # An old URL that no longer opens has expired: one fresh resolve, then that answer stands.
-        return self.decode(self.stream(video_id, fresh=True), t)
+                self.hls_failed[video_id] = (self.clock(), reason)
+                self.hls_pending.pop(video_id, None)
+            raise FrameUnavailable(f"{failure}; the HLS stream failed too ({reason})") from None
+        try:
+            jpeg = self.decode_source(source, t)
+        except Exception as exc:  # noqa: BLE001 - decode_source() raises FrameUnavailable, a stand-in may not
+            reason = str(exc) if isinstance(exc, FrameUnavailable) else without_urls(exc)
+            with self.lock:
+                if kept == "new":  # one segment that did not serve: the next card tries this source again
+                    self.hls_pending[video_id] = (source, self.clock())
+                elif kept == "pending":  # its segments failed twice: no HLS for FRAME_RETRY
+                    self.hls_pending.pop(video_id, None)
+                    self.hls_failed[video_id] = (self.clock(), reason)
+            raise FrameUnavailable(f"{failure}; the HLS stream failed too ({reason})") from None
+        with self.lock:
+            self.streams[video_id] = (source, self.clock(), None, FRAME_STREAM_TTL)
+            self.hls_failed.pop(video_id, None)
+            self.hls_pending.pop(video_id, None)
+        return jpeg
+
+    def decode_source(self, source, t):
+        if not isinstance(source, HlsFrameSource):
+            return self.decode(source, t)
+
+        from yt_dlp import YoutubeDL
+
+        url, offset = source.segment_at(t)
+        try:
+            with YoutubeDL({"quiet": True, "socket_timeout": FRAME_OPEN_TIMEOUT}) as ydl:
+                data = self.read_hls(ydl, url, source.headers)
+            return frame_jpeg(io.BytesIO(data), offset, relative=True)
+        except Exception as exc:  # noqa: BLE001 - the frame is optional; without_urls() keeps URLs out of the log
+            raise FrameUnavailable(f"HLS frame unavailable ({without_urls(exc)})") from None
 
 
 # --------------------------------------------------------------------------- mining: media made ahead
@@ -5021,6 +5499,30 @@ def clip_span(cue: dict, pad_ms: int) -> tuple:
     pad = pad_ms / 1000.0
     start = max(0.0, float(cue["start"]) - pad)
     return start, max(start + 0.3, float(cue["end"]) + pad)
+
+
+# anki.context: a neighbour joins the mined line only across a pause this short (seconds).
+MINE_CONTEXT_GAP = 1.5
+
+
+def mining_neighbors(cues: list, cue: dict) -> tuple:
+    """(cue before, cue after) for anki.context, either None: a neighbour more than MINE_CONTEXT_GAP
+    away, or one holding seam_for()'s newline (two utterances, maybe two speakers), is left out,
+    and a cue holding one gets none at all."""
+    if "\n" in cue["text"]:
+        return None, None
+    ordered = sorted(cues, key=lambda item: item["start"])
+    try:
+        index = ordered.index(cue)
+    except ValueError:  # the matched cue was rebuilt before we acquired the session lock
+        return None, None
+    before = ordered[index - 1] if index else None
+    after = ordered[index + 1] if index + 1 < len(ordered) else None
+    if before and ("\n" in before["text"] or cue["start"] - before["end"] > MINE_CONTEXT_GAP):
+        before = None
+    if after and ("\n" in after["text"] or after["start"] - cue["end"] > MINE_CONTEXT_GAP):
+        after = None
+    return before, after
 
 
 class Premine:
@@ -5371,6 +5873,30 @@ class Miner:
             return key, escape_html(text) if settings["sentence"] else None
         return key, grow_sentence(have, text)
 
+    def mining_context(self, s: Session, settings: dict, cue: dict, fields: dict, sentence_key, sentence):
+        """(span, sentence HTML, file-name suffix) of the cue with its neighbours, or None: anki.context
+        off, no neighbour, a clip over MAX_CLIP_SECONDS, or a sentence field holding neither this
+        cue nor a fragment of it (the viewer's own text stays, as with grow_sentence())."""
+        if not settings.get("context") or not sentence_key:
+            return None
+        have = field_value(fields, sentence_key)
+        if sentence is None and not (have and match_normalize(have) == match_normalize(cue["text"])):
+            return None  # neither an empty configured field nor a recognised piece of this cue
+        with s.lock:
+            before, after = mining_neighbors(s.cues, cue)
+        if before is None and after is None:
+            return None
+        start = min(cue["start"], before["start"]) if before else cue["start"]
+        end = max(cue["end"], after["end"]) if after else cue["end"]
+        span = dict(start=start, end=end)
+        padded_start, padded_end = clip_span(span, settings["pad_ms"])
+        if padded_end - padded_start > MAX_CLIP_SECONDS:
+            return None
+        text = "<br>".join(filter(None, (escape_html(before["text"]) if before else "", sentence or have,
+                                         escape_html(after["text"]) if after else "")))
+        suffix = f"-context-{round(padded_start * 1000)}-{round(padded_end * 1000)}"
+        return span, text, suffix
+
     def attach(self, s: Session, settings: dict, cue: dict, note_id: int, fields: dict, auto: bool,
                nonce: Optional[str] = None) -> dict:
         what = "new" if auto else "newest"
@@ -5384,13 +5910,21 @@ class Miner:
         base = f"shisuko_{s.video_id}_{int(round(float(cue['start']) * 1000))}"
         update, notes = {}, []
         ready = self.premine.take(s, cue, settings)
+        plain_sentence, contextual = sentence, False
         if audio_key:
-            clip = ready["clip"] or self.clip(s, cue, settings)
+            context = self.mining_context(s, settings, cue, fields, sentence_key, sentence)
+            clip = self.clip(s, context[0], settings) if context else None
+            suffix = ""
+            if clip is not None:
+                _, sentence, suffix = context
+                contextual = True
+            else:
+                clip = ready["clip"] or self.clip(s, cue, settings)
             if clip is None:
                 notes.append("no audio")
             else:
                 data, _, ext = clip
-                update[audio_key] = f"[sound:{escape_html(self.store(f'{base}.{ext}', data))}]"
+                update[audio_key] = f"[sound:{escape_html(self.store(f'{base}{suffix}.{ext}', data))}]"
         if picture_key:
             picture = ready["picture"] or self.picture(s, cue)
             if picture is None:
@@ -5406,11 +5940,30 @@ class Miner:
         if latest is None:
             return self.outcome(s, nonce, "no_note", f"The {what} card is no longer in Anki; nothing attached", note_id)
         update = {key: value for key, value in update.items() if field_value(latest["fields"], key) == field_value(fields, key)}
+        if contextual and not (audio_key in update and sentence_key in update):
+            # The longer clip and the longer sentence go in together or not at all. The field
+            # changed meanwhile keeps its change; the other gets what the line alone would give.
+            contextual = False
+            if sentence_key in update:
+                if plain_sentence is None:
+                    del update[sentence_key]
+                else:
+                    update[sentence_key] = plain_sentence
+            if audio_key in update:
+                plain = ready["clip"] or self.clip(s, cue, settings)
+                if plain is None:
+                    del update[audio_key]
+                    notes.append("no audio")
+                else:
+                    data, _, ext = plain
+                    update[audio_key] = f"[sound:{escape_html(self.store(f'{base}.{ext}', data))}]"
         if not update:
             return self.outcome(s, nonce, "error", f"Nothing to attach to the {what} card"
                                 + (f" ({'; '.join(notes)})" if notes else ""), note_id)
         self.call("updateNoteFields", {"note": {"id": note_id, "fields": update}}, ANKI_REQUEST_TIMEOUT)
-        if sentence_key in update and field_value(fields, sentence_key):
+        if contextual:
+            notes.insert(0, "with the lines either side")
+        elif sentence_key in update and field_value(fields, sentence_key):
             notes.insert(0, "sentence extended to the whole line")
         message = f"Added {' + '.join(update)} to the {what} Anki card" + (f" ({'; '.join(notes)})" if notes else "")
         log.info("[%s] anki mine: %s (note %d, line at %.2f s)", s.video_id, message, note_id, float(cue["start"]))
@@ -9352,7 +9905,60 @@ def kitsune_runtime_line() -> str:
         return f"Kitsune models: PyTorch import failed: {exc}"
 
 
-def run_check(device: str = "auto") -> None:
+def js_runtime_lines(which=None, probes=None, spec: str = "auto") -> list:
+    """--check's lines on the JavaScript runtimes: where each is, its version, and whether yt-dlp takes it.
+
+    yt-dlp's own probes (yt_dlp/utils/_jsruntime.py, private) run each runtime's --version and
+    hold its minimum; a yt-dlp without them leaves the paths alone. `which` finds a runtime as
+    yt-dlp does (find_js_runtime()); `spec` is --js-runtime, whose own runtime and path are the
+    only ones looked at when it names one. `probes` maps a name to such a class, for the tests.
+    """
+    which = find_js_runtime if which is None else which
+    names, given = JS_RUNTIMES, {}
+    if spec and spec.strip() != "auto":
+        name, _, path = spec.strip().partition(":")
+        names, given = (name.strip().lower(),), {name.strip().lower(): path.strip()}
+    if probes is None:
+        try:
+            from yt_dlp.utils import _jsruntime
+
+            probes = {"deno": _jsruntime.DenoJsRuntime, "node": _jsruntime.NodeJsRuntime,
+                      "bun": _jsruntime.BunJsRuntime}
+        except Exception:  # noqa: BLE001 - a yt-dlp without them, or none at all
+            probes = {}
+    lines, found, usable = [], False, False
+    for name in names:
+        path = given.get(name) or which(name)
+        if not path:
+            lines.append(f"JS runtime {name}: not found")
+            continue
+        found = True
+        asked = name in probes
+        try:
+            info = probes[name](path).info if asked else None
+        except Exception:  # noqa: BLE001 - a probe that broke: nothing is known either way
+            asked, info = False, None
+        if not asked:
+            usable = True  # nothing says otherwise
+            lines.append(f"JS runtime {name}: {path}")
+        elif info is None:
+            # yt-dlp's probe got no version out of it (a broken install, a shim with no version
+            # chosen): yt-dlp skips it as if it were missing.
+            lines.append(f"JS runtime {name}: {path} (does not answer --version, so yt-dlp skips it)")
+        elif info.supported:
+            usable = True
+            lines.append(f"JS runtime {name}: {path} ({info.version})")
+        else:
+            need = ".".join(map(str, getattr(probes[name], "MIN_SUPPORTED_VERSION", ()))) or "a newer one"
+            lines.append(f"JS runtime {name}: {path} ({info.version}, too old: yt-dlp takes {need} or newer)")
+    if not found:
+        lines.append(f"WARNING: yt-dlp needs {JS_RUNTIME_HINT} to download from YouTube.")
+    elif not usable:
+        lines.append(f"WARNING: yt-dlp takes none of these, and needs {JS_RUNTIME_HINT} to download from YouTube.")
+    return lines
+
+
+def run_check(device: str = "auto", js_runtime: str = "auto") -> None:
     print(f"Python {sys.version.split()[0]} at {sys.executable}")
     print(f"Data directory: {APP_DIR}")
     print(f"NVIDIA library directories registered: {len(NVIDIA_DIRS)}")
@@ -9398,14 +10004,15 @@ def run_check(device: str = "auto") -> None:
     try:
         import yt_dlp.version
 
-        print(f"yt-dlp {yt_dlp.version.__version__}")
+        version = yt_dlp.version.__version__
+        print(f"yt-dlp {version}")
+        if ytdlp_behind(version):
+            print(f"WARNING: yt-dlp {version} is older than {YTDLP_MIN_VERSION}, the first that reads YouTube's "
+                  f"current player, and downloads fail with it: {ytdlp_update_hint()}")
     except Exception as exc:  # noqa: BLE001
         print(f"yt-dlp import failed: {exc}")
-    runtimes = {name: shutil.which(name) for name in ("deno", "node", "bun")}
-    for name, path in runtimes.items():
-        print(f"JS runtime {name}: {path or 'not found'}")
-    if not any(runtimes.values()):
-        print("WARNING: yt-dlp needs Node.js or Deno to download from YouTube.")
+    for line in js_runtime_lines(spec=js_runtime):
+        print(line)
     models = sorted(p.name for p in MODELS_DIR.glob("models--*")) if MODELS_DIR.is_dir() else []
     print("Downloaded models: " + (", ".join(models) if models else "none yet (setup or the first start downloads one)"))
     chosen = configured_model()
@@ -9500,7 +10107,7 @@ def parse_args(argv=None):
                         "Docker image unless --anki-url is given")
     p.add_argument("--mine-picture", default="on", choices=["on", "off"],
                    help="on (default): a mined card gets a frame of the video at its line, from YouTube's stream "
-                        "(one yt-dlp resolve per video); off: the audio alone")
+                        "(a yt-dlp resolve per video, its HLS stream when that will not open); off: the audio alone")
     p.add_argument("--sentence-ends", default="auto", choices=["auto", "off"],
                    help="auto: write a sentence mark where Whisper left one out, when a word ending in a "
                         "sentence-final expression (よね, です, か, a plain form) is followed by a pause; "
@@ -9584,7 +10191,7 @@ def main() -> None:
         finish()
         return
     if args.check:
-        run_check(args.device)
+        run_check(args.device, getattr(args, "js_runtime", "auto") or "auto")
         finish()
         return
     if getattr(args, "download_model", None) is not None:
@@ -9611,6 +10218,10 @@ def main() -> None:
         finish(run_setup_cookies())
     if getattr(args, "cookies_from_browser", ""):
         log.info("Downloads send %s's YouTube cookies", args.cookies_from_browser)
+    # The version every bug report needs, and the warning that names the fix when YouTube has
+    # outrun this yt-dlp; read from its metadata, since yt-dlp itself is imported by the first download.
+    level, line = ytdlp_status(installed_ytdlp_version(), Fetcher(args).runtime_names())
+    log.log(level, "%s", line)
     engine = rocm_engine_line()
     if engine:
         log.info("%s", engine)

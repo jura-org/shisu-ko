@@ -106,10 +106,22 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   by a `CACHE_FORMAT` bump. Detail: `docs/dev/cue-building.md`, "Model text".
 - A failed audio fetch is retried by the server with exponential backoff (`retry_delay()`: 2 s
   doubling, harder after a 429, never longer than `--retry-after`, with jitter) only while a client
-  syncs the video, and only when `fetch_error_kind()` calls it transient. A permanent error (private,
-  removed, members-only, a sign-in wall with no cookies sent) is never retried automatically, and
-  the language refusal stays a `ready` session, never an error. `/sync` adds `retrying` and
-  `retry_in` to an errored session's answer only. Detail: `docs/dev/server-runtime.md`.
+  syncs the video, and only when `record_failure()` leaves it transient: that is
+  `fetch_error_kind()`'s verdict, except that the first `PlayerUnreadable` in a row gets the
+  ordinary retry (`PLAYER_STRIKES`, `Session.unreadable`). A permanent error (private, removed,
+  members-only, a sign-in wall with no cookies sent, a YouTube player this yt-dlp cannot read on
+  the second attempt in a row) is never retried automatically, and the language refusal stays a
+  `ready` session, never an error. `/sync` adds `retrying` and `retry_in` to an errored session's
+  answer only. Detail: `docs/dev/server-runtime.md`.
+- `server/requirements.txt`'s yt-dlp floor is `YTDLP_MIN_VERSION` (`test_ytdlp_version.py`), and
+  it is how a release brings a newer yt-dlp: `update.py` installs the requirements when the file
+  changes and at any update step that finds an older yt-dlp (`ensure_ytdlp()`; `--no-update` and
+  `SHISUKO_NO_UPDATE` skip it with the rest). Raise it when YouTube outruns the installed one,
+  together with the flake's `ytDlpVersion` and its hash while the locked nixpkgs is older. yt-dlp
+  has needed Python 3.11 since 2026.10.26: setup, `update.py` (`MIN_PYTHON`) and CI's oldest Python
+  follow `YTDLP_MIN_PYTHON`. But environments made before 0.30.0 may run 3.10 until setup runs
+  again, and the launchers start `update.py` and `server.py` with it: both must keep loading on
+  3.10, to say how to get out (CI's `old-environment` job).
 - The add-on never installs itself: no `update_url`, no `.xpi` download or install
   (`addon/tests/settings.test.js`); its updates come from addons.mozilla.org. The extension makes
   no remote request: its `fetch()` calls go to the server (`apiRequest()`, `fetchClip()`), and the release page
@@ -209,11 +221,15 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   `anki_sync: {state, last, error}`. The extension's `enabled` has no say in it. Detail:
   `docs/dev/server-runtime.md`, "How the Anki sync after mining works".
 - The server attaches; the extension never writes to Anki. `Miner` in `server.py` gives a note
-  Yomitan made its line's audio and picture, in empty fields only. The one write into a filled
-  field is `grow_sentence()`: a sentence that is a fragment of the matched cue (Yomitan cuts at
+  Yomitan made its line's audio and picture, in empty fields only. The writes into a filled field
+  are two. `grow_sentence()`: a sentence that is a fragment of the matched cue (Yomitan cuts at
   。！？) becomes the cue's row, escaped, with Yomitan's `<b>` kept and never past the newline
-  seam; any other text stays. A field that changed between the first read and the write is never
-  written. The viewer's own mine reaches it as `/sync`'s `mine`. `addon/tests/settings.test.js` holds that no file in `addon/` names `updateNoteFields`,
+  seam; any other text stays. And, only with `/sync`'s opt-in `anki.context`
+  (`Miner.mining_context()`), that sentence, or Yomitan's own when it is the whole cue, between
+  the cues either side (`mining_neighbors()`: within `MINE_CONTEXT_GAP`, none across a newline
+  seam), written only together with the clip of the same span; when one of the two changed
+  meanwhile, the other gets what the line alone gives. A field that changed between the first
+  read and the write is never written. The viewer's own mine reaches it as `/sync`'s `mine`. `addon/tests/settings.test.js` holds that no file in `addon/` names `updateNoteFields`,
   `storeMediaFile` or `addNote`, and that `browser.downloads` is used by `saveMine()` alone: the
   no-Anki fallback, which saves the line's `/clip` audio and the frame the tab drew at the mine to
   `Downloads/shisu-ko-mining` when the server's mine answer is `unreachable` or `off`. `--mine auto|off` decides it, off by default
@@ -365,9 +381,12 @@ lines of 3 videos; `Miner.attach_new()` matches a fresh note to a watched sessio
 (`best_cue()`, the port of 0.21.1's `match.js`, `MIN_SIMILARITY` 0.6) and `Miner.attach()` writes
 its empty fields, with the media made ahead or, failing that, made then; `Miner.mine_now()` takes
 `/sync`'s `mine`; `FrameGrabber` takes the picture from YouTube's stream, in bounded ranges
-(`FRAME_REQUEST_SIZE`: googlevideo trickles an open-ended one). A mined card gets exactly the cue:
-`Miner.clip()` cuts that cue's start to end, `grow_sentence()` grows Yomitan's fragment to that cue
-and no further, and cues are never rejoined by `seg`. In `content.js`, `ankiForSync()` builds
+(`FRAME_REQUEST_SIZE`: googlevideo trickles an open-ended one), or, when that stream will not
+open, from the HLS media playlist's segment at that time (`hls_frame_segments()`,
+`HlsFrameSource`: one whole segment, at most `FRAME_HLS_MAX_BYTES`). A mined card gets exactly the
+cue unless `anki.context` asks for the cues either side: `Miner.clip()` cuts that cue's start to
+end, `grow_sentence()` grows Yomitan's fragment to that cue and no further, and cues are never
+rejoined by `seg`. In `content.js`, `ankiForSync()` builds
 `/sync`'s `anki`, `mineCue()` / `pendingMine()` send a mine until `takeMined()` reads its answer.
 
 **Word colours** (`docs/dev/word-colours.md`). `DeckIndexes` / `DeckIndex` in `server.py` read
@@ -526,7 +545,9 @@ Full text: `docs/dev/invariants-and-gotchas.md`.
   lacks it, and a span for tate-chu-yoko would break `renderText()`'s one-span rule.
 - Hugging Face's xet backend stalled on Windows; the server sets `HF_HUB_DISABLE_XET=1`, plus
   `HF_HUB_VERBOSITY=error` and `HF_HUB_DISABLE_SYMLINKS_WARNING=1` before the import.
-- yt-dlp needs a JavaScript runtime (Deno preferred, Node 20+ works) for YouTube.
+- yt-dlp needs a JavaScript runtime for YouTube: Deno 2.3+ (preferred) or Node.js 22+; it skips an
+  older one as if it were missing. And it has needed Python 3.11 since 2026.10.26, so setup takes
+  no older one (`YTDLP_MIN_PYTHON`).
 - YouTube's "Sign in to confirm you're not a bot" needs a signed-in browser's cookies: the Start
   button passes no cookie option (its Start server options cannot name one), so the browser lives in `config.json` (`cookies_from_browser`), never
   taken in the Docker image (`SHISUKO_CONTAINER`; toolbox and distrobox do take it). Offer
@@ -579,6 +600,8 @@ Full text: `docs/dev/invariants-and-gotchas.md`.
   the browser: a DRM-protected video, or one yt-dlp cannot resolve, gets the audio alone. A DRM,
   live or no-stream verdict is kept for the stream's 4 hours; any other failed resolve for
   `FRAME_RETRY` (10 min), so a bot check or a network blip does not cost the afternoon's pictures.
+  A direct URL can answer 403 while the same video's HLS playlist serves the frame (two of four
+  anonymous resolves on 2026-11-28): the grabber then cuts it from the HLS segment at that time.
 - The native server and the container both use port 8790; run one at a time.
 - Firefox and Chrome run a `.cmd` native host through `cmd.exe`: the wrapper must print nothing
   (`@echo off` first), the host must accept the browsers' arguments (Firefox's two, Chrome's origin

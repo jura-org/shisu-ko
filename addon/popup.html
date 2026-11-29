@@ -172,6 +172,18 @@
           <output id="subPositionOut"></output>
           <input type="range" id="subPosition" min="2" max="40" step="1">
         </label>
+        <label class="row check">
+          <input type="checkbox" id="subFixedBottom">
+          <span>Stay put when YouTube's controls hide</span>
+        </label>
+        <label class="row check">
+          <input type="checkbox" id="showSubtitleGrip">
+          <span>Show subtitle drag grip</span>
+        </label>
+        <label class="row check">
+          <input type="checkbox" id="showMiningButtons">
+          <span>Show mining buttons</span>
+        </label>
         <label class="row field">
           <span class="lead">Font</span>
           <select id="subFont">
@@ -331,6 +343,10 @@
           <span class="lead">Audio padding</span>
           <output id="clipPaddingMsOut"></output>
           <input type="range" id="clipPaddingMs" min="0" max="1000" step="50">
+        </label>
+        <label class="row check">
+          <input type="checkbox" id="includeMiningContext">
+          <span>Include neighbouring subtitles in a mined card</span>
         </label>
         <label class="row field">
           <span class="lead">Audio format</span>

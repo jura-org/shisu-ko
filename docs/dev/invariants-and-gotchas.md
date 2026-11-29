@@ -81,7 +81,9 @@ AGENTS.md states each rule in a line or two; this is the full text of each, with
 - The server attaches; the extension never writes to Anki. `Miner` in `server.py` fills a new
   Yomitan note's empty picture and audio fields and never overwrites a filled one but the
   sentence: `grow_sentence()` replaces a fragment of the matched cue (Yomitan cuts at 。！？) with
-  the cue's row, Yomitan's `<b>` kept, and leaves any other text alone (see `mining.md`); the viewer's
+  the cue's row, Yomitan's `<b>` kept, and leaves any other text alone, and only `/sync`'s opt-in
+  `anki.context` puts the cues either side around that sentence, together with their clip (see
+  `mining.md`, "The lines either side"); the viewer's
   own mine reaches it as `/sync`'s `mine`, so mining added no endpoint. `addon/tests/settings.test.js`
   holds that no file in `addon/` names `updateNoteFields`, `storeMediaFile` or `addNote`, and
   that `browser.downloads` is called from `downloadBytes()` alone, for `saveMine()`: the no-Anki
@@ -358,8 +360,10 @@ AGENTS.md states each rule in a line or two; this is the full text of each, with
   huggingface_hub logs through its own bare handler and ours (twice on screen), and Windows
   without Developer Mode gets a symlink `UserWarning` per model. Download failures still reach
   the viewer through `friendly_model_error()`.
-- yt-dlp needs a JavaScript runtime (Deno preferred, Node 20+ works) for YouTube. The Docker image
-  ships Deno; the native setup relies on what is installed.
+- yt-dlp needs a JavaScript runtime for YouTube, at a version it supports: Deno 2.3+ (preferred)
+  or Node.js 22+ since 2026.06.09 (Bun 1.2.11+ works too). An older one is skipped as if it were
+  missing. The Docker image ships Deno; the native setup relies on what is installed, and
+  `--check` prints each runtime's version and whether yt-dlp takes it (`js_runtime_lines()`).
 - `http.server` sets `SO_REUSEADDR`, and on Windows that option does not mean what it means on
   POSIX: a socket that sets it may bind an address and port that another socket with the option
   already listens on, and both then listen, each getting some of the connections (on POSIX only
@@ -438,7 +442,9 @@ AGENTS.md states each rule in a line or two; this is the full text of each, with
 - A mined card's picture comes from YouTube's stream through yt-dlp (`FrameGrabber`), not from the
   browser: a DRM-protected video, or one yt-dlp cannot resolve, gets the audio alone. A DRM,
   live or no-stream verdict is kept for the stream's 4 hours; any other failed resolve for
-  `FRAME_RETRY` (10 min).
+  `FRAME_RETRY` (10 min). A direct URL can answer 403 while the same video's HLS playlist serves
+  the frame (two of four anonymous resolves of one video on 2026-11-28, the same frame byte for
+  byte): the grabber then cuts the picture from the HLS segment at that time (`mining.md`).
 - The native server and the container both use port 8790; run one at a time.
 - Firefox runs a `.cmd` native host through `cmd.exe /s /c "<host> <manifest path> <extension id>"`,
   Chrome through `cmd.exe` too, with the extension's origin and, on Windows,

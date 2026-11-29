@@ -208,7 +208,8 @@ attached to to `DeckIndexes.note_mined()`, which learns the note's deck (see `wo
 
 ### What a mined card gets
 
-The cue that was on screen, and nothing more. The clip runs from that cue's `start` to its `end`,
+The cue that was on screen, and nothing more, unless the viewer asks for the lines either side
+(below). The clip runs from that cue's `start` to its `end`,
 padded by `pad_ms` (`Miner.clip()`), and the picture is taken at `frame_time(start, end)`, a
 little into the line. A mine by hand names the cue by id; an automatic attach takes the cue the
 matcher picked. Cues are never rejoined by `seg`.
@@ -226,14 +227,40 @@ on a card out of the line on screen at 。！？, so a cue holding two sentences
 of them. When the card's sentence, normalised as the matcher does, is a strict piece of the cue,
 the field gets the cue's text, escaped, with Yomitan's `<b>` around the same word (plain when the
 word cannot be found in the raw text). Anything else, the whole cue already or text the viewer
-wrote, is left alone. It is the one write into a filled field, and it is safe for the same
-reason: only text that the cue itself contains is ever replaced, and only by that cue.
+wrote, is left alone. Without `anki.context` it is the one write into a filled field, and it is
+safe for the same reason: only text that the cue itself contains is ever replaced, and only by
+that cue.
 
 A merged cue can hold two utterances either side of the newline `seam_for()` put between them,
 and Yomitan ends its sentence at that newline, so the grow stops at the row the fragment came
 from. `match_normalize()` strips whitespace, so the seam is invisible to the comparison and
 `grow_sentence()` splits on it itself; without that it put the other speaker's line on the card,
 which is the one thing the seam exists to prevent.
+
+### The lines either side (`anki.context`)
+
+Off by default. The popup's **Include neighbouring subtitles in a mined card** sends `/sync`'s
+`anki.context: true` (`ankiForSync()` leaves the key out otherwise), and only then does a card
+get more than its line. `mining_neighbors()` takes one cue on each side in time, each only
+across a pause of at most `MINE_CONTEXT_GAP` (1.5 s) and only when it holds no `seam_for()`
+newline; a line holding one gets no neighbours at all, since the newline may be a change of
+speaker. This is not the `seg` rejoin above coming back: the viewer asked for the lines around
+the one they mined, and gets the lines they saw, not a clause cut by Whisper's segmenting.
+
+`Miner.mining_context()` adds them only where the line's own sentence would be written or
+already is the whole line: an empty sentence field the settings name, a fragment
+`grow_sentence()` grows, or Yomitan's sentence equal to the cue. Text of the viewer's own stays,
+and so does a span whose padded clip would run past `MAX_CLIP_SECONDS`. The sentence becomes the
+three rows joined by `<br>`, the neighbours escaped; the clip runs from the first one's start to
+the last one's end, padded as usual, under its own file name (`-context-<start ms>-<end ms>`).
+It is cut when the card is attached, since the premined clip is the line's alone, so such a card
+takes as long as one mined without the premine. The picture is the line's own.
+
+The longer clip and the longer sentence go in together or not at all. When the read just before
+the write finds one of the two fields changed, that field keeps the change and the other gets
+what the line alone would have given it: the line's own clip, or the grown sentence (nothing,
+when the sentence already was the whole line). The toast adds "with the lines either side" when
+both went in. The phone portal and the no-Anki fallback (`saveMine()`) save the line alone.
 
 ### Matching a card to its subtitle (`best_cue()` in `server.py`)
 
@@ -283,8 +310,38 @@ FFmpeg before 8 ignores the option and is slow again. A URL is kept per video fo
 (4 h). A verdict (`FrameUnavailable`: DRM via `has_drm`, a live stream, no stream up to 720p) is
 kept as long, so it costs one resolve, not one per card; any other failure (YouTube's bot check, the
 network) is kept for `FRAME_RETRY` (10 min) and then tried again. A kept URL that no longer opens
-and is older than `FRAME_FRESH` (120 s) has expired: one fresh resolve, and that answer stands. A
-live stream gets no picture: its past frames are not there to seek to. `--mine-picture off` builds
+and is older than `FRAME_FRESH` (120 s) gets one fresh resolve.
+
+When the direct stream still will not open, the grabber resolves the video's H.264 HLS media
+playlist (`FRAME_HLS_FORMAT`, `hls_frame_segments()`: an on-demand playlist of plain segments,
+nothing encrypted, no init section, no discontinuity), picks the segment holding the time by the
+sum of the segment durations before it (`HlsFrameSource.segment_at()`), reads that one segment
+(at most `FRAME_HLS_MAX_BYTES`, 16 MB) and decodes from its first frame (`frame_jpeg(relative=True)`,
+the phone portal's way of cutting a frame from the segment its player shows). Once the HLS source
+has served a frame it takes the video's slot, so its later pictures skip the direct stream, until
+it too fails once older than `FRAME_FRESH` and the direct stream is resolved anew. A fallback that
+fails stays apart from the slot, so the direct URL stays (one timed-out open of a working URL must
+not cost ten minutes of pictures). An HLS resolve whose one segment read failed is kept for the
+next card (`hls_pending`), which tries it without a resolve; a resolve that failed, or a pending
+source that failed a second time, holds HLS off for that video for `FRAME_RETRY` (`hls_failed`).
+A direct URL that keeps answering 403 so costs no HLS resolve per card; it is still resolved anew,
+as before, whenever a card finds it older than `FRAME_FRESH`. A fallback also takes the HLS source
+another grab of the same video has just put in the slot (the premine and an attach at once).
+The reason for all of it is measured:
+on 2026-11-28 two of four anonymous resolves of one video gave a direct URL that answered 403 at
+once, and the HLS segment gave the same frame byte for byte; four frames of two videos taken
+both ways matched (a mean grey difference of 0.0 and 0.8 of 255). The open waits
+`FRAME_OPEN_TIMEOUT` (30 s): 8 s cut off a direct open that 30 s served, and the premine makes the
+picture before its card exists anyway. A failure is logged without its URLs (`without_urls()`): a
+googlevideo URL carries the viewer's IP address, and logs get pasted into issues. That covers a
+seek or a read that fails after the open, which `frame_jpeg()` turns into `FrameUnavailable`
+too, so `grab()` tries its fallbacks for it as for a failed open. PyAV's timeout guards the open
+and each read but not a seek, and FFmpeg's mov demuxer reads the target fragment inside its seek
+on YouTube's fragmented MP4, so a URL also gets FFmpeg's `rw_timeout`: without it a stream that
+went quiet during the seek held the premine's or the miner's one thread for good (reproduced with
+a local server that stalls the seek's range; FFmpeg's reconnects make the wait about seven
+timeouts). A live stream
+gets no picture: its past frames are not there to seek to. `--mine-picture off` builds
 the miner without a grabber, and nothing is resolved.
 
 The extension's pre-mined frames and clips (the background's `premined`) are gone with it; the

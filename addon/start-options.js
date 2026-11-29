@@ -80,7 +80,7 @@ const SHISUKO_START_OPTION_HELP = Object.freeze({
   "--cpu-threads": "Threads for decoding on the CPU (default 0: the library's own choice)",
   "--update-check": "on (default): the server asks GitHub once a day, anonymously, whether there is a newer release. off: it never does, though each start still looks for one first unless --no-update",
   "--log-level": "How much the server logs. INFO (default); DEBUG says more, WARNING and ERROR less",
-  "--no-update": "Start without looking for a newer version of Shisu-ko first; the popup then offers no Update button, and its banner says the server was not started by run.cmd / run.sh"
+  "--no-update": "Start without looking for a newer version of Shisu-ko first, or for a yt-dlp new enough for YouTube; the popup then offers no Update button, and its banner says the server was not started by run.cmd / run.sh"
 });
 
 // More words than this are not options a viewer typed (native_host.py has the same limit).

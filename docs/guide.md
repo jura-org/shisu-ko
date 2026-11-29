@@ -58,8 +58,11 @@ beside it) pauses the same way, and leaving it for the page around it resumes th
 
 The server mines, not the extension. A card gets two things for its line: an MP3 clip of that
 line's audio, cut from the original track with a little padding on both sides, and a picture of
-the video a moment into the line. The line on screen is the whole of it: the clip covers exactly
-the seconds of that one subtitle, never the lines around it.
+the video a moment into the line. The clip covers exactly the seconds of that one subtitle,
+unless you turn on **Include neighbouring subtitles in a mined card** in **Anki, clips and
+server**: then the card's sentence and audio also take the subtitle just before and the one just
+after, each only when no more than 1.5 seconds of pause lies between. The picture stays the line's
+own, and a card saved to Downloads without Anki keeps the line alone.
 
 **Anki.** Normally you never trigger mining at all:
 
@@ -78,9 +81,11 @@ the card's sentence and word against the transcript of the video you are watchin
 made a few lines later, or while the video kept playing, still gets the right audio and picture.
 
 The server only touches a card made in the last three minutes, while a video was syncing, whose
-sentence matches one of that video's lines. It fills only empty fields, with one exception: when
+sentence matches one of that video's lines. It fills only empty fields, except the sentence: when
 Yomitan cut the card's sentence short at a 。 or ！ inside the line, the server writes the whole
-line in its place, keeping Yomitan's bold word. It reads the card again right before writing,
+line in its place, keeping Yomitan's bold word. With **Include neighbouring subtitles in a mined
+card** on, a sentence that is the line, or a piece of it, becomes that line between the
+subtitles either side; text of your own is still never touched. It reads the card again right before writing,
 leaves a field you changed meanwhile alone, and judges each card once. Several cards appearing at
 once (an import, a sync from another device) are left alone, and so is a card without a sentence.
 A card that matches no line is left alone too (the server log says why only with
@@ -101,14 +106,17 @@ Japanese mining note types, and match whatever case your note type writes them i
 `sentenceAudio` in Eminent); change them in the popup when yours are named differently. The popup
 sends them to the server with every `/sync`. An optional sentence field is filled with the
 subtitle text by a mine by hand, and only when it is empty. A sentence Yomitan cut short grows to
-the whole line, by hand or automatically, but only when it is a piece of that line: text of your
-own is never touched. An optional word field names the field holding the expression, used to tell two similar
+the whole line (with the neighbouring subtitles, to the three lines), by hand or automatically,
+but only when it is a piece of that line (with the neighbouring subtitles, also when it is the
+line itself): text of your own is never touched. An optional word field names the field holding the expression, used to tell two similar
 lines apart and, by the [word colours](#word-colours), to read each card's word; left empty, the
 note's first field is read.
 
 **The picture.** The server takes it from YouTube's own stream, not from the browser: it resolves
 an H.264 stream of 720p at most through yt-dlp, with the same cookies as the audio download, once
-per video, and keeps it 4 hours; PyAV decodes the frame. A DRM-protected video, or one yt-dlp
+per video, and keeps it 4 hours (when it stops opening, it resolves it anew). If the stream still
+will not open, the server resolves the video's HLS stream the same way and takes the frame from
+the few seconds of it that hold the line. PyAV decodes the frame. A DRM-protected video, or one yt-dlp
 cannot resolve, gets the audio alone; a resolve that failed for any reason but DRM is tried again
 after 10 minutes. Before 0.22.0 the browser drew the frame, which failed on
 DRM videos as well; now a video the browser could draw but yt-dlp cannot resolve gets no picture
@@ -341,14 +349,17 @@ box, an outline, and the transcript docked left:
 | Style setting | Meaning |
 |---|---|
 | Place | Where the subtitle sits: bottom or top of the video, bottom of the window, or left or right of the video in vertical text, like a book. Dragging the grip (⠿) at the box's edge does the same: the docks light up, and the release snaps to the nearest. A side too narrow for two columns (theater mode, a small window) puts the column inside the video at that edge. Fullscreen shows only the video, so there the window's bottom becomes the video's and the sides go inside; leaving fullscreen puts them back |
-| Height above the bottom | For the bottom of the video: 2-40% of the player height; it still drops when YouTube's controls fade out |
+| Height above the bottom | For the bottom of the video: 2-40% of the player height, and never less than 60 px while YouTube's controls show, so a small player keeps them clear. When the controls fade out, the box drops |
+| Stay put when YouTube's controls hide | Keeps the box at that height when the controls fade out, instead of letting it drop |
+| Show subtitle drag grip | The grip (⠿) that drags the subtitle to another place; without it, **Place** still moves it |
+| Show mining buttons | The mining buttons beside the subtitle and on the transcript's lines; without them, Alt+Shift+M still mines the line on screen |
 | Font | Gothic (the default stack), Gothic bold, Rounded or Mincho, for the subtitle and the transcript |
 | Font family | Any font installed on this computer, by name. It goes in front of the preset's stack, so the preset stays the fallback and still decides the weight. The popup previews the result and says whether the name resolved; Firefox cannot list installed fonts, hence the suggestions instead of a menu |
 | Text colour | Colour of the subtitle text |
 | Background | Opacity of the black box behind the text, 0-100% |
 | Outline the text | Black outline instead of the box; readable over bright video with the background turned down |
 | Transcript panel side | Docks the panel right or left; the subtitle moves out of its way |
-| Reset style | Restores the eight settings above and nothing else |
+| Reset style | Restores the eleven settings above and nothing else |
 
 The **Transcription model** drawer picks the model the server runs. The field takes a
 Kitsune-Transcribe model (`kitsune-0.6b`, `kitsune-0.3b-int8`, ...; see
@@ -376,15 +387,19 @@ With the experimental AMD engine on Windows the swap is a restart of the server 
 The last drawer, **Anki, clips and server**, holds the image, audio, sentence, word and pitch
 accent field names (the last one
 empty means the first field named pitch or accent that holds a readable value), the audio
-padding around the sentence, the clip format (MP3 or WAV), the Shisu-ko server URL (default
+padding around the sentence, **Include neighbouring subtitles in a mined card** (off unless you
+turn it on), the clip format (MP3 or WAV), the Shisu-ko server URL (default
 `http://127.0.0.1:8790`) and the result of the server's last update check.
 
 ## Limitations
 
 - Subtitles are hidden while YouTube plays an ad.
 - YouTube changes its player regularly. Downloads can then fail until a new yt-dlp is out, usually
-  within days, and you have installed it (see [Troubleshooting](troubleshooting.md)). Shisu-ko's
-  own updates do not upgrade yt-dlp.
+  within days, and you have installed it (see [Troubleshooting](troubleshooting.md)); the badge
+  then says that yt-dlp cannot read YouTube's current player. Shisu-ko's own updates bring a
+  newer yt-dlp only when they need one: at a start that finds yt-dlp older than the release
+  needs, `run.cmd` / `run.sh` install the newest one (not with `--no-update` or
+  `SHISUKO_NO_UPDATE`, which skip the whole update step).
 - Whisper sometimes invents a line over music or silence. Loud noise and songs in other languages
   stay blank.
 - Live streams work in Firefox only, and not on streams without DVR. On low-latency streams the
