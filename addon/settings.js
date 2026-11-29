@@ -44,6 +44,10 @@ const SHISUKO_DEFAULT_SETTINGS = Object.freeze({
   // The model JuraCore's session asks for, exactly (a name from its registry, GET /v1/models, or a
   // Hugging Face repo id "owner/name"). Empty means JuraCore's own default_model.
   model: "",
+  // Server options the popup's Start server button passes to run.cmd / run.sh, as typed, from the
+  // list in start-options.js (SHISUKO_START_OPTIONS), which server/native_host.py checks again.
+  // Empty starts the server with its defaults, as the button always did.
+  startOptions: "",
   // sentence mining
   // JuraCore attaches a line's audio and picture to a new Yomitan note when it matches a line of
   // the video playing; off, it attaches only what the viewer mines by hand (Alt+Shift+M). The

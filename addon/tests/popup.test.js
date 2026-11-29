@@ -30,10 +30,17 @@ function cssDeclarations(selector) {
 // off the markup, the members the form, the status line and the hints touch, and the listeners
 // init() registers, which a test fires with dispatch(). An id popup.js asks for that the markup
 // lacks gets a bare element, so no test trips over a missing member. A select's options are its
-// children: the model suggestions are built with createElement and replaceChildren.
+// children: renderDeckOptions builds them with createElement and replaceChildren, and so does
+// renderStartOptionsList the (?) list's rows. getAttribute / setAttribute keep the markup's
+// attributes (aria-expanded among them) and what the popup sets. classList keeps the markup's
+// classes and what toggle / add / remove make of them, the classes the stylesheet reads (.hidden
+// hides); `hidden` follows classList.toggle("hidden", force) alone, and className holds only what
+// the popup assigns to it.
 function fakeElement(tag = "div", attrs = {}) {
   const listeners = new Map();
   const styles = new Map();
+  const attributes = new Map(Object.entries(attrs));
+  const classes = new Set((attrs.class || "").split(/\s+/).filter(Boolean));
   let text = "";
   const el = {
     tagName: tag.toUpperCase(),
@@ -72,9 +79,14 @@ function fakeElement(tag = "div", attrs = {}) {
     toggle: (name, force) => {
       el.toggles++;
       if (name === "hidden") el.hidden = !!force;
+      const on = force === undefined ? !classes.has(name) : !!force;
+      if (on) classes.add(name);
+      else classes.delete(name);
+      return on;
     },
-    add: () => {},
-    remove: () => {},
+    add: (...names) => names.forEach((name) => classes.add(name)),
+    remove: (...names) => names.forEach((name) => classes.delete(name)),
+    contains: (name) => classes.has(name),
   };
   el.addEventListener = (name, fn) => listeners.set(name, [...(listeners.get(name) || []), fn]);
   el.dispatch = (name) => {
@@ -84,13 +96,15 @@ function fakeElement(tag = "div", attrs = {}) {
   el.replaceChildren = (...children) => {
     el.options = children;
   };
+  el.getAttribute = (name) => (attributes.has(name) ? attributes.get(name) : null);
+  el.setAttribute = (name, value) => attributes.set(name, String(value));
   return el;
 }
 
 function elementsFromHtml() {
   const elements = new Map();
-  for (const [, tag, attrText] of HTML.matchAll(/<(input|select|textarea|button|output|p|span|div|datalist)\b([^>]*)>/g)) {
-    const attrs = Object.fromEntries([...attrText.matchAll(/(\w+)="([^"]*)"/g)].map((m) => [m[1], m[2]]));
+  for (const [, tag, attrText] of HTML.matchAll(/<(input|select|textarea|button|output|p|span|div|datalist|dl)\b([^>]*)>/g)) {
+    const attrs = Object.fromEntries([...attrText.matchAll(/([\w-]+)="([^"]*)"/g)].map((m) => [m[1], m[2]]));
     if (attrs.id) elements.set(attrs.id, fakeElement(tag, attrs));
   }
   return elements;
@@ -168,6 +182,7 @@ function loadPopup(answer, runtimeURL = "moz-extension://test/", opts = {}) {
   };
   vm.createContext(sandbox);
   new vm.Script(fs.readFileSync(path.join(ADDON, "settings.js"), "utf8")).runInContext(sandbox);
+  new vm.Script(fs.readFileSync(path.join(ADDON, "start-options.js"), "utf8"), { filename: "start-options.js" }).runInContext(sandbox);
   // Bridge to the old server: loaded before popup.js, as popup.html does.
   new vm.Script(fs.readFileSync(path.join(ADDON, "legacy-popup.js"), "utf8"), { filename: "legacy-popup.js" }).runInContext(sandbox);
   new vm.Script(fs.readFileSync(path.join(ADDON, "popup.js"), "utf8"), { filename: "popup.js" }).runInContext(sandbox);
@@ -176,7 +191,7 @@ function loadPopup(answer, runtimeURL = "moz-extension://test/", opts = {}) {
       " OFFLINE_HINT, START_AVAILABLE, ON_FIREFOX, CHROME_STORE_ID, START_PERMISSION_HINT, renderStatus, init, resetStyle, onChange," +
       " refreshDecks, retryDecks, DECK_NONE_HINT, STATUS_REFRESH_MS, DECKS_RETRY_MS, renderModelHint, renderTemplateHint, MODEL_HINT, MODEL_NAME_HINT," +
       // bridge: legacy-popup.js
-      " updateFlow, updateServerFromPopup, snoozeUpdateFromPopup, openReleasePage, UPDATE_LOST_HINT, stillOldHint, relativeTime, LEGACY_OFFLINE_HINT, legacyInit })"
+      " updateFlow, updateServerFromPopup, snoozeUpdateFromPopup, openReleasePage, UPDATE_LOST_HINT, stillOldHint, relativeTime, LEGACY_OFFLINE_HINT, legacyInit, renderStartOptionsHint, START_OPTIONS_NONE, otherServerText, renderStartOptionsList, toggleStartOptionsList, startOptionValues, setHelpLine, SHISUKO_START_OPTIONS, SHISUKO_START_OPTION_HELP })"
   ).runInContext(sandbox);
   // What the background's storage.local write of the settings looks like from the popup.
   const fireStorage = (settings) => {
@@ -2133,4 +2148,353 @@ test("the Mining hint names the old server while it answers, JuraCore otherwise"
   await juracore.checkCore(true);
   assert.equal(juracore.el("mining-server").textContent, "JuraCore");
   assert.equal(juracore.el("template-field").hidden, false);
+});
+
+// ------------------------------------------------------------------ someone else's server
+
+// A popup whose background answers /health with `health` and launcherStatus with `launcher`,
+// recording every message type.
+function launcherPopup(health, launcher, runtimeURL) {
+  const sent = [];
+  const popup = loadPopup((msg) => {
+    sent.push(msg.type);
+    if (msg.type === "launcherStatus") return typeof launcher === "function" ? launcher() : launcher;
+    if (msg.type === "startServerStatus") return { starting: false };
+    if (msg.type === "coreStatus") {
+      const res = typeof health === "function" ? health() : health;
+      return res.ok ? { reachable: true, backend: "legacy", health: res.data } : { reachable: false, backend: "none", linux: false };
+    }
+    return offline;
+  }, runtimeURL);
+  return { popup, sent, asked: () => sent.filter((type) => type === "launcherStatus").length };
+}
+const oldServer = { ok: true, data: { version: "0.2.1", model: "large-v3", device: "cuda", compute_type: "float16", language: "ja" } };
+
+// The old Docker container through WSL held 127.0.0.1:8790 with the viewer's server off: the
+// popup said "Server online", hid the Start button, and a browser restart was the only way out.
+test("a server run.cmd did not start is asked about once, and someone else's is named as such", async () => {
+  const { popup, asked } = launcherPopup(oldServer, { ok: true, running: true, starting: false, other: true });
+  await popup.checkCore(false);
+  await settle();
+  assert.equal(asked(), 1);
+  assert.equal(popup.el("server-status").textContent, "Other server");
+  assert.equal(popup.el("server-status").className, "badge bad");
+  assert.equal(popup.el("server-detail").textContent, popup.otherServerText(oldServer.data));
+  assert.match(popup.el("server-detail").textContent, /^Shisu-ko 0\.2\.1 answers here, not this computer's own: an old copy or the Docker container/);
+  assert.equal(popup.el("start-server").hidden, true, "starting this computer's server would only find the port taken");
+  await popup.checkCore(false);
+  await settle();
+  assert.equal(asked(), 1, "once per server seen");
+  assert.equal(popup.el("server-status").textContent, "Other server");
+});
+
+test("once someone else's server is gone, the popup is offline with the button, and asks again about the next one", async () => {
+  let health = oldServer;
+  let other = true;
+  const { popup, asked } = launcherPopup(() => health, () => ({ ok: true, running: !!health.ok, other }));
+  await popup.checkCore(false);
+  await settle();
+  assert.equal(popup.el("server-status").textContent, "Other server");
+  health = offline;
+  await popup.checkCore(false);
+  await settle();
+  assert.equal(popup.el("server-status").textContent, "Server offline");
+  assert.equal(popup.el("start-server").hidden, false);
+  // This computer's own server, started by hand (no launcher flag): the launcher holds it for its own.
+  health = { ok: true, data: { version: "0.29.0", launcher: false, model: "large-v3", device: "cuda", compute_type: "float16" } };
+  other = false;
+  await popup.checkCore(false);
+  await settle();
+  assert.equal(asked(), 2);
+  assert.equal(popup.el("server-status").textContent, "Server online");
+});
+
+test("someone else's server replaced by this computer's own, with no gap between, is online at the very next answer", async () => {
+  let health = oldServer;
+  const { popup, asked } = launcherPopup(() => health, { ok: true, running: true, other: true });
+  await popup.checkCore(false);
+  await settle();
+  assert.equal(popup.el("server-status").textContent, "Other server");
+  health = { ok: true, data: { version: "0.29.0", launcher: true, model: "large-v3", device: "cuda", compute_type: "float16" } };
+  await popup.checkCore(false); // no settle: the paint of this very answer
+  assert.equal(popup.el("server-status").textContent, "Server online");
+  assert.equal(asked(), 1, "a server run.cmd started is not asked about");
+});
+
+test("a server run.cmd started is not asked about, and no verdict leaves the line as it was", async () => {
+  const ours = { ok: true, data: { version: "0.29.0", launcher: true, model: "large-v3", device: "cuda", compute_type: "float16" } };
+  const own = launcherPopup(ours, () => assert.fail("a server run.cmd started is the launcher's own"));
+  await own.popup.checkCore(false);
+  await settle();
+  assert.equal(own.asked(), 0);
+  assert.equal(own.popup.el("server-status").textContent, "Server online");
+  // No permission, no host, an old host: no verdict, and the line says online as before.
+  for (const answer of [{ ok: false, error: "permission missing" }, { ok: true, running: true }, null]) {
+    const unknown = launcherPopup(oldServer, answer);
+    await unknown.popup.checkCore(false);
+    await settle();
+    assert.equal(unknown.asked(), 1);
+    assert.equal(unknown.popup.el("server-status").textContent, "Server online", JSON.stringify(answer));
+  }
+});
+
+test("no question where the button is not, or with a server URL that is not the launcher's", async () => {
+  for (const url of ["chrome-extension://test/", "safari-web-extension://test/"]) {
+    const unpacked = launcherPopup(oldServer, () => assert.fail("no launcher here"), url);
+    await unpacked.popup.checkCore(false);
+    await settle();
+    assert.equal(unpacked.asked(), 0, url);
+  }
+  for (const [value, asks] of [["http://127.0.0.1:8791", 0], ["http://192.168.1.5:8790", 0], ["http://localhost:8790/", 1], ["HTTP://127.0.0.1:8790", 1]]) {
+    const { popup, asked } = launcherPopup(oldServer, { ok: true, running: true, other: false });
+    popup.el("serverUrl").value = value;
+    await popup.checkCore(false);
+    await settle();
+    assert.equal(asked(), asks, value);
+  }
+});
+
+// ------------------------------------------------------------------ Start server options
+
+test("the Start server options' hint says what the button passes, or the word it refuses", () => {
+  const popup = loadPopup(() => offline);
+  const field = popup.el("startOptions");
+  const hint = popup.el("start-options-hint");
+  popup.renderStartOptionsHint();
+  assert.equal(hint.textContent, popup.START_OPTIONS_NONE);
+  field.value = "--lyrics OFF  --beam-size=1";
+  popup.renderStartOptionsHint();
+  assert.equal(hint.textContent, "The Start server button passes --lyrics off --beam-size 1 to the next server it starts; one already running keeps its own");
+  assert.equal(hint.className, "hint");
+  field.value = "--host 0.0.0.0";
+  popup.renderStartOptionsHint();
+  assert.equal(hint.textContent, "--host is not an option the Start button passes");
+  assert.equal(hint.className, "hint error");
+});
+
+test("a click with options off the list is refused before the browser asks for anything", async () => {
+  const sent = [];
+  const popup = loadPopup((msg) => {
+    sent.push(msg.type);
+    if (msg.type === "coreStatus") return { backend: "none", linux: false, reachable: false };
+    return msg.type === "startServer" ? assert.fail("nothing is started") : offline;
+  });
+  await popup.checkCore(true);
+  popup.el("startOptions").value = "--port 8791";
+  await popup.startServerFromPopup();
+  assert.deepEqual(popup.permissionRequests, []);
+  assert.deepEqual(sent.filter((type) => type === "startServer"), []);
+  assert.equal(popup.startFlow.state, "failed");
+  assert.equal(popup.el("server-detail").textContent,
+    "Start server options: --port is not an option the Start button passes. Fix them under Start server options, or empty the field");
+  assert.equal(popup.el("start-server").disabled, false);
+});
+
+test("a click right after an options edit saves the edit before it asks the background to start", async () => {
+  const sent = [];
+  const saves = [];
+  const popup = loadPopup((msg) => {
+    sent.push(msg.type);
+    if (msg.type === "saveSettings") saves.push(JSON.parse(JSON.stringify(msg.settings)));
+    if (msg.type === "startServer") return { ok: true, started: true, already: false, log: null, deadline: Date.now() + 90000 };
+    return offline;
+  });
+  const field = popup.el("startOptions");
+  field.value = "--lyrics off";
+  popup.onChange({ target: field }); // the change event the click fired: the field gave the focus to the button
+  await popup.startServerFromPopup();
+  assert.deepEqual(saves, [{ startOptions: "--lyrics off" }]);
+  assert.ok(sent.indexOf("saveSettings") < sent.indexOf("startServer"), sent.join(", "));
+  assert.deepEqual(popup.permissionRequests, [{ permissions: ["nativeMessaging"] }]);
+  assert.equal(popup.startFlow.state, "waiting");
+});
+
+test("the Start server options are there only where the button is", async () => {
+  for (const [url, hidden] of [["moz-extension://test/", false], [CHROME_STORE_URL, false], ["chrome-extension://test/", true]]) {
+    const popup = loadPopup((msg) => {
+      if (msg.type === "getSettings") return { ...DEFAULTS, startOptions: "--no-update" };
+      if (msg.type === "startServerStatus") return { starting: false };
+      return offline;
+    }, url);
+    await popup.init();
+    assert.equal(popup.el("start-options-section").hidden, hidden, url);
+    assert.equal(popup.el("startOptions").value, "--no-update");
+    assert.match(popup.el("start-options-hint").textContent, /passes --no-update/);
+    // The (?) list is in the same section: built, and closed until the (?) is clicked.
+    assert.equal(popup.el("start-options-table").options.length, 2 * Object.keys(popup.SHISUKO_START_OPTIONS).length, url);
+    assert.equal(popup.el("start-options-list").classList.contains("hidden"), true, url);
+  }
+  // The field, the (?) and its list sit in the section init() hides where there is no button:
+  // nothing else hides the (?), and the fake document above holds no nesting to show it.
+  const at = HTML.indexOf('<details id="start-options-section">');
+  const section = HTML.slice(at, HTML.indexOf("</details>", at));
+  for (const id of ["startOptions", "start-options-help", "start-options-hint", "start-options-list", "start-options-table"]) {
+    assert.ok(at > 0 && section.includes(`id="${id}"`), `${id} is in the Start server options section`);
+    assert.equal(HTML.split(`id="${id}"`).length, 2, `${id} appears once`);
+  }
+});
+
+// An element's text as a real DOM's textContent gives it, and as a copy, a braille display or a
+// screen reader's line reads it: its children's text joined, with nothing for a margin between.
+// The fake holds an element's children in `options` and its own text in textContent.
+const textOf = (node) => (node.options.length ? node.options.map(textOf).join("") : node.textContent);
+
+// The rows of the (?) list as text: [option, what follows it or "", what it does] per option.
+// What follows an option is its span's text after the space that parts the two; what it does is
+// its dd's text, whether the dd holds it alone or in spans (a line with Japanese in it).
+function listRows(popup) {
+  const children = popup.el("start-options-table").options;
+  const rows = [];
+  for (let i = 0; i < children.length; i += 2) {
+    const [term, what] = [children[i], children[i + 1]];
+    assert.equal(term.tagName, "DT");
+    assert.equal(what.tagName, "DD");
+    const [code, values] = term.options;
+    assert.equal(code.tagName, "CODE");
+    if (values) assert.equal(values.className, "soft");
+    rows.push([code.textContent, values ? values.textContent.replace(/^ /, "") : "", textOf(what)]);
+  }
+  return rows;
+}
+
+test("the (?) beside the field opens and closes the list of every option the button takes", async () => {
+  const popup = loadPopup((msg) => {
+    if (msg.type === "getSettings") return { ...DEFAULTS };
+    if (msg.type === "startServerStatus") return { starting: false };
+    return offline;
+  });
+  await popup.init();
+  const button = popup.el("start-options-help");
+  const list = popup.el("start-options-list");
+  assert.equal(button.tagName, "BUTTON");
+  assert.equal(button.type, "button");
+  assert.equal(button.getAttribute("aria-controls"), "start-options-list");
+  assert.equal(button.getAttribute("aria-expanded"), "false");
+  // The class the markup gives the list is what hides it (.hidden in popup.css): the click takes
+  // that off. The list's `hidden` property would not: the class would keep it display: none.
+  assert.equal(list.classList.contains("hidden"), true);
+  button.dispatch("click");
+  assert.equal(button.getAttribute("aria-expanded"), "true");
+  assert.equal(list.classList.contains("hidden"), false);
+  // Every option of the table, in its order, and nothing else; each with its help line.
+  const rows = listRows(popup);
+  assert.deepEqual(rows.map(([name]) => name), Object.keys(popup.SHISUKO_START_OPTIONS));
+  for (const [name, values, what] of rows) {
+    assert.equal(values, popup.startOptionValues(popup.SHISUKO_START_OPTIONS[name]), name);
+    assert.equal(what, popup.SHISUKO_START_OPTION_HELP[name], name);
+    assert.ok(what.length > 0, name);
+  }
+  assert.ok(rows.some(([name]) => name === "--lookahead"));
+  assert.ok(rows.some(([name]) => name === "--language-patience"));
+  assert.ok(rows.some(([name]) => name === "--model-idle-minutes"));
+  button.dispatch("click");
+  assert.equal(button.getAttribute("aria-expanded"), "false");
+  assert.equal(list.classList.contains("hidden"), true);
+});
+
+test("the (?) list says what follows each option: one of its words, a range, or nothing", () => {
+  const popup = loadPopup(() => offline);
+  assert.equal(popup.startOptionValues(["auto", "cuda", "mlx", "cpu"]), "auto | cuda | mlx | cpu");
+  assert.equal(popup.startOptionValues({ min: 1, max: 16, int: true }), "1–16");
+  assert.equal(popup.startOptionValues({ min: 0, max: 86400 }), "0–86400");
+  assert.equal(popup.startOptionValues(null), "");
+  popup.renderStartOptionsList();
+  const rows = new Map(listRows(popup).map(([name, values, what]) => [name, { values, what }]));
+  assert.equal(rows.get("--device").values, "auto | cuda | mlx | cpu");
+  assert.equal(rows.get("--lookahead").values, "0–86400");
+  assert.equal(rows.get("--model-idle-minutes").values, "0–10080");
+  assert.equal(rows.get("--language-patience").values, "0–3600");
+  assert.equal(rows.get("--no-update").values, "");
+  // A flag gets its name alone: no empty span beside it.
+  const flag = popup.el("start-options-table").options.find((child) => child.tagName === "DT" && child.options[0].textContent === "--no-update");
+  assert.equal(flag.options.length, 1);
+});
+
+test("the (?) list parts each option from what follows it with a space in the text", () => {
+  // A margin alone parted them on the screen only: the row's text, what a copy, a braille display
+  // and a screen reader get, read "--deviceauto | cuda | mlx | cpu" and "--mine-pictureon | off".
+  const popup = loadPopup(() => offline);
+  popup.renderStartOptionsList();
+  const terms = popup.el("start-options-table").options.filter((child) => child.tagName === "DT");
+  const texts = new Map(terms.map((term) => [term.options[0].textContent, textOf(term)]));
+  assert.deepEqual([...texts.keys()], Object.keys(popup.SHISUKO_START_OPTIONS));
+  for (const [name, text] of texts) {
+    const values = popup.startOptionValues(popup.SHISUKO_START_OPTIONS[name]);
+    assert.equal(text, values ? `${name} ${values}` : name, name);
+  }
+  assert.equal(texts.get("--device"), "--device auto | cuda | mlx | cpu");
+  assert.equal(texts.get("--mine-picture"), "--mine-picture on | off");
+  assert.equal(texts.get("--no-update"), "--no-update");
+});
+
+// A dd's parts as [tag, lang, text]: "" for a part without a lang.
+const helpParts = (dd) => dd.options.map((part) => [part.tagName, part.lang || "", part.textContent]);
+
+test("a help line's Japanese goes in spans of its own marked lang=\"ja\", the rest in spans beside them", () => {
+  const popup = loadPopup(() => offline);
+  const line = "where a sentence ending (よね, です, か) meets a pause";
+  const dd = popup.document.createElement("dd");
+  popup.setHelpLine(dd, line);
+  assert.deepEqual(helpParts(dd), [
+    ["SPAN", "", "where a sentence ending ("],
+    ["SPAN", "ja", "よね"],
+    ["SPAN", "", ", "],
+    ["SPAN", "ja", "です"],
+    ["SPAN", "", ", "],
+    ["SPAN", "ja", "か"],
+    ["SPAN", "", ") meets a pause"],
+  ]);
+  assert.equal(textOf(dd), line);
+  // Japanese at either end leaves no empty span, and the long mark stays with its word.
+  const ends = popup.document.createElement("dd");
+  popup.setHelpLine(ends, "カタカナー or 漢字");
+  assert.deepEqual(helpParts(ends), [["SPAN", "ja", "カタカナー"], ["SPAN", "", " or "], ["SPAN", "ja", "漢字"]]);
+  // A line with no Japanese is the dd's text alone, as it was.
+  const plain = popup.document.createElement("dd");
+  popup.setHelpLine(plain, "How much the server logs");
+  assert.deepEqual(plain.options, []);
+  assert.equal(plain.textContent, "How much the server logs");
+});
+
+test("the (?) list marks the Japanese in its help lines as Japanese, and nothing else", () => {
+  // The popup is English without saying so, and a screen reader reads a run of Japanese nothing
+  // marks (the endings the --sentence-ends line names) with its English voice, which drops or
+  // misreads it.
+  const popup = loadPopup(() => offline);
+  popup.renderStartOptionsList();
+  const names = Object.keys(popup.SHISUKO_START_OPTIONS);
+  const lines = popup.el("start-options-table").options.filter((child) => child.tagName === "DD");
+  assert.equal(lines.length, names.length);
+  const KANA_OR_KANJI = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u;
+  lines.forEach((dd, i) => {
+    const name = names[i];
+    const help = popup.SHISUKO_START_OPTION_HELP[name];
+    assert.equal(textOf(dd), help, name);
+    assert.notEqual(dd.lang, "ja", name);
+    // Every Japanese run of the line in a span of its own, and no Japanese anywhere else. A dd
+    // that holds its text alone is one part without a lang.
+    const parts = dd.options.length ? helpParts(dd) : [["", "", dd.textContent]];
+    const japanese = help.match(/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}ー]+/gu) || [];
+    assert.deepEqual(parts.filter(([, lang]) => lang === "ja").map(([, , text]) => text), japanese, name);
+    for (const [tag, lang, text] of parts) {
+      if (dd.options.length) assert.equal(tag, "SPAN", name);
+      if (lang !== "ja") assert.doesNotMatch(text, KANA_OR_KANJI, name);
+    }
+  });
+});
+
+test("the (?) list is closed by .hidden: none of its own rules sets a display", () => {
+  // .hidden is a single class: a display on any rule whose subject is the list ties it (.optlist,
+  // later in the file) or beats it (#start-options-list, .drawer .optlist, div.optlist). The
+  // subject is a selector's last compound; .optlist dl and its like style what the list holds.
+  const list = /\.optlist(?![\w-])|#start-options-list(?![\w-])/;
+  for (const block of CSS.split("}")) {
+    const brace = block.lastIndexOf("{");
+    if (brace < 0) continue;
+    const subjects = block.slice(0, brace).split(",").map((s) => s.trim().split(/[\s>+~]+/).pop());
+    if (subjects.some((s) => list.test(s))) assert.doesNotMatch(block.slice(brace + 1), /\bdisplay\s*:/, block.slice(0, brace).trim());
+  }
+  assert.match(HTML, /<div id="start-options-list" class="optlist hidden">/);
+  // The label names its field and holds no control: the (?) shares the field's row, outside it.
+  assert.match(HTML, /<label class="lead" for="startOptions">[^<]*<span class="soft">[^<]*<\/span><\/label>/);
 });

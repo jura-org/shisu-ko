@@ -323,6 +323,88 @@ function renderTemplateHint() {
   else setHint(hint, `Alt+Shift+M creates a card from JuraCore's template ${value}.`, "");
 }
 
+// ------------------------------------------------------------------ start server options
+
+// What the Start server button will pass, said under its field while it is typed: the words the
+// launcher is sent, or the first one it would refuse (parseStartOptions() in start-options.js;
+// server/native_host.py checks them again before run.cmd / run.sh sees one).
+const START_OPTIONS_NONE = "None: the Start server button starts the server with its defaults";
+const START_OPTIONS_FIX = "Fix them under Start server options, or empty the field";
+
+function renderStartOptionsHint() {
+  const hint = document.getElementById("start-options-hint");
+  const parsed = parseStartOptions(document.getElementById("startOptions").value);
+  if (!parsed.ok) setHint(hint, parsed.error, "error");
+  else if (parsed.options.length === 0) setHint(hint, START_OPTIONS_NONE, "");
+  else setHint(hint, `The Start server button passes ${parsed.options.join(" ")} to the next server it starts; one already running keeps its own`, "");
+}
+
+// The list the (?) beside the field opens: every option the button takes, in the table's order,
+// with what follows it and what it does. It is built from SHISUKO_START_OPTIONS and
+// SHISUKO_START_OPTION_HELP (start-options.js), so it names exactly what parseStartOptions()
+// passes, and with createElement and textContent alone. A space in the text parts an option from
+// what follows it: a margin parts nothing in a copied row, on a braille display or in a screen
+// reader's line, which all read "--deviceauto | cuda | mlx | cpu" without it.
+function startOptionValues(rule) {
+  if (rule === null) return "";
+  if (Array.isArray(rule)) return rule.join(" | ");
+  return `${rule.min}–${rule.max}`;
+}
+
+// A help line's Japanese (the sentence endings the --sentence-ends line names) is marked as
+// Japanese: the popup's own text is English, and a screen reader reads a run nothing marks with
+// the English voice, which drops or misreads it. A line holding Japanese becomes a span per run,
+// lang="ja" on the Japanese ones, so the list keeps to createElement and textContent; any other
+// line is its dd's text alone.
+const JAPANESE_RUN = /([\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}ー]+)/u;
+
+function setHelpLine(parent, text) {
+  const runs = text.split(JAPANESE_RUN);
+  if (runs.length === 1) {
+    parent.textContent = text;
+    return;
+  }
+  runs.forEach((run, i) => {
+    if (!run) return;
+    const part = document.createElement("span");
+    if (i % 2 === 1) part.lang = "ja"; // split() puts what the group caught at the odd places
+    part.textContent = run;
+    parent.appendChild(part);
+  });
+}
+
+function renderStartOptionsList() {
+  const rows = [];
+  for (const [name, rule] of Object.entries(SHISUKO_START_OPTIONS)) {
+    const term = document.createElement("dt");
+    const code = document.createElement("code");
+    code.textContent = name;
+    term.appendChild(code);
+    const values = startOptionValues(rule);
+    if (values) {
+      const shown = document.createElement("span");
+      shown.className = "soft";
+      shown.textContent = ` ${values}`;
+      term.appendChild(shown);
+    }
+    const what = document.createElement("dd");
+    setHelpLine(what, SHISUKO_START_OPTION_HELP[name] || "");
+    rows.push(term, what);
+  }
+  document.getElementById("start-options-table").replaceChildren(...rows);
+}
+
+// The (?) opens the list and closes it again; aria-expanded says which, for a screen reader and
+// for the button's own look (popup.css). init() closes it, so every popup opens with it closed.
+function showStartOptionsList(open) {
+  document.getElementById("start-options-help").setAttribute("aria-expanded", open ? "true" : "false");
+  document.getElementById("start-options-list").classList.toggle("hidden", !open);
+}
+
+function toggleStartOptionsList() {
+  showStartOptionsList(document.getElementById("start-options-help").getAttribute("aria-expanded") !== "true");
+}
+
 // ------------------------------------------------------------------ word colours
 
 const DECK_NONE_HINT = "Automatic: no card mined yet — mine one, or name a deck";
@@ -466,6 +548,7 @@ function onStorageChanged(changes, area) {
   updateOutputs();
   renderModelHint();
   renderTemplateHint();
+  if (landed.has("startOptions")) renderStartOptionsHint();
   // The word colours edited in the other copy of this form: the deck list and the hint follow the
   // rules of an edit made here (see onChange), less the save, which is that copy's. A feature
   // that landed checked was turned on; one that landed unchecked asks nothing, whether or not the
@@ -592,6 +675,7 @@ function takeCore(res) {
     // slow as one this popup launched, and gets the same advice.
     failStart(startFlow.already && !startFlow.loading ? START_ELSEWHERE_HINT : startNotUpHint(startFlow.log));
   }
+  checkOtherServer();
   legacyTook(); // bridge: judged before the paint, which shows its verdict
   renderStatus();
   if (approved(core)) {
@@ -660,7 +744,16 @@ function sessionFlag(take) {
 async function startServerFromPopup(afterReload = false) {
   // bridge: an update of the old server is a restart its launcher runs; no start on top of it.
   if (START_BUSY.has(startFlow.state) || UPDATE_BUSY.has(updateFlow.state)) return;
+  // Options the launcher would refuse are refused here, before the browser asks for anything.
+  const parsed = parseStartOptions(document.getElementById("startOptions").value);
+  if (legacyOffline() && !parsed.ok) {
+    failStart(`Start server options: ${parsed.error}. ${START_OPTIONS_FIX}`);
+    return;
+  }
   const request = afterReload === true ? Promise.resolve(true) : requestNativeMessaging();
+  // The background reads the options from the settings, and an edit of them is saved on a timer:
+  // the change event this very click fired (the field gave the focus to the button) goes now.
+  const saved = flushSave();
   startFlow.state = "requesting";
   renderStatus();
   const granted = await request;
@@ -668,6 +761,7 @@ async function startServerFromPopup(afterReload = false) {
     failStart(START_PERMISSION_HINT);
     return;
   }
+  await saved;
   if (afterReload !== true && typeof browser.runtime.sendNativeMessage !== "function" && typeof sessionStorage === "object") {
     try {
       sessionStorage.setItem(START_AFTER_RELOAD, "1");
@@ -771,6 +865,13 @@ async function init() {
   browser.runtime.onMessage.addListener(relayNativeMessage);
   document.getElementById("ask-access").addEventListener("click", askAccessFromPopup);
   legacyInit(); // bridge
+  // So does the Start server options' hint. The section is there only where the button is.
+  document.getElementById("startOptions").addEventListener("input", renderStartOptionsHint);
+  document.getElementById("start-options-section").classList.toggle("hidden", !START_AVAILABLE);
+  renderStartOptionsList();
+  showStartOptionsList(false);
+  document.getElementById("start-options-help").addEventListener("click", toggleStartOptionsList);
+  renderStartOptionsHint();
   browser.storage.onChanged.addListener(onStorageChanged);
   // The popup closes with a click outside it, and the document goes with it (see flushSave).
   window.addEventListener("pagehide", flushSave);

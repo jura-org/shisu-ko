@@ -115,8 +115,9 @@ the line's audio and a picture of the video. See [Sentence mining](docs/guide.md
 ### Running the server
 
 - **The Start server button.** Setup registers a small launcher with your browsers. While the
-  server is off, the popup shows a **Start server** button. The button always starts the server
-  without options. See [the server options](docs/server.md#server-options).
+  server is off, the popup shows a **Start server** button. It starts the server with the options
+  in the popup's **Start server options** field, none by default; the **?** beside the field
+  lists every option it takes, and [the server options](docs/server.md#server-options) say more.
 - **The Start JuraCore button.** JuraCore's installer registers the `juracore` native host.
   It starts the user service when installed, or runs `juracore serve` otherwise. If the host is
   unregistered, the popup tries the old `shisuko` launcher.

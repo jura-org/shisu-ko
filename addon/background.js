@@ -1529,7 +1529,12 @@ async function requestStart() {
   if (typeof send !== "function") return { ok: false, error: "permission missing", hint: NATIVE_PERMISSION_HINT };
   const answer = await askHost(send, NATIVE_HOST);
   // bridge: JuraCore's launcher is not registered here: the old server's (the shisuko host).
-  const result = answer.error === "launcher not registered" ? await askHost(send, LEGACY_NATIVE_HOST) : answer;
+  let result = answer;
+  if (answer.error === "launcher not registered") {
+    const parsed = parseStartOptions((await getSettings()).startOptions);
+    if (!parsed.ok) return { ok: false, error: `Start server options: ${parsed.error}`, hint: START_OPTIONS_HINT };
+    result = await askHost(send, LEGACY_NATIVE_HOST, parsed.options.length ? { cmd: "start", options: parsed.options } : { cmd: "start" });
+  }
   if (result.error === "launcher not registered") result.hint = await launcherHint();
   if (result.ok) await rememberStart(result);
   return result;
@@ -1557,17 +1562,22 @@ async function relayNative(host, message) {
 
 // One `start` to a native host: {ok: true, started|already, loading, log, deadline, host} or
 // {ok: false, error, hint}; never rejects.
-async function askHost(send, host) {
+async function askHost(send, host, message = { cmd: "start" }) {
   const timedOut = Symbol("timeout");
   let timer = null;
   const noAnswer = new Promise((resolve) => {
     timer = setTimeout(() => resolve(timedOut), NATIVE_TIMEOUT_MS);
   });
   try {
-    const answer = await Promise.race([send.call(browser.runtime, host, { cmd: "start" }), noAnswer]);
+    const answer = await Promise.race([send.call(browser.runtime, host, message), noAnswer]);
     if (answer === timedOut) return { ok: false, error: "the launcher did not answer" };
     if (!answer || typeof answer !== "object") return { ok: false, error: "the launcher gave no answer" };
-    if (!answer.ok) return { ok: false, error: String(answer.error || "the launcher refused") };
+    if (!answer.ok) {
+      if (host === LEGACY_NATIVE_HOST && answer.other) return { ok: false, error: String(answer.error || "another server answers"), hint: OTHER_SERVER_HINT };
+      if (message.options && answer.error === "unknown command") return { ok: false, error: "the launcher is older than the Start server options", hint: OLD_LAUNCHER_HINT };
+      return { ok: false, error: String(answer.error || "the launcher refused") };
+    }
+    if (message.cmd === "status") return { ok: true, running: !!answer.running, starting: !!answer.starting, other: !!answer.other };
     return {
       ok: true,
       started: !!answer.started,
@@ -1584,6 +1594,14 @@ async function askHost(send, host) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+// The old server's launcher distinguishes its own instance from another process on its port.
+async function launcherStatus() {
+  const own = browser.runtime.sendNativeMessage;
+  const send = typeof own === "function" ? own : (await nativeGranted()) ? relayNative : null;
+  if (!send) return { ok: false, error: "permission missing", hint: NATIVE_PERMISSION_HINT };
+  return askHost(send, LEGACY_NATIVE_HOST, { cmd: "status" });
 }
 
 // The popup's question on opening: is a start under way? With the launch's details, a reopened
@@ -1642,6 +1660,8 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       return startServer();
     case "startServerStatus":
       return startStatus();
+    case "launcherStatus":
+      return launcherStatus();
     case "saveMine":
       return saveMine(msg);
     case "cardStatus":

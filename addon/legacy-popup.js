@@ -40,6 +40,44 @@ function legacyOffline() {
   return !!core && core.backend === "none" && core.linux === false;
 }
 
+// ------------------------------------------------------------------ someone else's server
+
+// A server that run.cmd / run.sh did not start (/health's `launcher` not true) on the launcher's
+// own address may not be this computer's at all: an old copy, or the Docker container through
+// WSL, whose relay once held 127.0.0.1:8790 with the viewer's server off, so the popup said
+// "Server online", hid the Start button and left a browser restart as the only way out. The
+// launcher tells this computer's own server from another by its instance lock (native_host.py,
+// `other`). It is asked once per server seen, only where the button is, and only once its
+// permission is granted: the background has no sendNativeMessage before that and never prompts.
+const LAUNCHER_ADDRESSES = new Set(["http://127.0.0.1:8790", "http://localhost:8790"]);
+let otherServer = { key: null, other: false }; // the server asked about, and the launcher's verdict
+
+function onLauncherAddress() {
+  const url = String(document.getElementById("serverUrl").value || SHISUKO_DEFAULT_SETTINGS.serverUrl);
+  return LAUNCHER_ADDRESSES.has(url.trim().replace(/\/+$/, "").toLowerCase());
+}
+
+async function checkOtherServer() {
+  const health = legacyHealth();
+  if (!health || health.launcher === true || !START_AVAILABLE || !onLauncherAddress()) {
+    otherServer = { key: null, other: false };
+    return;
+  }
+  const key = JSON.stringify([health.version, health.launcher, health.model, health.device]);
+  if (otherServer.key === key) return;
+  const asked = { key, other: false };
+  otherServer = asked;
+  const res = await browser.runtime.sendMessage({ type: "launcherStatus" }).catch(() => null);
+  if (otherServer !== asked) return; // another server, or none, since the question
+  asked.other = !!(res && typeof res === "object" && res.ok === true && res.other === true);
+  if (asked.other) renderStatus();
+}
+
+function otherServerText(h) {
+  const who = typeof h.version === "string" && h.version ? `Shisu-ko ${h.version}` : "A server";
+  return `${who} answers here, not this computer's own: an old copy or the Docker container. Stop it, then start yours`;
+}
+
 // The status line while the old server answers (0.27.2's words), or null.
 function legacyStatusView() {
   if (UPDATE_BUSY.has(updateFlow.state)) {
@@ -47,6 +85,7 @@ function legacyStatusView() {
   }
   const health = legacyHealth();
   if (!health) return null;
+  if (otherServer.other) return { word: "Other server", cls: "badge bad", evidence: otherServerText(health) };
   if (health.model_loading) return { word: "Loading model", cls: "badge", evidence: String(health.model_loading) };
   let evidence = [health.model, health.device, health.model_loaded === false ? "loads when a video needs it" : health.compute_type].filter(Boolean).join(" · ");
   if (updateFlow.state === "done") evidence = `Updated to ${updateFlow.version}`;

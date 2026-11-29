@@ -3,7 +3,7 @@ version (reviewer-notes.md, AMO takes at most 3,000 characters) are a summary th
 
 WHAT THE ADD-ON IS
 
-Since 0.29.0 the extension's main partner is JuraCore (https://github.com/jura-org/juracore, Linux
+Since 0.30.0 the extension's main partner is JuraCore (https://github.com/jura-org/juracore, Linux
 for now), a local daemon on http://127.0.0.1:8780 that does what the server below did. At each
 check the extension asks JuraCore's /v1/info first and the server's /health only when JuraCore
 does not answer, and uses whichever answered (JuraCore when both do). JuraCore lets the extension
@@ -35,7 +35,7 @@ sends each card's word, state and pitch accent back with the cues. The text stay
 inside inline spans that carry only two data attributes.
 
 Nothing is sent to us or to any third party. The extension only ever contacts youtube.com (as a
-content script) and the local server; it makes no remote request at all. Its one WebSocket is
+content script), the local server and, after permission, the native launchers "juracore" and "shisuko"; it makes no remote request at all. Its one WebSocket is
 JuraCore's event stream on loopback (ws://127.0.0.1:8780/v1/events, at the address the popup
 holds to 127.0.0.1 or localhost), read only for the toast that says a mined card got its audio
 and picture. The manifest states content_security_policy.extension_pages as script-src 'self'
@@ -108,8 +108,9 @@ The demo recording in the README shows the expected behaviour: https://github.co
    the optional nativeMessaging permission ("Exchange messages with programs other than
    Firefox"); after "Allow", the extension asks the native-messaging host "shisuko" (registered
    by setup.sh in step 1, ~/.mozilla/native-messaging-hosts/shisuko.json) to run server/run.sh
-   without any options, and the status line goes to "Starting server". The server therefore
-   starts with server.py's defaults: the model chosen at setup (config.json; "small" after
+   with the popup's "Start server options" (empty unless entered there), and the status line
+   goes to "Starting server". With the field empty the server starts with server.py's
+   defaults: the model chosen at setup (config.json; "small" after
    step 1, already on disk) and --device auto, which falls back to the CPU on a machine without
    a GPU. The status line reaches "Server online" once server.log prints "Listening on
    http://127.0.0.1:8790" (the server's output goes there when the button started it), within
@@ -121,7 +122,12 @@ The demo recording in the README shows the expected behaviour: https://github.co
    button returns. Clicking it again is harmless: the host sees the server's lock file and
    answers that it is already starting, so nothing is launched twice and the popup waits again. The model can be changed in the popup's "Transcription model" field,
    for example to "base", without restarting. Declining the permission only puts a hint on the
-   status line.
+   status line. To try the options, stop the server again, expand "Start server options" (the
+   "?" beside the field lists every option it takes, built from start-options.js with
+   textContent) and enter "--lyrics off --beam-size 1": the line under the field says what the button will pass,
+   and the next click starts run.sh with exactly those words. "--host 0.0.0.0" (or any option
+   off the list, or a value off its rule) is refused under the field and on the status line,
+   and the browser is not even asked for the permission.
 
 9. Optional, the update check: expand "Anki, clips and server" in the popup. The line at its
    bottom reads "Newest release: <release>, the server checked <when>" (or why the server's
@@ -209,13 +215,26 @@ PERMISSIONS
   the manifest has no update_url, so updates of the extension come from addons.mozilla.org.
 - nativeMessaging (optional_permissions; requested with browser.permissions.request from the
   click on the popup's "Start server" button, which is shown only while the companion server
-  does not answer): background.js sends the one message {cmd: "start"} to the native-messaging
-  host "shisuko" with browser.runtime.sendNativeMessage. That host is server/native_host.py in
-  the same repository (Python standard library only), registered for this extension id by the
-  server's setup script, and it can do exactly one thing: start the companion server's own
-  launcher (server/run.cmd or server/run.sh next to it). It takes no path, program or argument
-  from the message, answers "unknown command" to anything else, and is never contacted by any
-  other part of the extension. Without the grant the button only shows a hint.
+  does not answer): background.js first sends {cmd: "start"} to "juracore". Its Linux host starts the installed JuraCore with fixed arguments. If that host is unregistered, the extension asks "shisuko"
+  with browser.runtime.sendNativeMessage. That host is server/native_host.py in the same
+  repository (Python standard library only), registered for this extension id by the server's
+  setup script, and it can do exactly one thing: start the companion server's own launcher
+  (server/run.cmd or server/run.sh next to it). The message carries "options" only when the
+  viewer entered "Start server options" in the popup: option names from a fixed list
+  (START_OPTIONS in native_host.py, the same table as SHISUKO_START_OPTIONS in
+  addon/start-options.js, which a test keeps equal), each followed by a number in its range or
+  a word of a fixed set; never --host, --port, a model, an address, a path, a program, cookies
+  or free text. The extension checks them (parseStartOptions()) and the host checks them again
+  (check_options()) before they reach the launcher's command line, so nothing a shell or
+  cmd.exe reads can come from a message. The only other message is {cmd: "status"}: when the
+  popup finds a server answering at the companion server's address whose /health does not say
+  that the launcher started it ("launcher" not true), it asks once per server seen, and only
+  once the permission is granted (without it there is no sendNativeMessage and nothing is
+  prompted); the host answers whether this computer's own server holds its lock file, so the
+  popup can say "Other server" (an old copy, or a Docker container) instead of "Server online".
+  The host takes no path or program from a message, answers "unknown command" to anything else,
+  and is never contacted by any other part of the extension. Without the grant the button only
+  shows a hint.
 
 CODE THAT MAY NEED A WORD
 
@@ -245,11 +264,11 @@ CODE THAT MAY NEED A WORD
   /health?decks=1. The content script asks the background for the entries every 2 s, answered
   from memory. words.js, loaded before content.js, finds the words in a line; it is pure,
   without DOM.
-- background.js, startServer(): the only use of nativeMessaging (above). It remembers a
-  launch in browser.storage.session (the host's answer and a deadline 90 s ahead) so a reopened
-  popup does not start a second server while the first is still loading its model; the record
-  is ignored past its deadline, cleared by a /health answer, replaced by the next launch, and
-  gone with the browser session.
+- background.js, startServer() and launcherStatus(): the only uses of nativeMessaging (above),
+  through askLauncher(). startServer() remembers a launch in browser.storage.session (the host's
+  answer and a deadline 90 s ahead) so a reopened popup does not start a second server while
+  the first is still loading its model; the record is ignored past its deadline, cleared by any
+  answer from the server, replaced by the next launch, and gone with the browser session.
 - background.js, checkFromHealth()/updateServer(): the server's update check (above) and the
   update request. Pure helpers compare versions (parseVersion, compareVersions, decideUpdate)
   and the badge (browser.action.setBadgeText "1") follows the comparison; the Update button is
@@ -269,12 +288,14 @@ DATA COLLECTION DECLARATION
 The manifest declares data_collection_permissions: none. The extension collects nothing and
 transmits nothing about the user off the device: its peers besides youtube.com are two
 programs on the same computer that the user installed for this purpose (the companion server
-and Anki), and what they receive (the id and playback position of the video being watched, and
-the Anki field names and clip settings the server mines with; the extension sends Anki nothing)
-is the add-on's stated primary function; what the server sends back for the word colours (one
-deck's words, card states and pitch accents) stays on the device, in memory. The extension
-makes no remote request; the server's anonymous release check against GitHub's public API,
-described under PERMISSIONS, carries no data about the user, the browser or the videos
+and, once the viewer allows it for the Start server button, its native-messaging host
+"shisuko"), and what they receive (the server: the id and playback position of the video being
+watched, and the Anki field names and clip settings it mines with; the host: the start request,
+with Start server options from a fixed list, and the status question; the extension sends Anki
+nothing) serves the add-on's stated primary function; what the server sends back for the word
+colours (one deck's words, card states and pitch accents) stays on the device, in memory. The
+extension makes no remote request; the server's anonymous release check against GitHub's public
+API, described under PERMISSIONS, carries no data about the user, the browser or the videos
 watched. The privacy policy on the listing describes this in full.
 
 CONTACT

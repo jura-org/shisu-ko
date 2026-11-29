@@ -152,6 +152,7 @@ async function legacyRequest(path, body, timeout = REQUEST_TIMEOUT_MS) {
     } catch (err) {
       return { ok: false, error: "Server returned a non-JSON response" };
     }
+    if (path === "/sync") forgetStart();
     if (!res.ok) return { ok: false, error: (data && data.error) || `HTTP ${res.status}`, data };
     return { ok: true, data };
   } catch (err) {
@@ -465,6 +466,14 @@ async function legacyDeckStatus(settings) {
 
 // The old server's native host (server/native_host.py), asked when JuraCore's is not registered.
 const LEGACY_NATIVE_HOST = "shisuko";
+const START_OPTIONS_HINT = "Fix them under Start server options, or empty the field";
+// A launcher from before the options refuses a message carrying them; the button's own start
+// with the field empty runs run.cmd / run.sh, whose update brings the newer launcher.
+const OLD_LAUNCHER_HINT = "Start it once with the Start server options field empty: that start updates the launcher, and the options work from the next one";
+// The launcher saw /health answer while nobody held this computer's instance lock: the server on
+// 127.0.0.1:8790 is someone else's, and the launcher's own would only find the port taken.
+const OTHER_SERVER_HINT = "Stop that server first (an old copy, or the Docker container: docker/down.cmd), then start this one";
+
 const LEGACY_LAUNCHER_HINT = "Run server\\setup.cmd (Windows) or bash server/setup.sh once, or start the server by hand once: run.cmd / run.sh register the launcher";
 
 // Neither launcher registered: JuraCore's installer on Linux, the old setup elsewhere.

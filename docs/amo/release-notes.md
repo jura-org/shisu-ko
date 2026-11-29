@@ -1,11 +1,12 @@
-0.7.0 was the last version on this listing; 0.8.0 to 0.14.0 came out on GitHub only (https://github.com/Multysquid/shisu-ko/releases has every release's full notes). What changed since 0.7.0:
+Not every release reaches this listing; https://github.com/Multysquid/shisu-ko/releases has them all, with full notes. What changed since 0.7.0:
 
-- 0.29.0: The extension and phone portal support JuraCore on Linux and still work with the Shisu-ko server. Mining reports which fields it could not fill.
-- 0.28.1: updates preserve executable files and the popup gives Docker and Nix update commands.
+- 0.30.0: On Linux the extension and phone portal use JuraCore. Both still support the Shisu-ko server. Mining reports missing fields.
+- 0.29.1: updates preserve executable files. The popup gives Docker and Nix update commands.
+- 0.29.0: the popup lists startup options and identifies other servers. Firefox finds verbs joined to the next word.
 - 0.28.0: the server loads the model on demand and frees it after use.
 - 0.27.0 to 0.27.2: the phone portal keeps your watch history; vertical subtitles stand digits upright; kotoba-whisper and Kitsune models run.
 - 0.26.1: on an NVIDIA GPU the server transcribes 3 minutes ahead, not 15.
-- 0.26.0: the phone portal gets a landscape mode, double tap to skip lines, swipe actions, lookups from the tapped character and your YouTube history (--watch-history on).
+- 0.26.0: the phone portal gets landscape mode, double tap to skip lines, swipe actions and your YouTube history.
 - 0.25.0: a Yomitan card gets its line's audio and picture in about a second.
 - 0.24.0: the server, not the extension, looks for a newer release, once a day. Without Anki, a mine saves the line's audio and picture to Downloads again.
 - 0.21.1 to 0.23.0: the server syncs Anki after mining, gives a Yomitan card its line's audio and picture (Alt+Shift+M too) and reads your deck for the word colours.
@@ -15,9 +16,9 @@
 - 0.18.0: drag the subtitle above or below the video, or beside it in vertical text.
 - 0.17.0: an Apple Silicon Mac transcribes on its own GPU; a video in another language is skipped before it downloads.
 - 0.16.0: Kitsune-Transcribe models beside Whisper, small and Japanese-only; setup installs PyTorch for them.
-- 0.15.0: Whisper on an AMD graphics card (experimental; 0.17.1: --ignore-old-graphics for older ones). Setup remembers which browser's YouTube cookies to send.
-- 0.14.6: mining finds the fields in any case, and a card without them names its own. "Particles count as known" also covers the copula and everyday grammar words.
-- 0.14.5: word colours show only what your Anki deck says; particles, names and Latin text get one without a card only by switches, off by default.
+- 0.15.0: Whisper on an AMD graphics card (experimental; 0.17.1: --ignore-old-graphics for older ones); setup remembers which browser's cookies to send.
+- 0.14.6: mining finds the fields in any case; "Particles count as known" covers grammar words too.
+- 0.14.5: word colours show only what your Anki deck says; particles, names and Latin text get one only by switches, off by default.
 - 0.14.0: your own known words (Alt+Shift+K); particles, katakana, names and Latin text can be coloured; a noun's card colours its する forms; 0.14.3: Alt+Shift+H hides the status badge; 0.14.4: speech Whisper skipped is filled in.
 - 0.10 to 0.13: word colours by each word's Anki card state and a pitch accent overbar, both off by default; only the tab you are watching is transcribed; sung lyrics get subtitles; lines are whole sentences; a mined card gets the line on screen; Left steps back a line; the popup offers server updates.
-- Also: live streams; a master switch (Alt+Shift+S); the Whisper model picked in the popup; any installed font for the subtitles; Chrome support.
+- Also: live streams; a master switch (Alt+Shift+S); the model picked in the popup; any installed font for the subtitles; Chrome support.
