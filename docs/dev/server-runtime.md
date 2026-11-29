@@ -958,8 +958,8 @@ off in the container unless `--anki-url` is given) and runs it on its own daemon
 (`anki-mine`), fed by the watcher's `on_new` and by `/sync`'s `mine`, beside the premine's
 (`anki-premine`), which makes the media of the line at a mining client's playhead before its card
 exists (`Premine`, `mining.md`). The miner cuts the clip through `App.clip()`, in-process, and takes
-the picture through `FrameGrabber` (yt-dlp resolves a 720p H.264 stream once per video, PyAV decodes
-a frame; `--mine-picture off` builds none). It talks to AnkiConnect through the same
+the picture through `FrameGrabber` (yt-dlp resolves a 720p H.264 stream once per video, or its HLS stream when that will not open,
+PyAV decodes a frame; `--mine-picture off` builds none). It talks to AnkiConnect through the same
 `anki_connect()`. The rules, the `/sync` fields and the matcher are in `mining.md`; tests are
 `server/tests/test_mining.py`, `test_mining_sync.py` and `test_premine.py`.
 

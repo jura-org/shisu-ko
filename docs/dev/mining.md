@@ -320,9 +320,14 @@ sum of the segment durations before it (`HlsFrameSource.segment_at()`), reads th
 the phone portal's way of cutting a frame from the segment its player shows). Once the HLS source
 has served a frame it takes the video's slot, so its later pictures skip the direct stream, until
 it too fails once older than `FRAME_FRESH` and the direct stream is resolved anew. A fallback that
-fails goes to `hls_failed`, apart from the slot: the direct URL stays (one timed-out open of a
-working URL must not cost ten minutes of pictures), and no HLS resolve is tried for that video
-for `FRAME_RETRY`, so a direct URL that keeps answering 403 costs no resolve per card. The reason is measured:
+fails stays apart from the slot, so the direct URL stays (one timed-out open of a working URL must
+not cost ten minutes of pictures). An HLS resolve whose one segment read failed is kept for the
+next card (`hls_pending`), which tries it without a resolve; a resolve that failed, or a pending
+source that failed a second time, holds HLS off for that video for `FRAME_RETRY` (`hls_failed`).
+A direct URL that keeps answering 403 so costs no HLS resolve per card; it is still resolved anew,
+as before, whenever a card finds it older than `FRAME_FRESH`. A fallback also takes the HLS source
+another grab of the same video has just put in the slot (the premine and an attach at once).
+The reason for all of it is measured:
 on 2026-11-28 two of four anonymous resolves of one video gave a direct URL that answered 403 at
 once, and the HLS segment gave the same frame byte for byte; four frames of two videos taken
 both ways matched (a mean grey difference of 0.0 and 0.8 of 255). The open waits
@@ -330,7 +335,12 @@ both ways matched (a mean grey difference of 0.0 and 0.8 of 255). The open waits
 picture before its card exists anyway. A failure is logged without its URLs (`without_urls()`): a
 googlevideo URL carries the viewer's IP address, and logs get pasted into issues. That covers a
 seek or a read that fails after the open, which `frame_jpeg()` turns into `FrameUnavailable`
-too, so `grab()` tries its fallbacks for it as for a failed open. A live stream
+too, so `grab()` tries its fallbacks for it as for a failed open. PyAV's timeout guards the open
+and each read but not a seek, and FFmpeg's mov demuxer reads the target fragment inside its seek
+on YouTube's fragmented MP4, so a URL also gets FFmpeg's `rw_timeout`: without it a stream that
+went quiet during the seek held the premine's or the miner's one thread for good (reproduced with
+a local server that stalls the seek's range; FFmpeg's reconnects make the wait about seven
+timeouts). A live stream
 gets no picture: its past frames are not there to seek to. `--mine-picture off` builds
 the miner without a grabber, and nothing is resolved.
 

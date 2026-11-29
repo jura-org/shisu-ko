@@ -113,7 +113,7 @@ try:
 except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
 
-VERSION = "0.29.1"
+VERSION = "0.30.0"
 # Exit codes run.cmd / run.sh act on: 0 stops the loop, 2 is a startup error that must not be retried
 # (finish(); a failed --download-model ends on it too), 3 asks for a plain restart (hard_exit(): a
 # broken GPU context, no model left, a model switch with the AMD engine on Windows, an AMD engine
@@ -10107,7 +10107,7 @@ def parse_args(argv=None):
                         "Docker image unless --anki-url is given")
     p.add_argument("--mine-picture", default="on", choices=["on", "off"],
                    help="on (default): a mined card gets a frame of the video at its line, from YouTube's stream "
-                        "(one yt-dlp resolve per video); off: the audio alone")
+                        "(a yt-dlp resolve per video, its HLS stream when that will not open); off: the audio alone")
     p.add_argument("--sentence-ends", default="auto", choices=["auto", "off"],
                    help="auto: write a sentence mark where Whisper left one out, when a word ending in a "
                         "sentence-final expression (よね, です, か, a plain form) is followed by a pause; "

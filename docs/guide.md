@@ -81,7 +81,7 @@ the card's sentence and word against the transcript of the video you are watchin
 made a few lines later, or while the video kept playing, still gets the right audio and picture.
 
 The server only touches a card made in the last three minutes, while a video was syncing, whose
-sentence matches one of that video's lines. It fills only empty fields, with one exception: when
+sentence matches one of that video's lines. It fills only empty fields, except the sentence: when
 Yomitan cut the card's sentence short at a 。 or ！ inside the line, the server writes the whole
 line in its place, keeping Yomitan's bold word. With **Include neighbouring subtitles in a mined
 card** on, a sentence that is the line, or a piece of it, becomes that line between the
@@ -107,14 +107,16 @@ Japanese mining note types, and match whatever case your note type writes them i
 sends them to the server with every `/sync`. An optional sentence field is filled with the
 subtitle text by a mine by hand, and only when it is empty. A sentence Yomitan cut short grows to
 the whole line (with the neighbouring subtitles, to the three lines), by hand or automatically,
-but only when it is a piece of that line: text of your own is never touched. An optional word field names the field holding the expression, used to tell two similar
+but only when it is a piece of that line (with the neighbouring subtitles, also when it is the
+line itself): text of your own is never touched. An optional word field names the field holding the expression, used to tell two similar
 lines apart and, by the [word colours](#word-colours), to read each card's word; left empty, the
 note's first field is read.
 
 **The picture.** The server takes it from YouTube's own stream, not from the browser: it resolves
 an H.264 stream of 720p at most through yt-dlp, with the same cookies as the audio download, once
-per video, and keeps it 4 hours. If the stream will not open, the server tries the short HLS
-segment at that timestamp. PyAV decodes the frame. A DRM-protected video, or one yt-dlp
+per video, and keeps it 4 hours (when it stops opening, it resolves it anew). If the stream still
+will not open, the server resolves the video's HLS stream the same way and takes the frame from
+the few seconds of it that hold the line. PyAV decodes the frame. A DRM-protected video, or one yt-dlp
 cannot resolve, gets the audio alone; a resolve that failed for any reason but DRM is tried again
 after 10 minutes. Before 0.22.0 the browser drew the frame, which failed on
 DRM videos as well; now a video the browser could draw but yt-dlp cannot resolve gets no picture
@@ -385,7 +387,8 @@ With the experimental AMD engine on Windows the swap is a restart of the server 
 The last drawer, **Anki, clips and server**, holds the image, audio, sentence, word and pitch
 accent field names (the last one
 empty means the first field named pitch or accent that holds a readable value), the audio
-padding around the sentence, the clip format (MP3 or WAV), the Shisu-ko server URL (default
+padding around the sentence, **Include neighbouring subtitles in a mined card** (off unless you
+turn it on), the clip format (MP3 or WAV), the Shisu-ko server URL (default
 `http://127.0.0.1:8790`) and the result of the server's last update check.
 
 ## Limitations
