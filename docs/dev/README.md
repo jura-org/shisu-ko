@@ -28,9 +28,9 @@ server. Delete the bridge with `server/`; it is built to come out in one piece.
   field while the old server answers, and a saved one fills the newest card there.
 - **Popup.** `addon/legacy-popup.js` holds 0.27.2's update flow and banner, the "Server online"
   words and the move-to-JuraCore banner. `popup.js` calls it at four marked places.
-- **The nag.** On Linux, while the old server answers: the popup banner and one notification per
+- **The nag.** On x86-64 Windows or Linux, while the old server answers: the popup banner and one notification per
   extension version (`NAG_KEY`), both linking to `docs/juracore.md`. With nothing answering, the
-  status line names JuraCore on Linux and the old server elsewhere.
+  status line names JuraCore on those platforms and the old server elsewhere.
 - **Start.** The `juracore` host first; "not registered" falls back to `shisuko`.
 - **Removal.** Delete `addon/legacy-server.js`, `addon/legacy-popup.js`, `addon/tests/legacy.test.js`,
   `addon/tests/_fakeLegacy.js`, `portal/legacy.py` and its tests; remove every line marked

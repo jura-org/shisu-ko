@@ -1,6 +1,6 @@
 Not every release reaches this listing; https://github.com/Multysquid/shisu-ko/releases has them all, with full notes. What changed since 0.7.0:
 
-- 0.30.0: On Linux the extension and phone portal use JuraCore. Both still support the Shisu-ko server. Mining reports missing fields.
+- 0.30.0: The extension and phone portal support JuraCore on x86-64 Windows and Linux. The Shisu-ko server still works. Mining reports missing fields.
 - 0.29.1: updates preserve executable files. The popup gives Docker and Nix update commands.
 - 0.29.0: the popup lists startup options and identifies other servers. Firefox finds verbs joined to the next word.
 - 0.28.0: the server loads the model on demand and frees it after use.

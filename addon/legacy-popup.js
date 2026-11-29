@@ -20,7 +20,7 @@ const UPDATE_SHUTDOWN_MS = 10000;
 const UPDATE_WINDOW_MS = 120000;
 const UPDATE_LOST_HINT = `No answer from the server ${UPDATE_WINDOW_MS / 1000} s after the update: look at its window (Windows) or ~/.shisu-ko/server.log before starting it again; a restart loads the model again, which takes a while`;
 const RELEASES_URL = "https://github.com/Multysquid/shisu-ko/releases/latest";
-const LEGACY_OFFLINE_HINT = "start server/run.cmd or docker/up.cmd";
+const LEGACY_OFFLINE_HINT = "start the Shisu-ko server";
 
 function stillOldHint(version) {
   return `The server restarted but still runs ${version}; look at its window: update.py said why`;
@@ -35,9 +35,9 @@ function legacyHealth() {
   return core && core.backend === "legacy" && core.health && typeof core.health === "object" ? core.health : null;
 }
 
-// Nothing answers on a system the browser names as not Linux: the old server is the one to start.
+// Nothing answers on a system without a JuraCore installer.
 function legacyOffline() {
-  return !!core && core.backend === "none" && core.linux === false;
+  return !!core && core.backend === "none" && core.coreSupported === false;
 }
 
 // ------------------------------------------------------------------ someone else's server
@@ -157,8 +157,7 @@ function latestVersion() {
 }
 
 // Asked only when the old server's answer changed (version, launcher flag, its check), or it
-// went away. Offline, the last check it reported decides on Windows and macOS, as in 0.27.2; on
-// Linux, and with JuraCore answering, nothing is asked and the banner goes.
+// went away. The last check can still be shown offline where the old server is the one to start.
 async function refreshUpdate() {
   const health = legacyHealth();
   const key = health ? JSON.stringify([health.version, health.launcher, health.latest]) : legacyOffline() ? "offline" : "juracore";

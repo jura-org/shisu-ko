@@ -578,9 +578,9 @@ function statusView() {
   if (legacy) return legacy;
   if (!core || !core.reachable) {
     if (legacyOffline()) {
-      // bridge: nothing answers on Windows or macOS, where the old server is still the one to run.
+      // bridge: nothing answers and the old server is the one to start.
       if (launched) return { word: "Starting server", cls: "badge", evidence: startFlow.state === "starting" ? "" : "launched, waiting for it to answer", start: true };
-      return { word: "Server offline", cls: "badge bad", evidence: startFlow.state === "failed" ? startFlow.detail : updateFlow.state === "lost" ? updateFlow.detail : LEGACY_OFFLINE_HINT, start: true };
+      return { word: "Server offline", cls: "badge bad", evidence: startFlow.state === "failed" ? startFlow.detail : updateFlow.state === "lost" ? updateFlow.detail : core.error || LEGACY_OFFLINE_HINT, start: true };
     }
     if (launched) {
       let evidence = "launched, waiting for it to answer";

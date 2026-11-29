@@ -39,7 +39,7 @@ server/" together with `server/`.
   `Legacy`: `/api/sync`, `/api/mine`, `/api/canadd`, `/api/card`, `/api/health`, `/api/info`.
   The bridge asks JuraCore again every 5 s while it serves, so JuraCore takes over soon after it
   starts. Neither answering is JuraCore's path, offline; the home screen's hint names JuraCore on
-  Linux and the old server elsewhere (`core_hint()`).
+  x86-64 Windows and Linux and the old server elsewhere (`core_hint()`).
 - **One page.** The bridge answers in the JuraCore path's shapes. The old `/sync` (always with
   `words: true`, and the model the server holds, so the portal never asks for a switch) becomes
   the cue diff: page id = the server's cue id + 1, cursor `L<next>`, `full` for `since` 0, no

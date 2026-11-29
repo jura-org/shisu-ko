@@ -38,6 +38,7 @@
   const browser = Object.create(chromeApi);
   browser.runtime = Object.create(chromeApi.runtime);
   browser.runtime.sendMessage = promiseMethod(chromeApi.runtime, "sendMessage");
+  if (chromeApi.runtime.getPlatformInfo) browser.runtime.getPlatformInfo = promiseMethod(chromeApi.runtime, "getPlatformInfo");
   browser.runtime.onMessage = { addListener: (fn) => chromeApi.runtime.onMessage.addListener(bridge(fn)) };
   // Only where Chrome offers it: a page or a worker started after the optional nativeMessaging
   // permission was granted. A context running at the grant never gets it (Chromium 156,

@@ -861,12 +861,12 @@ test("on Linux with the old server, one notification per extension version says 
   assert.equal(next.notifications.filter((n) => n.id === "shisuko-juracore").length, 1);
   await bg.clickNotification("shisuko-juracore");
   assert.deepEqual(bg.opened, [bg.sandbox.MIGRATION_URL]);
-  assert.match(bg.sandbox.MIGRATION_URL, /^https:\/\/github\.com\/Multysquid\/shisu-ko\/blob\/main\/docs\/juracore\.md$/);
+  assert.match(bg.sandbox.MIGRATION_URL, /^https:\/\/github\.com\/Multysquid\/shisu-ko\/blob\/v0\.30\.0\/docs\/juracore\.md$/);
 });
 
-test("no nag on Windows or macOS, with JuraCore answering, or with nothing answering", async () => {
-  for (const os of ["win", "mac"]) {
-    const bg = loadBackground({ fetch: bothServers(fakeLegacy(), null), os });
+test("no migration prompt on unsupported systems, with JuraCore answering, or with nothing answering", async () => {
+  for (const [os, arch] of [["win", "arm64"], ["win", "x86-32"], ["linux", "arm"], ["mac", "x86-64"]]) {
+    const bg = loadBackground({ fetch: bothServers(fakeLegacy(), null), os, arch });
     await bg.dispatch(SYNC(), 1);
     const status = plain(await bg.dispatch({ type: "coreStatus", fresh: true }));
     assert.equal(status.backend, "legacy", os);
@@ -882,17 +882,32 @@ test("no nag on Windows or macOS, with JuraCore answering, or with nothing answe
   assert.equal(none.notifications.length, 0);
 });
 
-test("the popup hears which server answers: the old one with its /health and the nag on Linux, none with the system", async () => {
-  const linux = loadBackground({ fetch: bothServers(fakeLegacy(), null), os: "linux" });
-  const status = plain(await linux.dispatch({ type: "coreStatus", fresh: true }));
-  assert.equal(status.reachable, true);
-  assert.equal(status.backend, "legacy");
-  assert.equal(status.nag, true);
-  assert.equal(status.health.version, "0.27.2");
-  for (const [os, isLinux, line] of [["linux", true, /JuraCore is not running/], ["win", false, /server\/run\.cmd/], ["mac", false, /server\/run\.cmd/]]) {
-    const bg = loadBackground({ fetch: bothServers(fakeLegacy({ online: false }), null), os });
+test("Windows x64 and Linux x64 keep the old server working and offer the migration", async () => {
+  for (const os of ["win", "linux"]) {
+    const bg = loadBackground({ fetch: bothServers(fakeLegacy(), null), os, arch: "x86-64" });
+    const status = plain(await bg.dispatch({ type: "coreStatus", fresh: true }));
+    assert.equal(status.reachable, true);
+    assert.equal(status.backend, "legacy");
+    assert.equal(status.nag, true);
+    assert.equal(status.health.version, "0.27.2");
+    assert.equal(bg.notifications.filter((n) => n.id === "shisuko-juracore").length, 1);
+  }
+});
+
+test("with neither server answering, the popup and overlay point to the platform's setup", async () => {
+  for (const [os, arch, supported, line] of [
+    ["linux", "x86-64", true, /JuraCore is not running/],
+    ["win", "x86-64", true, /JuraCore is not running/],
+    ["win", undefined, true, /JuraCore is not running/],
+    ["win", "arm64", false, /server\/run\.cmd/],
+    ["linux", "arm", false, /server\/run\.sh/],
+    ["mac", "x86-64", false, /server\/run\.sh/],
+    [undefined, undefined, null, /JuraCore is not running/],
+  ]) {
+    const bg = loadBackground({ fetch: bothServers(fakeLegacy({ online: false }), null), os, arch });
     const none = plain(await bg.dispatch({ type: "coreStatus", fresh: true }));
-    assert.deepEqual([none.reachable, none.backend, none.linux], [false, "none", isLinux], os);
+    assert.deepEqual([none.reachable, none.backend, none.coreSupported], [false, "none", supported], os);
+    assert.match(none.error, line, os);
     assert.match(plain(await bg.dispatch(SYNC(), 1)).offlineText, line, os);
   }
 });

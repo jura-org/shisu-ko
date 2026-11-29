@@ -373,6 +373,10 @@ try {
   const requests = [];
   context.on("request", (request) => requests.push(request.url()));
   const worker = context.serviceWorkers()[0] || await context.waitForEvent("serviceworker");
+  // Exercise the Windows migration path on any host running the browser smoke.
+  await worker.evaluate(() => {
+    browser.runtime.getPlatformInfo = async () => ({ os: "win", arch: "x86-64" });
+  });
   const extensionId = new URL(worker.url()).host;
   const commands = await worker.evaluate(() => new Promise((resolve) => chrome.commands.getAll(resolve)));
   for (const [name, shortcut] of [["toggle-subtitles", "Alt+Shift+S"], ["toggle-transcript", "Alt+Shift+L"], ["mine-current", "Alt+Shift+M"]]) {
@@ -389,17 +393,17 @@ try {
     { settings: { coreUrl: closedCoreUrl, serverUrl: closedLegacyUrl, ankiAutoSync: true, ankiUrl: `http://127.0.0.1:${api.port}/anki` } });
   const popup = await context.newPage();
   await popup.goto(`chrome-extension://${extensionId}/popup.html`);
-  // Nothing answers on Linux: the line names JuraCore.
+  // With both servers offline on Windows x64, the line names JuraCore.
   await poll(() => popup.locator("#server-status").textContent(), (value) => value === "JuraCore offline");
   assert.equal(await popup.locator("#coreUrl").inputValue(), closedCoreUrl);
   await popup.locator("details").last().locator("summary").click();
-  // Bridge: the old server alone answers. The popup says so in 0.27.2's words, and on Linux says
-  // once, in the popup and in one notification, that Shisu-ko moved to JuraCore.
+  // Bridge: the old server alone answers. The popup says so in 0.27.2's words, and offers
+  // the migration once in the popup and in a notification.
   await popup.locator("#serverUrl").fill(legacyUrl);
   await popup.locator("#serverUrl").dispatchEvent("change");
   await poll(() => popup.locator("#server-status").textContent(), (value) => value === "Server online", 8000);
   assert.equal(await popup.locator("#server-detail").textContent(), "smoke-old · cpu · int8");
-  assert.equal(await popup.locator("#juracore-banner").isVisible(), true, "the move to JuraCore is said on Linux");
+  assert.equal(await popup.locator("#juracore-banner").isVisible(), true, "the migration banner is visible on Windows x64");
   const nagged = await worker.evaluate(() => new Promise((resolve) => chrome.notifications.getAll(resolve)));
   assert.ok(nagged["shisuko-juracore"], "one notification says Shisu-ko moved");
   const legacyTab = await context.newPage();

@@ -169,7 +169,7 @@ test("no request leaves the machine: one fetch, to JuraCore's loopback address, 
   // migration page the nag points at (both bridge).
   assert.deepEqual(remote.sort(), [
     "legacy-popup.js: https://github.com/Multysquid/shisu-ko/releases/latest",
-    "legacy-server.js: https://github.com/Multysquid/shisu-ko/blob/main/docs/juracore.md",
+    "legacy-server.js: https://github.com/Multysquid/shisu-ko/blob/v0.30.0/docs/juracore.md",
   ]);
   assert.match(fs.readFileSync(path.join(ADDON, "legacy-server.js"), "utf8"), /return CORE_URL_RE\.test\(value\) \? value : DEFAULT_SETTINGS\.serverUrl;/, "the old server's address is held to loopback");
   assert.equal(JSON.parse(fs.readFileSync(path.join(ADDON, "settings.js"), "utf8").match(/coreUrl: ("[^"]+")/)[1]), "http://127.0.0.1:8780");

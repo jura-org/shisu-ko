@@ -19,37 +19,40 @@
 // How long a verdict holds. JuraCore started while the old server runs takes over within this,
 // and an old server's tab costs one refused connection to JuraCore's port per verdict.
 const BACKEND_TTL_MS = 5000;
-const LEGACY_OFFLINE_TEXT = "Shisu-ko server offline. Start it with server/run.cmd or docker/up.cmd";
+function legacyOfflineText(os) {
+  return os === "win"
+    ? "Shisu-ko server offline. Start it with server/run.cmd or docker/up.cmd"
+    : "Shisu-ko server offline. Start it with server/run.sh";
+}
 const CORE_OFFLINE_TEXT = "JuraCore is not running. Start it from the Shisu-ko popup, or install it";
 // The page the nag links to: how to move from the old server to JuraCore.
-const MIGRATION_URL = "https://github.com/Multysquid/shisu-ko/blob/main/docs/juracore.md";
+const MIGRATION_URL = "https://github.com/Multysquid/shisu-ko/blob/v0.30.0/docs/juracore.md";
 const NAG_NOTIFICATION = "shisuko-juracore";
 const NAG_KEY = "juracoreNagShown"; // storage.local: the extension version the nag was shown for
 
 let backendCache = null; // {at, kind: "juracore" | "legacy" | "none", health, addresses}
-let platformOs; // undefined until asked, then runtime.getPlatformInfo()'s `os` or null
+let platformInfo;
 
 async function platform() {
-  if (platformOs !== undefined) return platformOs;
-  try {
-    const info = await browser.runtime.getPlatformInfo();
-    platformOs = info && typeof info.os === "string" ? info.os : null;
-  } catch (err) {
-    platformOs = null; // no API here: neither Linux nor another system is assumed
+  if (platformInfo === undefined) {
+    try {
+      platformInfo = await browser.runtime.getPlatformInfo() || null;
+    } catch (err) {
+      platformInfo = null;
+    }
   }
-  return platformOs;
+  return platformInfo;
 }
 
-// JuraCore ships to Linux first; Windows and macOS keep the old server until JuraCore's
-// installers are proven there. A system the browser does not name counts as Linux for the
-// offline text alone, never for the nag.
-async function onLinux() {
-  return (await platform()) === "linux";
+// A missing OS leaves the guidance on JuraCore but suppresses the migration notification.
+function supportsJuraCore(info) {
+  if (!info || !info.os) return null;
+  return (info.os === "linux" || info.os === "win") && (!info.arch || info.arch === "x86-64");
 }
 
-async function offlineText() {
-  const os = await platform();
-  return os && os !== "linux" ? LEGACY_OFFLINE_TEXT : CORE_OFFLINE_TEXT;
+async function offlineText(info = undefined) {
+  if (info === undefined) info = await platform();
+  return supportsJuraCore(info) === false ? legacyOfflineText(info.os) : CORE_OFFLINE_TEXT;
 }
 
 // The old server's /health, as 0.27.2 answers it: ok, a version and the model fields. Anything
@@ -102,9 +105,9 @@ function forgetBackend() {
 
 // ------------------------------------------------------------------ the nag
 
-// One notification per extension version, on Linux, while the old server is the one answering.
+// One notification per extension version on a platform with a JuraCore installer.
 async function nagOnce() {
-  if (!(await onLinux())) return false;
+  if (!supportsJuraCore(await platform())) return false;
   const version = extensionVersion() || "";
   try {
     const stored = await browser.storage.local.get(NAG_KEY);
@@ -417,8 +420,10 @@ async function legacyStatus() {
   // The choice that sent the popup here read /health a moment ago.
   const recent = backendCache && backendCache.kind === "legacy" && Date.now() - backendCache.at < 1500;
   const h = recent ? { ok: true, data: backendCache.health } : await legacyHealth();
-  if (!h.ok) return { reachable: false, backend: "none", linux: await onLinux(), error: await offlineText() };
-  return { reachable: true, backend: "legacy", health: h.data, nag: await onLinux(), migrationUrl: MIGRATION_URL };
+  const info = await platform();
+  const coreSupported = supportsJuraCore(info);
+  if (!h.ok) return { reachable: false, backend: "none", coreSupported, error: await offlineText(info) };
+  return { reachable: true, backend: "legacy", health: h.data, nag: coreSupported === true, migrationUrl: MIGRATION_URL };
 }
 
 // The models 0.27.2's popup suggested, besides the ones the server has downloaded.
@@ -476,10 +481,9 @@ const OTHER_SERVER_HINT = "Stop that server first (an old copy, or the Docker co
 
 const LEGACY_LAUNCHER_HINT = "Run server\\setup.cmd (Windows) or bash server/setup.sh once, or start the server by hand once: run.cmd / run.sh register the launcher";
 
-// Neither launcher registered: JuraCore's installer on Linux, the old setup elsewhere.
+// Neither launcher registered: point to the setup available for this platform.
 async function launcherHint() {
-  const os = await platform();
-  return os && os !== "linux" ? LEGACY_LAUNCHER_HINT : LAUNCHER_HINT;
+  return supportsJuraCore(await platform()) === false ? LEGACY_LAUNCHER_HINT : LAUNCHER_HINT;
 }
 
 // The server a line names: the old one while it answers, else JuraCore.

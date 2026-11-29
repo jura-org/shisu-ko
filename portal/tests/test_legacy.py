@@ -175,13 +175,14 @@ def test_neither_answers(tmp_path, monkeypatch):
     with pytest.raises(portal.CoreError) as caught:
         sync(services)
     assert caught.value.code in ("offline", "unauthorized") and services.core.state == "offline"
-    # The watch view's line: JuraCore on Linux, the old server's setup on Windows and macOS.
-    monkeypatch.setattr(portal.sys, "platform", "linux")
-    status, body = portal.core_failure(caught.value, services.core)
-    assert status == 503 and body["access"] == "offline"
-    for system in ("win32", "darwin"):
+    for system, machine, access in (
+        ("linux", "x86_64", "offline"), ("win32", "AMD64", "offline"),
+        ("win32", "ARM64", "offline_legacy"), ("darwin", "x86_64", "offline_legacy"),
+    ):
         monkeypatch.setattr(portal.sys, "platform", system)
-        assert portal.core_failure(caught.value, services.core)[1]["access"] == "offline_legacy", system
+        monkeypatch.setattr(portal.platform, "machine", lambda m=machine: m)
+        status, body = portal.core_failure(caught.value, services.core)
+        assert status == 503 and body["access"] == access, (system, machine)
 
 
 def test_something_else_on_the_old_port_is_not_the_server(tmp_path, monkeypatch):
@@ -193,11 +194,12 @@ def test_something_else_on_the_old_port_is_not_the_server(tmp_path, monkeypatch)
     assert services.legacy.server_health(fresh=True)
 
 
-def test_the_offline_hint_points_at_the_old_server_off_linux(monkeypatch):
+def test_the_offline_hint_points_at_the_installer_on_windows_x64(monkeypatch):
     monkeypatch.setattr(portal.sys, "platform", "win32")
-    assert portal.core_hint({"state": "offline"}) == legacy.OFFLINE_HINT
-    monkeypatch.setattr(portal.sys, "platform", "linux")
+    monkeypatch.setattr(portal.platform, "machine", lambda: "AMD64")
     assert "JuraCore" in portal.core_hint({"state": "offline"})
+    monkeypatch.setattr(portal.platform, "machine", lambda: "ARM64")
+    assert portal.core_hint({"state": "offline"}) == legacy.OFFLINE_HINT
 
 
 # ---------------------------------------------------------------- the translation

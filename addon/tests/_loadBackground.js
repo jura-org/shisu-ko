@@ -149,7 +149,7 @@ function loadBackground(overrides = {}) {
         // What reaches the extension's pages (the popup); absent unless a test supplies it.
         ...(overrides.runtimeSendMessage ? { sendMessage: overrides.runtimeSendMessage } : {}),
         // The system, for the bridge's nag and offline line; absent unless a test names one.
-        ...(overrides.os ? { getPlatformInfo: async () => ({ os: overrides.os }) } : {}),
+        ...(overrides.os ? { getPlatformInfo: async () => ({ os: overrides.os, arch: overrides.arch }) } : {}),
         getManifest: () => ({ version: overrides.extensionVersion || "0.29.0" }),
       },
       // Absent unless a test names the grants: a browser that cannot say, read as not granted.

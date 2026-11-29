@@ -20,7 +20,7 @@ server to send the transcriptions to the local browser and display them.
 
 ## Requirements
 
-For JuraCore on Linux, see the [JuraCore requirements](docs/juracore.md#1-install-juracore).
+For JuraCore on x86-64 Windows or Linux, see the [JuraCore requirements](docs/juracore.md#1-install-juracore).
 The Shisu-ko server setup asks which model to download:
 
 | Your computer | Model | Download | Notes |
@@ -51,13 +51,13 @@ You also need:
 
 ### 1. Start the backend
 
-**Linux:** Install and start [JuraCore](docs/juracore.md). The guide covers the x86-64 Linux
-tarball, Nix, and source builds. Open the extension popup and approve its request with
+**Windows and Linux (x86-64):** [Install and start JuraCore](docs/juracore.md) if you have access
+to the release. Open the extension popup and approve its request in the JuraCore tray or with
 `juracore clients approve <request id> --always`. The popup changes from **Waiting for access**
-to **JuraCore online**. The [migration guide](docs/juracore.md) explains which data you can reuse.
+to **JuraCore online**.
 
-**Windows and macOS:** Use the Shisu-ko server. The steps below also apply if you are keeping it
-on Linux.
+**macOS, ARM and anyone without the JuraCore installer:** Use the Shisu-ko server where it runs.
+The extension keeps working with it.
 
 #### Shisu-ko server
 

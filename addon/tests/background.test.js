@@ -192,9 +192,9 @@ test("startServer falls back to the shisuko host where JuraCore's launcher is no
   const other = loadBackground({ sendNativeMessage: refused.sendNativeMessage });
   assert.equal((await other.sandbox.startServer()).error, "JuraCore is not installed");
   assert.equal(refused.calls.length, 1);
-  for (const [os, hint] of [["linux", /Install JuraCore/], ["win", /setup\.cmd/], ["mac", /setup\.sh/]]) {
+  for (const [os, arch, hint] of [["linux", "x86-64", /Install JuraCore/], ["win", "x86-64", /Install JuraCore/], ["win", "arm64", /setup\.cmd/], ["mac", "x86-64", /setup\.sh/]]) {
     const missing = nativeHost(new Error("No such native application"));
-    const bg = loadBackground({ sendNativeMessage: missing.sendNativeMessage, os });
+    const bg = loadBackground({ sendNativeMessage: missing.sendNativeMessage, os, arch });
     assert.match((await bg.sandbox.startServer()).hint, hint, os);
   }
 });

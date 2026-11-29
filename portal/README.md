@@ -12,7 +12,7 @@ Shisu-ko's subtitles, word lookups through Yomitan, and one-tap mining into Anki
 
 ## Setting it up
 
-Set up [JuraCore](../docs/juracore.md) on Linux. The
+Set up [JuraCore](../docs/juracore.md) on x86-64 Windows or Linux. The
 [Shisu-ko server](../README.md#shisu-ko-server) works as a fallback. For mining, also set up
 Anki with AnkiConnect and Yomitan in a browser on the computer with the
 [Yomitan API](https://github.com/yomidevs/yomitan-api) installed (the portal asks it for

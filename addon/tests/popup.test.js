@@ -1649,7 +1649,7 @@ test("the word colours edited in the other copy of the form land in the field an
 
 // 0.27.2's tests of the update banner (legacy-popup.js), unchanged but for the question they
 // answer: coreStatus, which carries the old server's /health while it answers in JuraCore's place.
-// The offline cases play Windows (`linux: false`), where the old server is still the one to run.
+// The offline cases default to a platform where the old server is still the one to run.
 // Delete with the bridge.
 
 const LATEST = { version: "0.9.0", tag: "v0.9.0", url: "https://github.com/Multysquid/shisu-ko/releases/tag/v0.9.0", xpi: null };
@@ -1670,7 +1670,7 @@ function updateBackground(state) {
       case "coreStatus":
         return Promise.resolve(typeof state.health === "function" ? state.health() : state.health).then((h) =>
           h && h.ok ? { reachable: true, backend: "legacy", health: h.data, nag: !!state.nag }
-            : { reachable: false, backend: "none", linux: state.linux === undefined ? false : state.linux, error: "Server unreachable" });
+            : { reachable: false, backend: "none", coreSupported: state.coreSupported === undefined ? false : state.coreSupported, error: "Start the Shisu-ko server" });
       case "getSettings":
         return Object.assign({}, DEFAULTS, state.settings || {});
       case "saveSettings": {
@@ -2118,7 +2118,7 @@ test("on Linux the old server answering puts up the move to JuraCore, with a lin
   popup.el("juracore-how").dispatch("click");
   await settle();
   assert.ok(bg.types().includes("openMigration"));
-  for (const state of [{ health: healthOf("0.27.2", true), nag: false, latest: null }, { health: offline, linux: true }]) {
+  for (const state of [{ health: healthOf("0.27.2", true), nag: false, latest: null }, { health: offline, coreSupported: true }]) {
     const other = await open(state);
     assert.equal(other.popup.el("juracore-banner").hidden, true, JSON.stringify(state));
   }
@@ -2128,16 +2128,16 @@ test("on Linux the old server answering puts up the move to JuraCore, with a lin
   assert.equal(juracore.el("server-status").textContent, "JuraCore online");
 });
 
-test("nothing answering: JuraCore to start on Linux, the old server on Windows and macOS", async () => {
-  const linux = await open({ health: offline, linux: true });
+test("nothing answering: JuraCore on supported systems, otherwise the old server", async () => {
+  const linux = await open({ health: offline, coreSupported: true });
   assert.equal(linux.popup.el("server-status").textContent, "JuraCore offline");
   assert.equal(linux.popup.el("server-detail").textContent, linux.popup.OFFLINE_HINT);
   assert.equal(linux.popup.el("start-server").textContent, "Start JuraCore");
   assert.equal(linux.popup.el("update-banner").hidden, true, "no old server's banner on Linux");
-  const windows = await open({ health: offline, linux: false });
-  assert.equal(windows.popup.el("server-status").textContent, "Server offline");
-  assert.equal(windows.popup.el("server-detail").textContent, windows.popup.LEGACY_OFFLINE_HINT);
-  assert.equal(windows.popup.el("start-server").textContent, "Start server");
+  const unsupported = await open({ health: offline, coreSupported: false });
+  assert.equal(unsupported.popup.el("server-status").textContent, "Server offline");
+  assert.equal(unsupported.popup.el("server-detail").textContent, "Start the Shisu-ko server");
+  assert.equal(unsupported.popup.el("start-server").textContent, "Start server");
 });
 
 test("the Mining hint names the old server while it answers, JuraCore otherwise", async () => {
@@ -2162,7 +2162,7 @@ function launcherPopup(health, launcher, runtimeURL) {
     if (msg.type === "startServerStatus") return { starting: false };
     if (msg.type === "coreStatus") {
       const res = typeof health === "function" ? health() : health;
-      return res.ok ? { reachable: true, backend: "legacy", health: res.data } : { reachable: false, backend: "none", linux: false };
+      return res.ok ? { reachable: true, backend: "legacy", health: res.data } : { reachable: false, backend: "none", coreSupported: false };
     }
     return offline;
   }, runtimeURL);
@@ -2276,7 +2276,7 @@ test("a click with options off the list is refused before the browser asks for a
   const sent = [];
   const popup = loadPopup((msg) => {
     sent.push(msg.type);
-    if (msg.type === "coreStatus") return { backend: "none", linux: false, reachable: false };
+    if (msg.type === "coreStatus") return { backend: "none", coreSupported: false, reachable: false };
     return msg.type === "startServer" ? assert.fail("nothing is started") : offline;
   });
   await popup.checkCore(true);

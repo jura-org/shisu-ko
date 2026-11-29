@@ -27,6 +27,7 @@ import json
 import logging
 import math
 import os
+import platform
 import random
 import re
 import secrets
@@ -1385,17 +1386,18 @@ def apply_deck(held: dict, answer: dict) -> dict:
     return {"token": answer["token"], "status": status, "rows": rows}
 
 
-def on_linux() -> bool:
-    """Bridge to the Shisu-ko server: delete with server/. JuraCore runs on Linux today; elsewhere
-    nothing answering means the old server is not running."""
-    return sys.platform.startswith("linux")
+def supports_juracore() -> bool:
+    """Whether an installer exists for this system, for offline guidance."""
+    return (sys.platform.startswith("linux") or sys.platform == "win32") and (
+        platform.machine().lower() in ("x86_64", "amd64")
+    )
 
 
 def core_hint(core: dict) -> str | None:
     """What to do about JuraCore, for the home screen; None when nothing is missing."""
     state = core.get("state")
     if state == "offline":
-        if not on_linux():  # bridge: see on_linux()
+        if not supports_juracore():  # bridge: keep the old server instructions
             return LEGACY.OFFLINE_HINT
         return "Start JuraCore on this computer: the portal connects to it by itself."
     if state == "contract":
@@ -3507,7 +3509,7 @@ def core_failure(exc: CoreError, core: Core) -> tuple[int, dict]:
     body = {"ok": False, "error": str(exc), "code": exc.code}
     if exc.code in ("offline", "unauthorized"):
         access = core.public()["state"]
-        if access == "offline" and not on_linux():
+        if access == "offline" and not supports_juracore():
             access = "offline_legacy"  # bridge: the watch view points at the old server's setup there
         return 503, {**body, "access": access, "error": CORE_WAITING.get(core.state) or str(exc)}
     if exc.code in ("not_implemented", "scope_denied"):

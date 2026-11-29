@@ -14,7 +14,7 @@ install the extension, and where Shisu-ko keeps its files.
 - [Installing the extension another way](#installing-the-extension-another-way)
 - [Where Shisu-ko keeps its files](#where-shisu-ko-keeps-its-files)
 
-For JuraCore on Linux, see the [installation and migration guide](juracore.md).
+For JuraCore on x86-64 Windows and Linux, see the [installation and migration guide](juracore.md).
 The steps below use the Shisu-ko server.
 
 ## Requirements
