@@ -10,8 +10,8 @@ which the extension still speaks through the bridge below; their server halves s
 
 ## The bridge to the old server (temporary)
 
-The store updates the extension by itself, so 0.30.0 keeps serving a viewer still on the old
-server. Delete the bridge with `server/`; it is built to come out in one piece.
+The store updates the extension automatically. The bridge keeps the Shisu-ko server working
+for viewers who have yet to install JuraCore. Delete the bridge when you remove `server/`.
 
 - **Choice.** `chooseBackend()` (`addon/legacy-server.js`) asks `/v1/info` at `coreUrl` first, then
   `/health` at `serverUrl` (a Shisu-ko server only: `ok`, `version`, `model`). JuraCore wins when
