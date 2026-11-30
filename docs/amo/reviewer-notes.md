@@ -9,8 +9,8 @@ QUICK TEST, OLD SERVER (any OS, 10 minutes, no GPU, no account)
 2. about:debugging > Load Temporary Add-on > the zip. The popup says "Server online" (on Windows/Linux x64 also a note that Shisu-ko moved to JuraCore); click "Allow on YouTube".
 3. A YouTube video with Japanese speech: subtitles in 10-30 s. Hover pauses; Alt+Shift+L opens the transcript.
 
-QUICK TEST, JURACORE (x64, if you have the private installer)
-Install and start JuraCore (docs/juracore.md), open the popup ("Waiting for access"), run juracore clients approve <id> --always; the popup says "JuraCore online", then step 3.
+QUICK TEST, JURACORE (x64, when the installer is available)
+Install and start JuraCore (docs/juracore.md), open the popup ("Waiting for access"), approve the request in JuraCore; the popup says "JuraCore online", then step 3.
 
 PERMISSIONS
 storage: settings, JuraCore's access key, small session records. downloads: with no Anki to mine into, a mine saves the line's audio and a video frame. tabs: reload YouTube tabs after the host grant; key commands. Hosts: youtube.com for the content script; 127.0.0.1 and localhost for JuraCore and the old server. notifications: JuraCore waits for the user to allow Shisu-ko; the old server's newer release and update outcome; once per version on Windows/Linux x64, that Shisu-ko moved to JuraCore. nativeMessaging (optional, asked on the popup's Start click): {cmd: "start"} to the host "juracore", else start with optional checked server options or query status from "shisuko" (server/native_host.py); each starts only its own program.

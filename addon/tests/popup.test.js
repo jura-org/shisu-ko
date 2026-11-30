@@ -1036,7 +1036,7 @@ test("Reset style takes an edit still on its way with it, and runs the check it 
   assert.equal(popup.el("subPosition").value, 11);
   assert.equal(popup.el("subPositionOut").textContent, "11%");
   assert.deepEqual(saves(), [
-    { subDock: "video-bottom", subPosition: 11, subFont: "default", subFontFamily: "", subTextColor: "#ffffff", subBackgroundOpacity: 72, subOutline: false, transcriptSide: "right", coreUrl: "http://127.0.0.1:8781" },
+    { subDock: "video-bottom", subPosition: 11, subFixedBottom: false, subFont: "default", subFontFamily: "", subTextColor: "#ffffff", subBackgroundOpacity: 72, subOutline: false, showSubtitleGrip: true, showMiningButtons: true, transcriptSide: "right", coreUrl: "http://127.0.0.1:8781" },
   ]);
   assert.equal(state.settings.coreUrl, "http://127.0.0.1:8781");
   assert.equal(state.settings.subFont, "default");
@@ -2148,6 +2148,8 @@ test("the Mining hint names the old server while it answers, JuraCore otherwise"
   await juracore.checkCore(true);
   assert.equal(juracore.el("mining-server").textContent, "JuraCore");
   assert.equal(juracore.el("template-field").hidden, false);
+  assert.equal(juracore.el("mining-context-field").hidden, true);
+  assert.equal(popup.el("mining-context-field").hidden, false);
 });
 
 // ------------------------------------------------------------------ someone else's server

@@ -713,7 +713,8 @@ test("the old /sync answers in JuraCore's shape: a full list first, then what is
   assert.deepEqual(data.language, { paused: false, heard: null });
   // The next sync carries the cursor: only the new cue comes, and nothing is full.
   legacy.cues.push({ id: 1, start: 3.5, end: 6, text: "二行目", seg: 1 });
-  const second = plain(await bg.dispatch(SYNC({ cursor: data.views.subs.cursor }), 1));
+  const second = plain(await bg.dispatch(SYNC({ cursor: data.views.subs.cursor, anki: { ...ANKI, context: true } }), 1));
+  assert.equal(legacy.of("/sync")[1].body.anki.context, true);
   assert.equal(legacy.of("/sync")[1].body.since, 1);
   assert.equal(legacy.of("/sync")[1].body.mined_since, 0, "the log's cursor from the first answer");
   assert.deepEqual(second.data.views.subs, { cursor: "shisuko:a1b2c3d4e5f6:2", full: false, remove: [], add: [{ id: "1", start: 3.5, end: 6, text: "二行目" }] });
@@ -861,7 +862,7 @@ test("on Linux with the old server, one notification per extension version says 
   assert.equal(next.notifications.filter((n) => n.id === "shisuko-juracore").length, 1);
   await bg.clickNotification("shisuko-juracore");
   assert.deepEqual(bg.opened, [bg.sandbox.MIGRATION_URL]);
-  assert.match(bg.sandbox.MIGRATION_URL, /^https:\/\/github\.com\/Multysquid\/shisu-ko\/blob\/v0\.30\.0\/docs\/juracore\.md$/);
+  assert.match(bg.sandbox.MIGRATION_URL, /^https:\/\/github\.com\/Multysquid\/shisu-ko\/blob\/v0\.31\.0\/docs\/juracore\.md$/);
 });
 
 test("no migration prompt on unsupported systems, with JuraCore answering, or with nothing answering", async () => {

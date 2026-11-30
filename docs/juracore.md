@@ -10,9 +10,9 @@ installer. [Shisu-ko server setup](../README.md#shisu-ko-server)
 
 ## 1. Install JuraCore
 
-JuraCore builds for x86-64 Windows and Linux. **The release repository is private.** If you have
-access, sign in to GitHub and download the files below. For public users, keep the Shisu-ko server
-until a public download is announced. [JuraCore releases](https://github.com/jura-org/juracore/releases)
+Look for the x86-64 Windows or Linux package and its checksum on the JuraCore releases page.
+If the page or your package is unavailable, use the Shisu-ko server in the meantime.
+[JuraCore releases](https://github.com/jura-org/juracore/releases)
 
 ### Windows x86-64
 
@@ -60,8 +60,7 @@ The packages and tarball install a systemd user service. Run
 
 The installer registers Shisu-ko's Start button for Firefox, Chrome and Chromium unless passed
 `--no-browsers` with the tarball. For Nix or source builds, see the
-[JuraCore installation guide](https://github.com/jura-org/juracore/blob/main/docs/install.md)
-(requires access to the JuraCore repository).
+[JuraCore installation guide](https://github.com/jura-org/juracore/blob/main/docs/install.md).
 
 ## 2. Reuse the models you have
 
@@ -122,17 +121,19 @@ Keep `~/.shisu-ko`: the phone portal keeps its paired devices, positions and car
 
 - **Access.** JuraCore lets in only what you approve. If you revoke Shisu-ko, or an *Allow once*
   runs out, the popup asks again.
-- **Updates.** While the JuraCore release repository is private, get new releases from GitHub
-  while signed in. The updater in 0.1.1 and later uses the public release feed. When the feed
-  is public, `& $jura update` in PowerShell or `juracore update` on Linux checks for a newer
-  release and verifies its checksum before installing it. Starting an eligible installation from an interactive terminal checks once
+- **Updates.** Once public release downloads are available, `& $jura update` in PowerShell or
+  `juracore update` on Linux checks for a newer release and verifies its checksum before
+  installing it. Starting an eligible installation from an interactive terminal checks once
   and asks you whether to install. To get the updater on an older release, install the current
   release once using the steps above. Nix and source builds still update through their usual
   tools. If you use a signed APT or pacman repository, update with that package manager. The
   extension only offers Shisu-ko server updates.
 - **The Start button** asks JuraCore's launcher. On Linux it starts the user service when
-  installed, or runs `juracore serve`. On Windows you can also open JuraCore from the Start menu.
-  If the JuraCore launcher is missing, Shisu-ko tries the old server's launcher.
-- **Card templates.** With a JuraCore card template named in the popup, Alt+Shift+M creates a
-  card from it instead of filling the newest one.
-- **When JuraCore lacks something** (no engine yet, no mining), the status line says what.
+  installed, or runs `juracore serve`. On Windows it opens the tray, which starts the daemon.
+  You can also open JuraCore from the Start menu. If the JuraCore launcher is missing, Shisu-ko
+  tries the old server's launcher.
+- **Card templates.** In the popup, name a JuraCore card template to have Alt+Shift+M create a
+  card from it. Leave the field empty to fill the newest card instead. JuraCore reports missing
+  fields when it cannot fill them.
+- **Mining context.** **Include neighbouring subtitles in a mined card** is available with the
+  Shisu-ko server. JuraCore mines the selected subtitle. Audio padding still applies.

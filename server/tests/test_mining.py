@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import io
 import math
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -304,10 +305,11 @@ def test_anki_settings_fill_the_defaults_and_refuse_what_is_not_a_field_name():
     got = server.anki_settings({"picture": " picture ", "audio": "sentenceAudio", "sentence": "Sentence",
                                 "word": "Expression", "auto": False, "pad_ms": 350, "format": "wav", "future": 1})
     assert got == {"auto": False, "picture": "picture", "audio": "sentenceAudio", "sentence": "Sentence",
-                   "word": "Expression", "pad_ms": 350, "format": "wav"}
+                   "word": "Expression", "pad_ms": 350, "format": "wav", "context": False}
+    assert server.anki_settings({"context": True})["context"] is True
     for bad in ({"picture": "a" * 65}, {"picture": 'x"y'}, {"audio": "{{Audio}}"}, {"word": "a:b"},
                 {"sentence": "<b>"}, {"picture": "a\nb"}, {"picture": 5}, {"auto": "yes"}, {"pad_ms": -1},
-                {"pad_ms": 99999}, {"pad_ms": True}, {"format": "ogg"}, [], "Picture"):
+                {"pad_ms": 99999}, {"pad_ms": True}, {"format": "ogg"}, {"context": 1}, [], "Picture"):
         with pytest.raises(ValueError):
             server.anki_settings(bad)
 
@@ -416,6 +418,67 @@ def test_a_new_note_gets_the_audio_and_picture_of_its_line(rig):
     assert fields["Sentence"]["value"] == "これは<b>テスト</b>字幕です。"  # a filled field is never touched
     assert rig.anki.media[f"shisuko_{VIDEO.lower()}_13000.mp3"]  # base64 of the clip
     assert [e["seq"] for e in s.mined] == [0] and s.mined[0]["note"] == nid
+
+
+def test_context_expands_audio_and_sentence_but_keeps_the_selected_image(rig):
+    s = rig.session(settings={"context": True})
+    rig.miner.observe(s)
+    rig.miner.premine.run_once(wait=0)
+    nid = fresh_id()
+    rig.anki.add(nid, note_fields(Sentence=LINES[1]["text"]))
+    event = rig.miner.attach_new(nid)
+    assert event["ok"] and "with the lines either side" in event["message"]
+    assert rig.clips == [(VIDEO, 12.8, 15.2, "mp3"), (VIDEO, 9.8, 18.2, "mp3")]
+    assert rig.grabs == [(f"stream-{VIDEO}", 13.75)]
+    fields = rig.anki.notes[nid]
+    assert fields["Sentence"]["value"] == "<br>".join(server.escape_html(c["text"]) for c in LINES)
+    assert fields["SentenceAudio"]["value"] == f"[sound:shisuko_{VIDEO.lower()}_13000-context-9800-18200.mp3]"
+
+
+def test_context_stops_across_a_pause_or_speaker_seam():
+    center = LINES[1]
+    before, after = server.mining_neighbors([dict(LINES[0], end=10.5), center, LINES[2]], center)
+    assert before is None and after == LINES[2]
+    before, after = server.mining_neighbors([LINES[0], center, dict(LINES[2], text="Two\nspeakers")], center)
+    assert before == LINES[0] and after is None
+
+
+def test_context_preserves_a_sentence_edited_while_the_clip_is_cut(rig):
+    rig.session(settings={"context": True})
+    nid = fresh_id()
+    rig.anki.add(nid, note_fields(Sentence=LINES[1]["text"]))
+    reads = []
+
+    def edit_on_second_read():
+        reads.append(1)
+        if len(reads) == 2:
+            rig.anki.notes[nid]["Sentence"]["value"] = "Own sentence"
+
+    rig.anki.on_update = edit_on_second_read
+    event = rig.miner.attach_new(nid)
+    assert event["ok"] and "either side" not in event["message"]
+    # The edit stays, and the audio is the line's own clip, not the longer one cut for the context.
+    assert rig.anki.updates[-1]["fields"].keys() == {"Picture", "SentenceAudio"}
+    assert rig.anki.notes[nid]["Sentence"]["value"] == "Own sentence"
+    assert rig.anki.notes[nid]["SentenceAudio"]["value"] == f"[sound:shisuko_{VIDEO.lower()}_13000.mp3]"
+
+
+def test_context_gives_the_plain_grown_sentence_when_the_audio_was_filled_meanwhile(rig):
+    rig.session(settings={"context": True})
+    nid = fresh_id()
+    rig.anki.add(nid, note_fields(Sentence="テスト字幕"))
+    reads = []
+
+    def fill_on_second_read():
+        reads.append(1)
+        if len(reads) == 2:
+            rig.anki.notes[nid]["SentenceAudio"]["value"] = "[sound:own.mp3]"
+
+    rig.anki.on_update = fill_on_second_read
+    assert rig.miner.attach_new(nid)["ok"]
+    assert rig.anki.updates[-1]["fields"].keys() == {"Picture", "Sentence"}
+    assert rig.anki.notes[nid]["Sentence"]["value"] == LINES[1]["text"]  # grown to the line, no neighbours
+    assert rig.anki.notes[nid]["SentenceAudio"]["value"] == "[sound:own.mp3]"
 
 
 def test_only_empty_fields_are_filled(rig):
@@ -864,6 +927,237 @@ def synthetic_video(path, seconds=2, fps=10):
                 out.mux(packet)
         for packet in stream.encode(None):
             out.mux(packet)
+
+
+def test_a_failed_direct_stream_uses_the_hls_segment_at_the_cue(tmp_path, monkeypatch):
+    av = pytest.importorskip("av")
+    path = tmp_path / "segment.ts"
+    synthetic_video(path)
+    formats, requests, opened = [], [], []
+    manifest = b"#EXTM3U\n#EXTINF:5,\na.ts\n#EXTINF:5,\nb.ts\n#EXT-X-ENDLIST\n"
+
+    class YDL:
+        def __init__(self, opts):
+            self.hls = opts.get("format") == server.FRAME_HLS_FORMAT
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download):
+            formats.append(self.hls)
+            if not self.hls:
+                return {"url": "https://media.example/direct.mp4"}
+            return {"url": "https://media.example/v/playlist.m3u8", "protocol": "m3u8_native",
+                    "http_headers": {"User-Agent": "fixture"}}
+
+        def urlopen(self, request):
+            requests.append(request.url)
+            assert request.headers["User-Agent"] == "fixture"
+            return io.BytesIO(manifest if request.url.endswith(".m3u8") else path.read_bytes())
+
+    monkeypatch.setattr(pytest.importorskip("yt_dlp"), "YoutubeDL", YDL)
+
+    def direct(url, t):
+        opened.append(url)
+        raise server.FrameUnavailable("HTTP 403")
+
+    frames = server.FrameGrabber(SimpleNamespace(ytdlp_options=lambda _: {}), decode=direct)
+    jpeg = frames.grab(VIDEO, 6.0)
+    with av.open(io.BytesIO(jpeg)) as image:
+        level = next(image.decode(video=0)).to_ndarray(format="gray").mean()
+    assert 80 <= level <= 125  # one second into the second segment
+    frames.grab(VIDEO, 1.0)
+    assert formats == [False, True]
+    assert opened == ["https://media.example/direct.mp4"]
+    assert requests == ["https://media.example/v/playlist.m3u8", "https://media.example/v/b.ts",
+                        "https://media.example/v/a.ts"]
+
+
+def test_a_failed_hls_fallback_leaves_the_direct_url_in_place():
+    # One open of a young, working URL times out and the video has no HLS stream: the next card
+    # gets the direct picture, and a direct URL that keeps failing costs one HLS resolve per
+    # FRAME_RETRY, not one per card.
+    clock = SimpleNamespace(t=1000.0)
+    failing, hls = [True], []
+
+    def decode(url, t):
+        if failing[0]:
+            raise server.FrameUnavailable("the video stream did not open (timed out)")
+        return b"\xff\xd8" + url.encode()
+
+    def resolve_hls(video_id):
+        hls.append(clock.t)
+        raise server.FrameUnavailable("no HLS video stream")
+
+    frames = server.FrameGrabber(resolve=lambda vid: f"url-{vid}", decode=decode, clock=lambda: clock.t,
+                                 resolve_hls=resolve_hls)
+    with pytest.raises(server.FrameUnavailable, match="timed out.*the HLS stream failed too .no HLS video stream"):
+        frames.grab(VIDEO, 5.0)
+    assert frames.streams[VIDEO][0] == f"url-{VIDEO}"  # the failed fallback did not take the slot
+    failing[0] = False
+    clock.t += 60
+    assert frames.grab(VIDEO, 5.0) == b"\xff\xd8" + f"url-{VIDEO}".encode()
+    failing[0] = True
+    clock.t += 60
+    with pytest.raises(server.FrameUnavailable, match="the HLS stream failed too"):
+        frames.grab(VIDEO, 5.0)
+    assert hls == [1000.0]  # within FRAME_RETRY of the failed fallback
+    clock.t = 1000.0 + server.FRAME_RETRY
+    with pytest.raises(server.FrameUnavailable):
+        frames.grab(VIDEO, 5.0)
+    assert hls == [1000.0, 1000.0 + server.FRAME_RETRY]
+
+
+def test_an_hls_source_takes_the_slot_once_it_served_and_an_old_one_gives_way_to_the_direct_stream():
+    clock = SimpleNamespace(t=1000.0)
+    resolves, hls_serves = [], [True, False]
+    source = server.HlsFrameSource({}, [(10.0, "https://media.example/seg.ts")])
+
+    def resolve(video_id):
+        resolves.append("direct")
+        return f"url-{len(resolves)}"
+
+    def decode(url, t):
+        if url == "url-1":  # the first direct URL answers 403, a later resolve's works
+            raise server.FrameUnavailable("the video stream did not open (Server returned 403 Forbidden)")
+        return b"\xff\xd8" + url.encode()
+
+    def resolve_hls(video_id):
+        resolves.append("hls")
+        return source
+
+    frames = server.FrameGrabber(resolve=resolve, decode=decode, clock=lambda: clock.t, resolve_hls=resolve_hls)
+    direct_or_hls = frames.decode_source
+
+    def decode_source(src, t):
+        if isinstance(src, server.HlsFrameSource):
+            if hls_serves.pop(0):
+                return b"\xff\xd8hls"
+            raise server.FrameUnavailable("HLS frame unavailable (TransportError)")
+        return direct_or_hls(src, t)
+
+    frames.decode_source = decode_source
+    assert frames.grab(VIDEO, 5.0) == b"\xff\xd8hls"
+    assert frames.streams[VIDEO][0] is source and resolves == ["direct", "hls"]
+    clock.t += server.FRAME_FRESH + 1  # the HLS source fails once it is old: the direct stream again
+    assert frames.grab(VIDEO, 5.0) == b"\xff\xd8url-3"
+    assert frames.streams[VIDEO][0] == "url-3" and resolves == ["direct", "hls", "direct"]
+
+    # An HLS resolve whose segment does not serve leaves the slot to the direct URL.
+    hls_serves[:] = [False]
+    other = "ZyXwVuTsRqP"
+    resolves[:] = []  # its first resolve is url-1 again, which answers 403
+    with pytest.raises(server.FrameUnavailable, match="the HLS stream failed too .HLS frame unavailable"):
+        frames.grab(other, 5.0)
+    assert frames.streams[other][0] == "url-1" and resolves == ["direct", "hls"]
+    # One segment that did not serve keeps the source for the next card: no resolve, no hold-off.
+    assert frames.hls_pending[other][0] is source and other not in frames.hls_failed
+    hls_serves[:] = [True]
+    clock.t += 30
+    assert frames.grab(other, 5.0) == b"\xff\xd8hls"
+    assert resolves == ["direct", "hls"] and frames.streams[other][0] is source and other not in frames.hls_pending
+    # A pending source whose segment fails a second time holds HLS off for FRAME_RETRY.
+    third = "QwErTyUiOpA"
+    hls_serves[:] = [False, False]
+    resolves[:] = []
+    for _ in range(2):
+        with pytest.raises(server.FrameUnavailable):
+            frames.grab(third, 5.0)
+    assert resolves == ["direct", "hls"] and third in frames.hls_failed and third not in frames.hls_pending
+
+
+def test_a_fallback_uses_the_hls_source_another_grab_just_put_in_the_slot():
+    # Premine and an attach both had the failing direct URL; the first one's fallback served and
+    # took the slot, so the second takes that source instead of resolving HLS again.
+    clock = SimpleNamespace(t=1000.0)
+    source = server.HlsFrameSource({}, [(10.0, "https://media.example/seg.ts")])
+    resolved = []
+    frames = server.FrameGrabber(resolve=lambda vid: "url", decode=lambda url, t: b"", clock=lambda: clock.t,
+                                 resolve_hls=lambda vid: resolved.append(vid) or source)
+    frames.decode_source = lambda src, t: b"\xff\xd8hls" if src is source else b""
+    frames.streams[VIDEO] = (source, clock.t, None, server.FRAME_STREAM_TTL)
+    assert frames.hls_frame(VIDEO, 5.0, server.FrameUnavailable("403")) == b"\xff\xd8hls"
+    assert resolved == []
+
+
+def test_a_stream_url_gets_ffmpegs_own_io_timeout_and_a_segment_does_not(monkeypatch):
+    # PyAV's timeout covers the open and each read but not a seek, which on YouTube's fragmented
+    # MP4 reads over the network: rw_timeout bounds that, for a URL.
+    opened = []
+
+    class Container:
+        streams = SimpleNamespace(video=[])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def open_(source, timeout=None, options=None):
+        opened.append((timeout, dict(options)))
+        return Container()
+
+    monkeypatch.setitem(sys.modules, "av", SimpleNamespace(open=open_))
+    for source in ("https://rr3---sn-x.googlevideo.com/videoplayback?ip=203.0.113.7", io.BytesIO(b"")):
+        with pytest.raises(server.FrameUnavailable):
+            server.frame_jpeg(source, 5.0)
+    (url_timeout, url_options), (_, segment_options) = opened
+    assert url_timeout == server.FRAME_OPEN_TIMEOUT
+    assert url_options["rw_timeout"] == str(int(server.FRAME_OPEN_TIMEOUT * 1_000_000))
+    assert "rw_timeout" not in segment_options and segment_options["request_size"] == url_options["request_size"]
+
+
+def test_a_seek_that_fails_is_frame_unavailable_without_its_url(monkeypatch):
+    url = "https://rr3---sn-x.googlevideo.com/videoplayback?ip=203.0.113.7&sig=AB"
+
+    class Container:
+        streams = SimpleNamespace(video=[SimpleNamespace(time_base=0.001)])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def seek(self, *args, **kwargs):
+            raise OSError(f"[Errno 1414092869] Immediate exit requested: '{url}'")
+
+        def decode(self, stream):
+            return iter(())
+
+    monkeypatch.setitem(sys.modules, "av", SimpleNamespace(open=lambda *args, **kwargs: Container()))
+    with pytest.raises(server.FrameUnavailable) as caught:
+        server.frame_jpeg(url, 30.0)
+    text = str(caught.value)
+    assert text == "the video stream did not decode ([Errno 1414092869] Immediate exit requested: '<url>')"
+    assert "203.0.113.7" not in text
+
+
+def test_a_frame_failure_keeps_its_words_but_not_its_urls():
+    leak = OSError("[Errno 858797304] Server returned 403 Forbidden (access denied): "
+                   "'https://rr3---sn-x.googlevideo.com/videoplayback?ip=203.0.113.7&sig=AB'")
+    assert server.without_urls(leak) == "[Errno 858797304] Server returned 403 Forbidden (access denied): '<url>'"
+    wall = RuntimeError("ERROR: [youtube] abc: Sign in to confirm you're not a bot")
+    assert server.without_urls(wall) == str(wall)
+    assert server.without_urls(TimeoutError()) == "TimeoutError"
+    assert len(server.without_urls(RuntimeError("x" * 500))) == 160
+
+    def refuse(video_id):
+        raise wall
+
+    frames = server.FrameGrabber(resolve=refuse)
+    with pytest.raises(server.FrameUnavailable, match="Sign in to confirm you're not a bot"):
+        frames.grab(VIDEO, 5.0)
+
+
+@pytest.mark.parametrize("tag", ["#EXT-X-KEY:METHOD=AES-128", "#EXT-X-DISCONTINUITY", "#EXT-X-MAP:URI=init.mp4"])
+def test_the_hls_fallback_skips_unsupported_segments(tag):
+    with pytest.raises(server.FrameUnavailable, match="unsupported HLS"):
+        server.hls_frame_segments("https://example.org/list.m3u8", f"#EXTM3U\n{tag}\n#EXT-X-ENDLIST")
 
 
 def test_frame_jpeg_decodes_the_frame_at_the_time(tmp_path):

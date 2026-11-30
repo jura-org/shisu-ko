@@ -13,8 +13,9 @@ JuraCore, a local daemon on `127.0.0.1:8780` that speaks API v1 (contract in the
 `api/openapi.yaml`; the move is `docs/juracore.md`). The phone portal is a JuraCore v1
 client too. This repository still holds the old Python server until JuraCore replaces it, and
 both clients still serve a viewer on it through a bridge, asked only when JuraCore does not
-answer (see "Bridge to the Shisu-ko server" below). JuraCore ships to Linux first; Windows and
-macOS keep the old server until its installers are proven. The old server transcribes
+answer (see "Bridge to the Shisu-ko server" below). JuraCore has x86-64 Windows and Linux
+installers. The Shisu-ko server remains available on those systems and on macOS.
+The Shisu-ko server transcribes
 the video's audio with Whisper (faster-whisper / CTranslate2, or MLX on the Apple GPU), or with a
 Kitsune-Transcribe student (PyTorch, `server/kitsune_engine.py`), a little ahead of the playhead; the
 extension renders the cues as real DOM text so Yomitan can scan them, and can mine a screenshot
@@ -82,16 +83,16 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   holds `BACKEND_TTL_MS`, "none" is never kept). JuraCore wins whenever it answers. The whole old
   path lives in `addon/legacy-server.js` (background) and `addon/legacy-popup.js` (popup), which
   answer in the shapes background.js gives for JuraCore, so `content.js` and `popup.js` stay one
-  each; every hook elsewhere is marked `bridge:`. On the old server the extension behaves as
-  0.27.2 did: `/sync` with `since` (the cursor carries the session and `next`), the viewer's mine as
+  each; every hook elsewhere is marked `bridge:`. The old server gets
+  `/sync` with `since` (the cursor carries the session and `next`), the viewer's mine as
   `/sync`'s `mine` until the mining log names its nonce, the deck rows on the holder's syncs,
   `/clip` for the Downloads fallback, the update badge, notification and banner (`POST /update`),
   and the Start button through the `shisuko` host when the `juracore` host is not registered.
-  `serverUrl` is held to loopback as `coreUrl` is (`legacyBase()`). On Linux
-  (`runtime.getPlatformInfo()`), while the old server answers, the popup's `#juracore-banner` and one
-  notification per extension version (`NAG_KEY`) say Shisu-ko moved and link to `docs/juracore.md`
-  (`MIGRATION_URL`); never on Windows or macOS, never while JuraCore answers. With nothing answering
-  the status line names JuraCore on Linux and the old server elsewhere (`offlineText()`). Tests:
+  `serverUrl` is held to loopback as `coreUrl` is (`legacyBase()`). While the old server answers on
+  x86-64 Windows or Linux, the popup's `#juracore-banner` and one notification per extension version
+  (`NAG_KEY`) point to `docs/juracore.md` (`MIGRATION_URL`). Platform information
+  (`runtime.getPlatformInfo()`, `supportsJuraCore()`) guides the offline text and migration prompt.
+  The old server's opt-in mining context travels through `anki.context`. Tests:
   `addon/tests/legacy.test.js` with `_fakeLegacy.js`, the bridge section of `popup.test.js`, and the
   smoke's fixture old server. The portal's bridge is `portal/legacy.py` (below).
 - The extension speaks JuraCore's API v1 (`addon/background.js`) and, through the bridge alone,
@@ -154,18 +155,30 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   by a `CACHE_FORMAT` bump. Detail: `docs/dev/cue-building.md`, "Model text".
 - A failed audio fetch is retried by the server with exponential backoff (`retry_delay()`: 2 s
   doubling, harder after a 429, never longer than `--retry-after`, with jitter) only while a client
-  syncs the video, and only when `fetch_error_kind()` calls it transient. A permanent error (private,
-  removed, members-only, a sign-in wall with no cookies sent) is never retried automatically, and
-  the language refusal stays a `ready` session, never an error. `/sync` adds `retrying` and
-  `retry_in` to an errored session's answer only. Detail: `docs/dev/server-runtime.md`.
+  syncs the video, and only when `record_failure()` leaves it transient: that is
+  `fetch_error_kind()`'s verdict, except that the first `PlayerUnreadable` in a row gets the
+  ordinary retry (`PLAYER_STRIKES`, `Session.unreadable`). A permanent error (private, removed,
+  members-only, a sign-in wall with no cookies sent, a YouTube player this yt-dlp cannot read on
+  the second attempt in a row) is never retried automatically, and the language refusal stays a
+  `ready` session, never an error. `/sync` adds `retrying` and `retry_in` to an errored session's
+  answer only. Detail: `docs/dev/server-runtime.md`.
+- `server/requirements.txt`'s yt-dlp floor is `YTDLP_MIN_VERSION` (`test_ytdlp_version.py`), and
+  it is how a release brings a newer yt-dlp: `update.py` installs the requirements when the file
+  changes and at any update step that finds an older yt-dlp (`ensure_ytdlp()`; `--no-update` and
+  `SHISUKO_NO_UPDATE` skip it with the rest). Raise it when YouTube outruns the installed one,
+  together with the flake's `ytDlpVersion` and its hash while the locked nixpkgs is older. yt-dlp
+  has needed Python 3.11 since 2026.10.26: setup, `update.py` (`MIN_PYTHON`) and CI's oldest Python
+  follow `YTDLP_MIN_PYTHON`. But environments made before 0.30.0 may run 3.10 until setup runs
+  again, and the launchers start `update.py` and `server.py` with it: both must keep loading on
+  3.10, to say how to get out (CI's `old-environment` job).
 - The add-on never installs itself: no `update_url`, no `.xpi` download or install
   (`addon/tests/settings.test.js`); its updates come from addons.mozilla.org. The extension makes
   no remote request: its `fetch()` calls go to JuraCore (`coreRequest()`) and, in the bridge, to the
   old server (`legacyRequest()`, `legacyClip()`), both on loopback, and its one WebSocket is
   JuraCore's event stream at `coreBase()` (`keepEvents()`); the only remote addresses in the
   code are the release page and the migration page, links opened on a click (`settings.test.js`,
-  and `scripts/browser-smoke.mjs`'s request log). It checks for no update of JuraCore, which Nix or
-  the viewer updates. The old server's daily anonymous `GET` of GitHub's `releases/latest`
+  and `scripts/browser-smoke.mjs`'s request log). JuraCore's desktop program handles its own
+  terminal update check. The old server's daily anonymous `GET` of GitHub's `releases/latest`
   (`UpdateChecker`, `/health`'s `latest`) feeds the bridge's badge, notification and banner while
   that server answers; `docs/amo/` states both. On Chrome, the package carries no `key` or
   `update_url` (`scripts/tests/build.test.mjs`), a Web Store install is updated by the store
@@ -173,9 +186,8 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   by the viewer loading a newer one; this has no counterpart in `docs/amo/`, which is the AMO
   listing's text.
 - The Start button asks the native host `juracore` (`NATIVE_HOST` in `background.js`), which
-  JuraCore's Linux installer or Nix setup registers and which launches the installed JuraCore
-  with fixed arguments (the user service when installed, else `juracore serve`). Windows and
-  macOS use the Shisu-ko server. See JuraCore's `docs/install.md` for registration. When
+  the Windows and Linux installers or Nix setup register. It launches the installed JuraCore
+  with fixed arguments. See JuraCore's `docs/install.md` for registration. When
   the browser says `juracore` is not registered, the bridge asks the old native host
   (`server/native_host.py`, name `shisuko`, `LEGACY_NATIVE_HOST`). It answers only `status` and `start`. It
   never takes a path or program from a message; it runs only the checkout's own
@@ -264,12 +276,15 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   `anki_sync: {state, last, error}`. The extension's `enabled` has no say in it. Detail:
   `docs/dev/server-runtime.md`, "How the Anki sync after mining works".
 - The server attaches; the extension never writes to Anki. `Miner` in `server.py` gives a note
-  Yomitan made its line's audio and picture, in empty fields only. The one write into a filled
-  field is `grow_sentence()`: a sentence that is a fragment of the matched cue (Yomitan cuts at
+  Yomitan made its line's audio and picture, in empty fields only. The writes into a filled field
+  are two. `grow_sentence()`: a sentence that is a fragment of the matched cue (Yomitan cuts at
   。！？) becomes the cue's row, escaped, with Yomitan's `<b>` kept and never past the newline
-  seam; any other text stays. A field that changed between the first read and the write is never
-  written. With JuraCore the same rules are JuraCore's: the extension registers the elected tab's
-  session for enrichment (`PUT /v1/sessions/{id}/anki`, the popup's fields as `ankiForSync()`
+  seam. With `/sync`'s opt-in `anki.context` (`Miner.mining_context()`), it places the
+  sentence between nearby cues (`mining_neighbors()`, within `MINE_CONTEXT_GAP`, respecting
+  newline seams). It writes the expanded sentence together with the clip of the same span.
+  If either field changed meanwhile, the other gets what the cue alone gives. A field that
+  changed between read and write stays as it is. The bridge sends the viewer's mine as
+  `/sync`'s `mine`. With JuraCore, the extension registers the elected tab's session for enrichment (`PUT /v1/sessions/{id}/anki`, the popup's fields as `ankiForSync()`
   builds them; `DELETE` when it sends none; every sync is the heartbeat), and the viewer's own mine
   is `POST /v1/actions/anki.mine` (`mineCue()` / `pumpMine()` in `content.js`): one 128-bit hex
   operation id per user action, repeated with the same body while JuraCore answers 202, `attach:
@@ -483,10 +498,14 @@ lines of 3 videos; `Miner.attach_new()` matches a fresh note to a watched sessio
 (`best_cue()`, the port of 0.21.1's `match.js`, `MIN_SIMILARITY` 0.6) and `Miner.attach()` writes
 its empty fields, with the media made ahead or, failing that, made then; `Miner.mine_now()` takes
 `/sync`'s `mine`; `FrameGrabber` takes the picture from YouTube's stream, in bounded ranges
-(`FRAME_REQUEST_SIZE`: googlevideo trickles an open-ended one). A mined card gets exactly the cue:
-`Miner.clip()` cuts that cue's start to end, `grow_sentence()` grows Yomitan's fragment to that cue
-and no further, and cues are never rejoined by `seg`. In `content.js`, `ankiForSync()` builds the
-session's enrichment registration, which `registerEnrichment()` in `background.js` sends;
+(`FRAME_REQUEST_SIZE`: googlevideo trickles an open-ended one), or, when that stream will not
+open, from the HLS media playlist's segment at that time (`hls_frame_segments()`,
+`HlsFrameSource`: one whole segment, at most `FRAME_HLS_MAX_BYTES`). A mined card gets exactly the
+cue unless `anki.context` asks for the cues either side: `Miner.clip()` cuts that cue's start to
+end, `grow_sentence()` grows Yomitan's fragment to that cue and no further, and cues are never
+rejoined by `seg`. The bridge translates the mine to `/sync`.
+In `content.js`, `ankiForSync()` builds the session's enrichment registration.
+`registerEnrichment()` in `background.js` sends it.
 `mineCue()` / `mineRequest()` / `pumpMine()` / `takeMine()` drive one `POST /v1/actions/anki.mine` operation.
 
 **Word colours** (`docs/dev/word-colours.md`). `DeckIndexes` / `DeckIndex` in `server.py` read
@@ -650,7 +669,9 @@ Full text: `docs/dev/invariants-and-gotchas.md`.
   lacks it, and a span for tate-chu-yoko would break `renderText()`'s one-span rule.
 - Hugging Face's xet backend stalled on Windows; the server sets `HF_HUB_DISABLE_XET=1`, plus
   `HF_HUB_VERBOSITY=error` and `HF_HUB_DISABLE_SYMLINKS_WARNING=1` before the import.
-- yt-dlp needs a JavaScript runtime (Deno preferred, Node 20+ works) for YouTube.
+- yt-dlp needs a JavaScript runtime for YouTube: Deno 2.3+ (preferred) or Node.js 22+; it skips an
+  older one as if it were missing. And it has needed Python 3.11 since 2026.10.26, so setup takes
+  no older one (`YTDLP_MIN_PYTHON`).
 - YouTube's "Sign in to confirm you're not a bot" needs a signed-in browser's cookies: the Start
   button passes no cookie option (its Start server options cannot name one), so the browser lives in `config.json` (`cookies_from_browser`), never
   taken in the Docker image (`SHISUKO_CONTAINER`; toolbox and distrobox do take it). Offer
@@ -708,6 +729,8 @@ Full text: `docs/dev/invariants-and-gotchas.md`.
   the browser: a DRM-protected video, or one yt-dlp cannot resolve, gets the audio alone. A DRM,
   live or no-stream verdict is kept for the stream's 4 hours; any other failed resolve for
   `FRAME_RETRY` (10 min), so a bot check or a network blip does not cost the afternoon's pictures.
+  A direct URL can answer 403 while the same video's HLS playlist serves the frame (two of four
+  anonymous resolves on 2026-11-28): the grabber then cuts it from the HLS segment at that time.
 - The native server and the container both use port 8790; run one at a time.
 - Firefox and Chrome run a `.cmd` native host through `cmd.exe`: the wrapper must print nothing
   (`@echo off` first), the host must accept the browsers' arguments (Firefox's two, Chrome's origin

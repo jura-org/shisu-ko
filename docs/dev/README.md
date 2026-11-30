@@ -25,7 +25,8 @@ server. Delete the bridge with `server/`; it is built to come out in one piece.
   the old cue id, the operation id the nonce) and answers 202 until the log names the nonce; the
   outcome maps onto JuraCore's (`unreachable`/`off` are `anki_unavailable`, `no_cue` is
   `stale_item`, `filled` is `nothing_to_fill`). A card template is JuraCore's: the popup hides the
-  field while the old server answers, and a saved one fills the newest card there.
+  field while the old server answers and fills the newest card there. The neighbouring-subtitles
+  setting applies to the old server's `anki.context`.
 - **Popup.** `addon/legacy-popup.js` holds 0.27.2's update flow and banner, the "Server online"
   words and the move-to-JuraCore banner. `popup.js` calls it at four marked places.
 - **The nag.** On x86-64 Windows or Linux, while the old server answers: the popup banner and one notification per

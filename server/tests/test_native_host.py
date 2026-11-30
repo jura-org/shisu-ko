@@ -1383,7 +1383,7 @@ def test_wrappers_run_the_host_and_nothing_else():
     assert not re.search(rb"(?im)^\s*setlocal", probe), "PY is set for the caller, so no setlocal"
     assert b"echo " not in probe.lower().replace(b"@echo off", b""), "the probe may not print either"
     assert b'for %%C in ("py -3" "python" "python3")' in probe
-    assert b"sys.version_info < (3, 10)" in probe
+    assert b"sys.version_info < (3, 11)" in probe  # YTDLP_MIN_PYTHON (test_ytdlp_version.py)
     sh = (SERVER_DIR / "native-host.sh").read_bytes()
     assert sh.startswith(b"#!/usr/bin/env bash\n") and b"\r" not in sh
     assert b'PY="${HOME}/.shisu-ko/venv/bin/python"\n' in sh
@@ -1398,7 +1398,9 @@ def test_setup_cmd_uses_the_python_the_probe_found():
     setup = (SERVER_DIR / "setup.cmd").read_bytes()
     assert b"\n" not in setup.replace(b"\r\n", b"")
     assert b"where python" not in setup
-    assert b'call "%~dp0find-python.cmd"\r\nif not defined PY (' in setup
+    assert b'call "%~dp0find-python.cmd"\r\n' in setup and b'\r\nif not defined PY (\r\n' in setup
+    # A Python that runs but is too old gets words of its own, not the Store shortcut's.
+    assert b'if not defined PY if defined OLDPY (' in setup and b'%OLDPY% --version' in setup
     assert b"App execution aliases" in setup, "the message names the Windows setting that hides Python"
     assert b'%PY% -m venv "%VENV%"' in setup and b'python -m venv' not in setup
 
@@ -1430,7 +1432,7 @@ def test_find_python_runs_the_candidates_instead_of_trusting_where(tmp_path):
     # A real interpreter reachable only as `python` (no py launcher on this PATH) is chosen.
     (stub / "python.cmd").write_bytes(f'@"{sys.executable}" %*\r\n'.encode())
     assert _probe_with(str(stub), tmp_path) == "python"
-    # One that runs but is older than 3.10 is refused like a missing one.
+    # One that runs but is older than 3.11 is refused like a missing one.
     (stub / "python.cmd").write_bytes(b'@if "%~1"=="-c" exit /b 1\r\n@exit /b 0\r\n')
     assert _probe_with(str(stub), tmp_path) == ""
     # With the machine's own PATH something runs, and the launcher wins when it is there.

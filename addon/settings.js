@@ -32,6 +32,7 @@ const SHISUKO_DEFAULT_SETTINGS = Object.freeze({
   // Fullscreen keeps every dock inside the video without changing the setting.
   subDock: "video-bottom",
   subPosition: 11, // % of the player height between the bottom edge and the subtitle box (video-bottom)
+  subFixedBottom: false, // video-bottom: keep the height when YouTube's controls fade out, instead of dropping
   subFont: "default", // "default" | "rounded" | "mincho" | "gothic-bold"
   // A font family installed on this computer, put in front of the preset's stack; the preset
   // stays the fallback and still decides the weight. Empty means the preset alone.
@@ -39,6 +40,8 @@ const SHISUKO_DEFAULT_SETTINGS = Object.freeze({
   subTextColor: "#ffffff",
   subBackgroundOpacity: 72, // % alpha of the black box behind the text
   subOutline: false, // draw a black outline instead of relying on the box
+  showSubtitleGrip: true,
+  showMiningButtons: true,
   transcriptSide: "right", // "right" | "left"
   // transcription
   // The model JuraCore's session asks for, exactly (a name from its registry, GET /v1/models, or a
@@ -65,6 +68,7 @@ const SHISUKO_DEFAULT_SETTINGS = Object.freeze({
   // first field.
   ankiWordField: "",
   clipPaddingMs: 200,
+  includeMiningContext: false,
   clipFormat: "mp3",
   // The note field holding Yomitan's pitch accent ({pitch-accent-categories}, {pitch-accent-positions}
   // or {pitch-accents}); empty means the first field whose name contains "pitch" or "accent".

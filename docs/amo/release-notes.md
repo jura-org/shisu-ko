@@ -1,24 +1,25 @@
 Not every release reaches this listing; https://github.com/Multysquid/shisu-ko/releases has them all, with full notes. What changed since 0.7.0:
 
-- 0.30.0: The extension and phone portal support JuraCore on x86-64 Windows and Linux. The Shisu-ko server still works. Mining reports missing fields.
-- 0.29.1: updates preserve executable files. The popup gives Docker and Nix update commands.
-- 0.29.0: the popup lists startup options and identifies other servers. Firefox finds verbs joined to the next word.
-- 0.28.0: the server loads the model on demand and frees it after use.
-- 0.27.0 to 0.27.2: the phone portal keeps your watch history; vertical subtitles stand digits upright; kotoba-whisper and Kitsune models run.
+- 0.31.0: Shisu-ko and the phone portal work with JuraCore on x86-64 Windows and Linux. The Shisu-ko server still works. JuraCore can mine from a card template and report missing fields.
+- 0.30.0: subtitles on YouTube's November players again (yt-dlp 2026.11.23, Python 3.11+). A mined card can take the lines either side, and its picture survives a refused stream; the subtitle can stay put when the controls hide; the grip and mining buttons can be hidden.
+- 0.29.1: later updates keep run.sh executable; the popup says how to update in Docker or Nix.
+- 0.29.0: the popup lists startup options and flags other servers. Firefox finds verbs joined to the next word.
+- 0.28.0: the server holds its model only while a video needs it.
+- 0.27.0 to 0.27.2: portal watch history, upright digits in vertical subtitles, and fixes for kotoba-whisper and Kitsune.
 - 0.26.1: on an NVIDIA GPU the server transcribes 3 minutes ahead, not 15.
 - 0.26.0: the phone portal gets landscape mode, double tap to skip lines, swipe actions and your YouTube history.
 - 0.25.0: a Yomitan card gets its line's audio and picture in about a second.
-- 0.24.0: the server, not the extension, looks for a newer release, once a day. Without Anki, a mine saves the line's audio and picture to Downloads again.
-- 0.21.1 to 0.23.0: the server syncs Anki after mining, gives a Yomitan card its line's audio and picture (Alt+Shift+M too) and reads your deck for the word colours.
-- 0.21.0: a creator's Japanese subtitles show, timed by Whisper.
-- 0.19.1, 0.19.2: subtitles for speech the voice detector misses and for long songs.
+- 0.24.0: the server checks daily for updates; without Anki, a mine saves to Downloads again.
+- 0.21.1 to 0.23.0: the server syncs Anki after mining, fills a Yomitan card's audio and picture and reads your deck for word colours.
+- 0.21.0: a Japanese video with its creator's subtitles shows their text, timed by Whisper.
+- 0.19.1, 0.19.2: subtitles for speech the voice detector misses.
 - 0.19.0: a phone portal: subtitles, lookups, mining on a phone.
 - 0.18.0: drag the subtitle above or below the video, or beside it in vertical text.
 - 0.17.0: an Apple Silicon Mac transcribes on its own GPU; a video in another language is skipped before it downloads.
 - 0.16.0: Kitsune-Transcribe models beside Whisper, small and Japanese-only; setup installs PyTorch for them.
-- 0.15.0: Whisper on an AMD graphics card (experimental; 0.17.1: --ignore-old-graphics for older ones); setup remembers which browser's cookies to send.
+- 0.15.0: Whisper on an AMD graphics card (experimental); setup remembers which browser's cookies to send.
 - 0.14.6: mining finds the fields in any case; "Particles count as known" covers grammar words too.
 - 0.14.5: word colours show only what your Anki deck says; particles, names and Latin text get one only by switches, off by default.
-- 0.14.0: your own known words (Alt+Shift+K); particles, katakana, names and Latin text can be coloured; a noun's card colours its する forms; 0.14.3: Alt+Shift+H hides the status badge; 0.14.4: speech Whisper skipped is filled in.
-- 0.10 to 0.13: word colours by each word's Anki card state and a pitch accent overbar, both off by default; only the tab you are watching is transcribed; sung lyrics get subtitles; lines are whole sentences; a mined card gets the line on screen; Left steps back a line; the popup offers server updates.
+- 0.14.0: your own known words (Alt+Shift+K); particles, katakana, names and Latin text can be coloured; 0.14.3: Alt+Shift+H hides the status badge; 0.14.4: speech Whisper skipped is filled in.
+- 0.10 to 0.13: word colours by Anki card state and a pitch accent overbar; only the watched tab is transcribed; sung lyrics get subtitles; lines are whole sentences; a mined card gets the line on screen; Left steps back a line.
 - Also: live streams; a master switch (Alt+Shift+S); the model picked in the popup; any installed font for the subtitles; Chrome support.

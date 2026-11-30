@@ -7,9 +7,39 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # A copy of this file on its own (a zip browsed as a folder, a stray copy) has no siblings.
 [ -f "${HERE}/server.py" ] || { echo "This script is running on its own, without the rest of Shisu-ko: extract the whole zip first, then start server/setup.sh from the extracted folder."; exit 1; }
 
-command -v python3 >/dev/null 2>&1 || { echo "python3 (3.10+) is required"; exit 1; }
+# A Python 3.11 or newer, which yt-dlp has needed since 2026.10.26 (YTDLP_MIN_PYTHON in server.py):
+# python3 first, then the versioned names a system with an older python3 installs beside it
+# (Ubuntu 22.04's python3 is 3.10, and apt has python3.11 and python3.11-venv for it).
+PY=""
+for candidate in python3 python3.14 python3.13 python3.12 python3.11; do
+  if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+    PY="$candidate"
+    break
+  fi
+done
+[ -n "$PY" ] || { echo "Python 3.11 or newer is required (yt-dlp needs it), and none was found as python3 or python3.11 to python3.14 (on Debian and Ubuntu: sudo apt install python3.11 python3.11-venv)."; exit 1; }
 mkdir -p "${ROOT}/cache" "${ROOT}/models"
-[ -x "${VENV}/bin/python" ] || python3 -m venv "${VENV}"
+# venv seeds pip with ensurepip, which Debian and Ubuntu ship apart, in the Python's venv package:
+# without it venv stops halfway and leaves an environment with no pip. Asked before VENV is touched.
+need_ensurepip() {
+  "$PY" -c 'import ensurepip' 2>/dev/null && return 0
+  echo "${PY} cannot make a Python environment: it has no ensurepip. On Debian and Ubuntu install its venv package (sudo apt install ${PY}-venv), then run setup.sh again."
+  exit 1
+}
+# An environment made with an older Python gets no yt-dlp that downloads from YouTube today, so it is
+# made again with PY, and so is one without pip (an earlier setup stopped while making it) or whose
+# Python is gone: venv --clear empties the folder and builds it anew, and the models, the cue cache
+# and config.json live next to it, not in it.
+if [ -e "${VENV}/pyvenv.cfg" ] && ! "${VENV}/bin/python" -c 'import sys, pip; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+  need_ensurepip
+  echo "The environment in ${VENV} runs a Python older than 3.11, which yt-dlp needs now, or cannot install packages."
+  echo "Making it again with ${PY}; every package is installed anew ..."
+  "$PY" -m venv --clear "${VENV}"
+fi
+if [ ! -x "${VENV}/bin/python" ]; then
+  need_ensurepip
+  "$PY" -m venv "${VENV}"
+fi
 "${VENV}/bin/python" -m pip install --upgrade pip
 "${VENV}/bin/python" -m pip install -r "${HERE}/requirements.txt"
 if command -v nvidia-smi >/dev/null 2>&1; then

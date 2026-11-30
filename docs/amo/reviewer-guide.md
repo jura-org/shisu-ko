@@ -3,15 +3,16 @@ version (reviewer-notes.md, AMO takes at most 3,000 characters) are a summary th
 
 WHAT THE ADD-ON IS
 
-Since 0.30.0 the extension's main partner is JuraCore (x86-64 Windows and Linux), a local daemon on http://127.0.0.1:8780 that does what the server below did. At each
+Since 0.31.0 the extension can use JuraCore (x86-64 Windows and Linux), a local daemon on
+http://127.0.0.1:8780. At each
 check the extension asks JuraCore's /v1/info first and the server's /health only when JuraCore
 does not answer, and uses whichever answered (JuraCore when both do). JuraCore lets the extension
 in only after the user approves it (`juracore clients approve`), and gets its key only after it
 proved itself with a nonce. Everything below about the server holds for the server path; with
 JuraCore the same data goes to JuraCore's API v1 instead (docs/amo/privacy-policy.md lists it).
 addon/legacy-server.js and addon/legacy-popup.js hold the server path and go when the server
-does. If you have access to the private JuraCore release, install and start it (docs/juracore.md),
-open the popup ("Waiting for access"), and approve the request in the tray or run
+does. For the JuraCore test, follow the install guide (docs/juracore.md) when the installer is
+available, then open the popup ("Waiting for access"), and approve the request in the tray or run
 `juracore clients approve <id> --always`. The popup reads "JuraCore online". You can also test
 subtitles with the Shisu-ko server as below. The extension has no control over JuraCore's own
 terminal updater.
@@ -59,7 +60,7 @@ HOW TO TEST (about 10 minutes, no GPU or account needed)
 
 The demo recording in the README shows the expected behaviour: https://github.com/Multysquid/shisu-ko
 
-1. Get the server (Ubuntu 24.04, Python 3.10+, Node 20+ on PATH for yt-dlp):
+1. Get the server (Ubuntu 24.04, Python 3.11+, Deno 2.3+ or Node 22+ on PATH for yt-dlp):
      git clone https://github.com/Multysquid/shisu-ko && cd shisu-ko
      bash server/setup.sh          # creates ~/.shisu-ko/venv and installs faster-whisper, yt-dlp, numpy
                                    # (if it stops at "venv": sudo apt install python3-venv);
@@ -216,7 +217,7 @@ PERMISSIONS
   the manifest has no update_url, so updates of the extension come from addons.mozilla.org.
 - nativeMessaging (optional_permissions; requested with browser.permissions.request from the
   click on the popup's "Start server" button, which is shown only while the companion server
-  does not answer): background.js first sends {cmd: "start"} to "juracore". Its Linux host starts the installed JuraCore with fixed arguments. If that host is unregistered, the extension asks "shisuko"
+  does not answer): background.js first sends {cmd: "start"} to "juracore". The Windows and Linux hosts start the installed JuraCore with fixed arguments. If that host is unregistered, the extension asks "shisuko"
   with browser.runtime.sendNativeMessage. That host is server/native_host.py in the same
   repository (Python standard library only), registered for this extension id by the server's
   setup script, and it can do exactly one thing: start the companion server's own launcher
@@ -247,7 +248,8 @@ CODE THAT MAY NEED A WORD
 - background.js, apiRequest(): the requests to the server (saveMine's GET /clip, above, aside), POST /sync with
   {video_id, url, t, paused, since, model, anki, mined_since} and, after the viewer's mine,
   mine: {cue_id, nonce, session} until the server answers it (anki is the popup's field names,
-  padding and clip format; the answer's mined lists what the server wrote, which the content
+  padding and clip format, and context: true while "Include neighbouring subtitles in a mined
+  card" is on; the answer's mined lists what the server wrote, which the content
   script toasts; see docs/dev/mining.md), GET /health
   (the popup's status line, every 2 s while it is open; once at browser start and at install
   or update of the extension, from startupCheck(), for the badge and the start-up notification,

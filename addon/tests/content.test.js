@@ -890,6 +890,33 @@ test("updateStatus keeps a failed session in front of a model notice and of a mi
 
 const GOTHIC = '"Noto Sans JP", "Noto Sans CJK JP", "Yu Gothic UI", "Yu Gothic", "Meiryo", "Hiragino Sans", sans-serif';
 
+test("the bottom subtitle clears YouTube's controls, and drops once they hide unless told to stay put", () => {
+  const { api: { applyStyleSettings } } = loadContent();
+  const properties = new Map();
+  const root = { style: { setProperty: (k, v) => properties.set(k, v) }, classList: { toggle() {} } };
+  const place = () => [properties.get("--shisuko-sub-bottom"), properties.get("--shisuko-sub-bottom-autohide")];
+  applyStyleSettings(root, { subPosition: 11 });
+  assert.deepEqual(place(), ["max(11%, 60px)", "4%"]);
+  applyStyleSettings(root, { subPosition: 11, subFixedBottom: true });
+  assert.deepEqual(place(), ["max(11%, 60px)", "max(11%, 60px)"]);
+  applyStyleSettings(root, { subPosition: 2, subFixedBottom: "yes" }); // only true holds it
+  assert.deepEqual(place(), ["max(2%, 60px)", "2%"]);
+  applyStyleSettings(root, { subPosition: "40%; color: red", subFixedBottom: true }); // a non-number is the default
+  assert.deepEqual(place(), ["max(11%, 60px)", "max(11%, 60px)"]);
+});
+
+test("the grip and the mining buttons can be hidden independently", () => {
+  const { api: { applyStyleSettings } } = loadContent();
+  const hidden = new Map();
+  const root = { style: { setProperty() {} }, classList: { toggle: (k, v) => hidden.set(k, v) } };
+  applyStyleSettings(root, { showSubtitleGrip: false, showMiningButtons: true });
+  assert.equal(hidden.get("shisuko-hide-drag-grip"), true);
+  assert.equal(hidden.get("shisuko-hide-mining-buttons"), false);
+  applyStyleSettings(root, { showSubtitleGrip: true, showMiningButtons: false });
+  assert.equal(hidden.get("shisuko-hide-drag-grip"), false);
+  assert.equal(hidden.get("shisuko-hide-mining-buttons"), true);
+});
+
 test("fontStack puts an installed family in front of the preset's stack", () => {
   const { api } = loadContent();
   assert.equal(api.fontStack("default", "Yu Gothic UI"), `"Yu Gothic UI", ${GOTHIC}`);
@@ -3486,7 +3513,11 @@ test("dockLayout keeps video-bottom and video-top inside the player, top at 6% a
   const { api } = loadContent();
   const bottom = plain(api.dockLayout("video-bottom", PLAYER, WIDE, { fontPx: 20, bottomPct: 11 }));
   assert.deepEqual([bottom.dock, bottom.outside, bottom.vertical], ["video-bottom", false, false]);
-  assert.equal(bottom.rect.top + bottom.rect.height, 60 + 540 * 0.89);
+  assert.equal(bottom.rect.top + bottom.rect.height, 60 + 540 - 60); // 11% is 59.4 px: the controls' 60 px win
+  const tall = plain(api.dockLayout("video-bottom", { ...PLAYER, height: 900 }, WIDE, { fontPx: 20, bottomPct: 11 }));
+  assert.equal(tall.rect.top + tall.rect.height, 60 + 900 * 0.89);
+  const short = plain(api.dockLayout("video-bottom", { ...PLAYER, height: 240 }, WIDE, { fontPx: 20, bottomPct: 30 }));
+  assert.equal(short.rect.top + short.rect.height, 60 + 240 - 72);
   const top = plain(api.dockLayout("video-top", PLAYER, WIDE, { fontPx: 20, transcript: "right" }));
   assert.deepEqual([top.dock, top.outside, top.vertical], ["video-top", false, false]);
   assert.equal(top.rect.top, 60 + 540 * 0.06);
@@ -3702,6 +3733,8 @@ test("ankiForSync builds the enrichment registration from the popup's fields and
   });
   assert.equal(api.ankiForSync({ clipPaddingMs: "junk", clipFormat: "ogg" }).audio.pad_ms, 0);
   assert.equal(api.ankiForSync({ clipFormat: "ogg" }).audio.format, "mp3");
+  assert.equal(api.ankiForSync({ includeMiningContext: true }).context, true);
+  assert.equal(api.ankiForSync({ includeMiningContext: false }).context, undefined);
 });
 
 test("an operation id is 128 random bits as hex, new for every mine", () => {

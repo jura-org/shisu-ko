@@ -38,8 +38,8 @@ models that run on an NVIDIA graphics card or on the CPU.
 You also need:
 
 - Firefox 140 or newer, or Chrome 120 or newer.
-- For the Shisu-ko server, Python 3.10 or newer and Node.js 20+ or Deno. Nix on x86-64 Linux
-  and Docker also work.
+- The Shisu-ko server needs Python 3.11 or newer, and Deno 2.3+ or Node.js 22+ (yt-dlp needs one
+  of them for YouTube). Nix (on x86-64 Linux) and Docker work too.
 - Optional: [Yomitan](https://yomitan.wiki/) to look words up, and [Anki](https://apps.ankiweb.net/)
   with the [AnkiConnect](https://ankiweb.net/shared/info/2055492159) add-on for mining.
 
@@ -51,18 +51,17 @@ You also need:
 
 ### 1. Start the backend
 
-**Windows and Linux (x86-64):** [Install and start JuraCore](docs/juracore.md) if you have access
-to the release. Open the extension popup and approve its request in the JuraCore tray or with
-`juracore clients approve <request id> --always`. The popup changes from **Waiting for access**
-to **JuraCore online**.
+**Windows and Linux (x86-64):** [Check for the JuraCore installer](docs/juracore.md). After starting
+JuraCore, open the extension popup and approve the request in JuraCore's tray, settings or
+terminal. The popup changes from **Waiting for access** to **JuraCore online**.
 
 **macOS, ARM and anyone without the JuraCore installer:** Use the Shisu-ko server where it runs.
 The extension keeps working with it.
 
 #### Shisu-ko server
 
-First install [Python](https://www.python.org/downloads/) 3.10 or newer, and
-[Deno](https://deno.com/) or [Node.js](https://nodejs.org/) 20 or newer. On Windows, tick
+First install [Python](https://www.python.org/downloads/) 3.11 or newer, and
+[Deno](https://deno.com/) 2.3 or newer or [Node.js](https://nodejs.org/) 22 or newer. On Windows, tick
 **Add python.exe to PATH** in Python's installer.
 
 Then get Shisu-ko, into a folder you will keep. Either download **Source code (zip)** from the
@@ -119,8 +118,9 @@ the line's audio and a picture of the video. See [Sentence mining](docs/guide.md
   in the popup's **Start server options** field, none by default; the **?** beside the field
   lists every option it takes, and [the server options](docs/server.md#server-options) say more.
 - **The Start JuraCore button.** JuraCore's installer registers the `juracore` native host.
-  It starts the user service when installed, or runs `juracore serve` otherwise. If the host is
-  unregistered, the popup tries the old `shisuko` launcher.
+  On Linux it starts the user service when installed, or runs `juracore serve`. On Windows it
+  starts the tray. You can also open JuraCore from the Start menu. If the host is unregistered, Shisu-ko tries the
+  old `shisuko` launcher.
 - **Stopping.** Close the server's window, or press Ctrl+C in it. On Linux and macOS, a server the
   button started has no window.
 

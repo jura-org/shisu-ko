@@ -26,7 +26,7 @@ function legacyOfflineText(os) {
 }
 const CORE_OFFLINE_TEXT = "JuraCore is not running. Start it from the Shisu-ko popup, or install it";
 // The page the nag links to: how to move from the old server to JuraCore.
-const MIGRATION_URL = "https://github.com/Multysquid/shisu-ko/blob/v0.30.0/docs/juracore.md";
+const MIGRATION_URL = "https://github.com/Multysquid/shisu-ko/blob/v0.31.0/docs/juracore.md";
 const NAG_NOTIFICATION = "shisuko-juracore";
 const NAG_KEY = "juracoreNagShown"; // storage.local: the extension version the nag was shown for
 
@@ -196,6 +196,7 @@ function legacyAnki(anki) {
   const name = (value) => (typeof value === "string" ? value.trim() : "");
   return {
     auto: !!anki.auto,
+    ...(anki.context === true ? { context: true } : {}),
     picture: name(fields.picture),
     audio: name(fields.sentence_audio),
     sentence: name(fields.sentence),
