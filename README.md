@@ -5,13 +5,12 @@
 Live Japanese subtitles for YouTube in Firefox and Chrome: transcribed locally,
 readable with [Yomitan](https://yomitan.wiki/).
 
+> [!NOTE]
+> **Shisu-ko 0.31.0 works with JuraCore on x86-64 Windows and Linux.** JuraCore transcribes the audio on your computer. The extension and phone portal show the subtitles. Existing Shisu-ko server installations still work. [Set up JuraCore for Shisu-ko](docs/juracore.md).
+
 ![Shisu-ko on a YouTube video: hovering a subtitle pauses the video, Yomitan looks up シルバーウィーク, adding the card makes Shisu-ko attach the frame and the sentence audio, and Anki shows the finished card](docs/demo.gif)
 
 [with sound](docs/demo.mp4).
-
-Shisu-ko works as a pair of applications. For one there is a server that transcribes audio via an
-ASR model of the user's choosing; additionally there is the Firefox or Chrome addon that allows the
-server to send the transcriptions to the local browser and display them.
 
 **[Install](#install)** · [Using it](#using-shisu-ko) ·
 [Sentence mining](docs/guide.md#sentence-mining) · [Word colours](#word-colours) ·
