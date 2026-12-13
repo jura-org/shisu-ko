@@ -201,7 +201,11 @@ class FakeCore:
             return 200, {"notes": self.notes, "mines": [r["body"] for r in self.sent("POST", "/v1/actions/anki.mine")],
                          "sessions": len(self.sessions), "templates": self.templates,
                          "origins": [r["headers"].get("Origin") for r in self.log if r["path"].startswith("/v1/")]}
+        if route == ("POST", "/_fake/approve"):
+            self.decision = "approve"
+            return 200, {}
         if route == ("POST", "/_fake/revoke"):
+            self.decision = None
             self.tokens.clear()
             return 200, {}
         if route == ("POST", "/_fake/anki"):
@@ -709,10 +713,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", type=int, default=8781)
     parser.add_argument("--yomitan-port", type=int, default=0)
-    parser.add_argument("--approve-after", type=int, default=0)
+    parser.add_argument("--hold-approval", action="store_true")
     args = parser.parse_args()
     core = FakeCore()
-    core.approve_after = args.approve_after
+    if args.hold_approval:
+        core.decision = None
     start(core, args.port)
     if args.yomitan_port:
         server = ThreadingHTTPServer(("127.0.0.1", args.yomitan_port), yomitan_handler())

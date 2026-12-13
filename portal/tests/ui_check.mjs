@@ -83,7 +83,7 @@ function run(args, env = {}) {
 
 let browser;
 try {
-  run([join(HERE, "fake_core.py"), "--port", String(CORE), "--yomitan-port", String(YOMITAN), "--approve-after", "3"]);
+  run([join(HERE, "fake_core.py"), "--port", String(CORE), "--yomitan-port", String(YOMITAN), "--hold-approval"]);
   run([join(HERE, "..", "portal.py"), "--port", String(PORTAL), "--core", `127.0.0.1:${CORE}`, "--core-socket", "none", "--yomitan", `127.0.0.1:${YOMITAN}`],
     { SHISUKO_HOME: home });
   if (!(await until(() => fetch(`${BASE}/api/info`).then((r) => r.ok)))) throw new Error("the portal did not start");
@@ -101,12 +101,14 @@ try {
   await page.goto(BASE + "/");
   const waiting = await until(async () => {
     const text = await page.locator("#setup-list").innerText();
-    return /Allow “Shisu-ko portal” in JuraCore/.test(text) && text;
+    return /Allow “Shisu-ko portal” in JuraCore/.test(text)
+      && /juracore clients approve r_[0-9a-f]{32} --always/.test(text) && text;
   });
-  check("home says the portal waits for JuraCore access, with the approve command", waiting && /juracore clients approve r_[0-9a-f]{32} --always/.test(waiting));
+  check("home says the portal waits for JuraCore access, with the approve command", waiting, waiting || "");
   await page.screenshot({ path: join(SHOTS, "1-waiting-for-access.png") });
 
-  // 2. JuraCore approves (the fake, at its fourth poll): the hint goes by itself.
+  // 2. Approve after the page has shown the pending request.
+  await fake("/_fake/approve", "POST");
   const approved = await until(async () => {
     const text = await page.locator("#setup-list").innerText();
     return !/Allow/.test(text) && /card template/.test(text) && text;
@@ -202,7 +204,8 @@ try {
   check("after a revocation the page says it waits for JuraCore access", status, status || "");
   await page.locator("#set-status").scrollIntoViewIfNeeded();
   await page.screenshot({ path: join(SHOTS, "7-revoked-waiting.png") });
-  // The fake approves the new request: the subtitles come back by themselves.
+  // Approve the new request after the page has shown it.
+  await fake("/_fake/approve", "POST");
   const back = await until(async () => {
     const text = await page.locator("#set-status").innerText();
     return !/Waiting|Reconnecting/.test(text) && text;
