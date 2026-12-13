@@ -161,7 +161,9 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
   members-only, a sign-in wall with no cookies sent, a YouTube player this yt-dlp cannot read on
   the second attempt in a row) is never retried automatically, and the language refusal stays a
   `ready` session, never an error. `/sync` adds `retrying` and `retry_in` to an errored session's
-  answer only. Detail: `docs/dev/server-runtime.md`.
+  answer only. If yt-dlp reports expired cookies and both signed-in media requests return HTTP
+  403, `download_anonymous()` tries once in a temporary directory. A failed anonymous attempt
+  leaves the signed-in error and partial audio in place. Detail: `docs/dev/server-runtime.md`.
 - `server/requirements.txt`'s yt-dlp floor is `YTDLP_MIN_VERSION` (`test_ytdlp_version.py`), and
   it is how a release brings a newer yt-dlp: `update.py` installs the requirements when the file
   changes and at any update step that finds an older yt-dlp (`ensure_ytdlp()`; `--no-update` and
@@ -343,7 +345,7 @@ Full text and reasons: `docs/dev/invariants-and-gotchas.md`.
 - Runtime data lives in `~/.shisu-ko` (`SHISUKO_HOME` overrides it): `venv/`, `models/`, `cache/`,
   `config.json` (`write_config()`, `read_config()`, `resolve_default_model()`,
   `resolve_default_cookies()`: `model` and `cookies_from_browser`, the browser whose YouTube
-  cookies every download sends; the Docker image never takes the latter, `in_container()` is
+  cookies downloads send first; the Docker image never takes the latter, `in_container()` is
   `SHISUKO_CONTAINER` only, since toolbox and distrobox share the home folder's Firefox; and
   `engine`, whose `"rocm"` only a passed `server.py --probe-gpu` writes), `server-<port>.lock`,
   `server.log`, `update-check.json` (`UpdateChecker`), the AMD engine's `rocm/` (with its marker `shisuko-rocm.json`), `rocm-starts` and

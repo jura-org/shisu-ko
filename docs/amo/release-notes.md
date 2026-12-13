@@ -1,6 +1,6 @@
 Not every release reaches this listing; https://github.com/Multysquid/shisu-ko/releases has them all, with full notes. What changed since 0.7.0:
 
-- 0.31.0: Shisu-ko and the phone portal work with JuraCore on x86-64 Windows and Linux. The Shisu-ko server still works. JuraCore can mine from a card template and report missing fields.
+- 0.31.0: JuraCore on Windows and Linux x86-64, with card templates and missing-field reports. The Shisu-ko server updates yt-dlp and can retry audio without expired cookies.
 - 0.30.0: subtitles on YouTube's November players again (yt-dlp 2026.11.23, Python 3.11+). A mined card can take the lines either side, and its picture survives a refused stream; the subtitle can stay put when the controls hide; the grip and mining buttons can be hidden.
 - 0.29.1: later updates keep run.sh executable; the popup says how to update in Docker or Nix.
 - 0.29.0: the popup lists startup options and flags other servers. Firefox finds verbs joined to the next word.

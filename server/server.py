@@ -92,6 +92,7 @@ import struct
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import threading
 import time
 import unicodedata
@@ -2775,12 +2776,9 @@ def plan_window(s: Session, args) -> Optional[tuple]:
 
 # --------------------------------------------------------------------------- audio fetching
 
-# The oldest yt-dlp that downloads from YouTube as it is now. server/requirements.txt names the same
-# floor (test_ytdlp_version.py), and update.py installs it when that file changes and at any update
-# step that finds an older yt-dlp (not with --no-update). 2026.11.23 reads the players YouTube rolled out in November 2026
-# (b485e332 and others): every older challenge solver crashed on them ("a.addOnDisposeCallback is
-# not a function"), and each download then ended in "The page needs to be reloaded".
-YTDLP_MIN_VERSION = "2026.11.23"
+# The release floor for the YouTube downloader. requirements.txt names the same version and
+# update.py installs it when that file changes or the update step finds an older yt-dlp.
+YTDLP_MIN_VERSION = "2026.12.12"
 # yt-dlp has needed Python 3.11 since 2026.10.26: setup.cmd / find-python.cmd and setup.sh refuse an
 # older one, and CI's oldest Python is this one (test_ytdlp_version.py holds them together).
 YTDLP_MIN_PYTHON = (3, 11)
@@ -2956,6 +2954,7 @@ class YtdlpLogger:
         self.solver_error = ""  # the first runtime's own failure on the way, for the message
         self.player_load_failed = False  # ... because the player's script did not download: the network's
         self.no_runtime = False  # yt-dlp's (signed-out) word that it found no JavaScript runtime it supports
+        self.expired_cookies = False
 
     def note(self, msg) -> None:
         """Remember what yt-dlp said about YouTube's JavaScript challenge (UNSOLVED_PHRASES and the rest)."""
@@ -2969,6 +2968,8 @@ class YtdlpLogger:
             self.player_load_failed = self.player_load_failed or PLAYER_LOAD_PHRASE in low
         if NO_RUNTIME_PHRASE in low:
             self.no_runtime = True
+        if "youtube account cookies are no longer valid" in low:
+            self.expired_cookies = True
 
     def debug(self, msg):
         log.debug("yt-dlp: %s", msg)
@@ -3173,8 +3174,8 @@ def ytdlp_retry_sleep(n: int) -> float:
     return min(0.5 * 2 ** max(n, 0), 4.0)
 
 
-def find_cached_audio(video_id: str) -> Optional[Path]:
-    for p in CACHE_DIR.glob(f"{video_id}.*"):
+def find_cached_audio(video_id: str, directory: Optional[Path] = None) -> Optional[Path]:
+    for p in (directory if directory is not None else CACHE_DIR).glob(f"{video_id}.*"):
         if p.suffix.lower() in AUDIO_SUFFIXES and p.is_file() and p.stat().st_size > 0:
             return p
     return None
@@ -3547,6 +3548,8 @@ class Fetcher:
         url = f"https://www.youtube.com/watch?v={s.video_id}"
         state = {"fired": False, "abr": 0.0}  # shared with the progress hook below
         opts = self.ytdlp_options(s.video_id, self.progress_hook(s, state), resume)
+        cookies = self.cookies_note()
+        retry_anonymous = False
         logger = opts.get("logger")  # what yt-dlp said on the way: an unsolved challenge changes the verdict
         ydl = None  # its runtimes say whether a runtime is the remedy (usable_runtime())
         try:
@@ -3579,20 +3582,61 @@ class Fetcher:
                     # the formats left gets it, since those needed no solving.
                     if find_cached_audio(s.video_id) is None:
                         if unreadable_player(exc, logger) is not None or \
-                                fetch_error_kind(exc, self.cookies_note()) != "transient":
+                                fetch_error_kind(exc, cookies) != "transient":
                             raise
                         log.info("[%s] the download failed (%s); trying once more with fresh format URLs",
                                  s.video_id, exc)
-                        ydl.download([url])
+                        try:
+                            ydl.download([url])
+                        except Exception as fresh_error:  # noqa: BLE001
+                            media_403 = "unable to download video data: http error 403"
+                            retry_anonymous = (bool(cookies) and getattr(logger, "expired_cookies", False)
+                                               and media_403 in str(exc).lower()
+                                               and media_403 in str(fresh_error).lower()
+                                               and fetch_error_kind(fresh_error, cookies) == "transient")
+                            raise
             path = find_cached_audio(s.video_id)
             if path is None:
                 raise RuntimeError("yt-dlp finished but no audio file was produced")
             return path
         except Exception as exc:  # noqa: BLE001
             unreadable = unreadable_player(exc, logger, ydl)
-            if unreadable is None:
-                raise
-            raise unreadable from exc
+            if unreadable is not None:
+                raise unreadable from exc
+            if retry_anonymous:
+                log.info("[%s] YouTube rejected the cookies and refused the audio twice (403); trying without cookies",
+                         s.video_id)
+                try:
+                    path = self.download_anonymous(s.video_id, url)
+                except Exception as anonymous_error:  # noqa: BLE001
+                    log.info("[%s] anonymous audio download failed (%s)", s.video_id, without_urls(anonymous_error))
+                else:
+                    if path is not None:
+                        return path
+            raise
+
+    def download_anonymous(self, video_id: str, url: str) -> Optional[Path]:
+        import yt_dlp
+
+        opts = self.ytdlp_options(video_id, resume=False)
+        opts.pop("cookiesfrombrowser", None)
+        opts.pop("cookiefile", None)
+        # Another client can return a different format. Keep the signed-in partial and any
+        # in-progress preview intact until the anonymous download completes.
+        with tempfile.TemporaryDirectory(dir=CACHE_DIR, prefix=".anon-") as folder:
+            directory = Path(folder)
+            opts["outtmpl"] = str(directory / f"{video_id}.%(ext)s")
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+                if info.get("is_live"):
+                    return None
+                ydl.process_ie_result(info, download=True)
+            path = find_cached_audio(video_id, directory)
+            if path is None:
+                return None
+            audio = path.replace(CACHE_DIR / path.name)
+        discard_partial_downloads(video_id)
+        return audio
 
     def start_human_check(self, s: Session, info=None) -> None:
         """Ask for the creator's subtitles on a thread of their own, once per session: the audio

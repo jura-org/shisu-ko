@@ -307,7 +307,11 @@ refused this once) and serves the same video a minute later. The server retries 
   second try gets fresh format URLs straight away. A rate limit or a permanent error is not tried
   twice. yt-dlp's own `retries`, `fragment_retries` and `extractor_retries` are 3 each, with
   `retry_sleep_functions` waiting 0.5, 1, 2 then 4 s (`ytdlp_retry_sleep()`); they cover 5xx,
-  timeouts and resets but never a 4xx, which is why the two layers above exist.
+  timeouts and resets but never a 4xx.
+- If yt-dlp reports expired YouTube cookies and both signed-in media requests return HTTP 403,
+  the Shisu-ko server makes one anonymous attempt in a temporary directory. The signed-in and
+  anonymous clients can return different audio formats. If the anonymous attempt fails, the
+  original failure and any resumable signed-in audio stay available to the usual retry.
 - Between attempts (`Fetcher.fetch()` around `fetch_once()`): `record_failure()` classifies the
   error and schedules `Session.retry_at` at 2, 4, 8, 16 s ... after the failure (`retry_delay()`;
   8, 16 ... after a 429 or YouTube's "try again later"), never more than `--retry-after` (30 s),
