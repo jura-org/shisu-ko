@@ -115,7 +115,17 @@
     // The double tap's badge on the video: how many lines it stepped, the arrows pointing the way.
     linesBack: (n) => `« ${n} ${n === 1 ? "line" : "lines"}`,
     linesForward: (n) => `${n} ${n === 1 ? "line" : "lines"} »`,
-    reconnectingDetail: (e) => `Reconnecting to the subtitle server…${e ? ` (${e})` : ""}`,
+    reconnectingDetail: (e) => `Reconnecting to the portal…${e ? ` (${e})` : ""}`,
+    // JuraCore, the program on the computer that transcribes and writes the cards
+    waitingAccess: "Waiting for JuraCore access: allow “Shisu-ko portal” in JuraCore on the computer",
+    coreOffline: "JuraCore is not running on the computer",
+    // Bridge to the Shisu-ko server: delete with server/. Nothing answers on Windows or macOS.
+    legacyOffline: "The Shisu-ko server is not running on the computer: start server/run.cmd (Windows) or server/run.sh (macOS)",
+    coreDenied: "JuraCore refused the portal access",
+    coreContract: "This JuraCore speaks another API version",
+    coreUnverified: "JuraCore could not be verified: another program may hold its port",
+    noTranscription: "JuraCore has no transcription engine yet: no subtitles will come",
+    askAgain: "Ask again",
     reconnectingError: (e) => `Reconnecting… (${e})`,
     connecting: "Connecting…",
     modelProblem: (e) => `Model problem: ${e}`,
@@ -124,7 +134,9 @@
     loadingModel: (m) => `Loading model ${m}…`,
     fetchingAudio: "Fetching audio…",
     decodingAudio: "Decoding audio…",
-    serverError: (when, e) => `Server error (${when}): ${e || "unknown"}`,
+    // `name`: who answers the portal, JuraCore or (bridge to the Shisu-ko server: delete with
+    // server/) the old server, which /api/sync names as backend "shisuko".
+    serverError: (when, e, name = "JuraCore") => `${name} error (${when}): ${e || "unknown"}`,
     gaveUp: "gave up",
     retryingIn: (s) => `retrying in ${s} s`,
     retryingLower: "retrying",
@@ -133,8 +145,8 @@
     noSpeech: "No speech found",
     transcribingTo: (t) => `Transcribing… (ready to ${t})`,
     readyTo: (t, busy) => `Subtitles ready to ${t}${busy ? ", transcribing ahead" : ""}`,
-    serverState: (st) => `Server: ${st}`,
-    waitingForServer: "Waiting for the server…",
+    serverState: (st, name = "JuraCore") => `${name}: ${st}`,
+    waitingForServer: (name = "JuraCore") => `Waiting for ${name}…`,
     unavailable: "Subtitles unavailable",
     retrying: "Retrying…",
     retryingCountdown: (s) => `Retrying in ${s} s…`,
@@ -178,8 +190,11 @@
     moreDictionaries: "More dictionaries",
     added: (w) => `Added ${w}`,
     couldNotAdd: (w) => `Couldn't add ${w}`,
+    couldNotAddWhy: (w, why) => `Couldn't add ${w}: ${why}`,
     alreadyInDeck: (w) => `Couldn't add ${w}: already in deck`,
     ankiDown: (w) => `Couldn't add ${w}: Anki is not running`,
+    lineChanged: (w) => `The line changed under ${w}: tap it again`,
+    cannotMine: "JuraCore cannot create cards yet",
     setupFirst: "Set up your Anki card first",
     noAudio: (w) => `No audio for ${w}`,
     retry: "Retry",
@@ -189,21 +204,24 @@
     watched: "Watched",
     homeTabs: "Videos",
     setupTitle: "Before you start",
-    setupAnki: "Choose the deck and note type for your cards",
+    setupAnki: "Choose the card template for your cards",
     setupAnkiButton: "Set up Anki",
     ankiSaved: "Anki setup saved",
-    ankiLoadFailed: "Anki is not answering. Start Anki with AnkiConnect, then open this again.",
-    ankiNoDecks: "Anki has no decks yet.",
+    ankiLoadFailed: "JuraCore is not answering. Start it on the computer, then open this again.",
     ankiOverride: (keys, file) => `${file} sets ${keys}; those choices are fixed here.`,
-    ankiSyncOff: "Anki sync: off on the server",
-    ankiSyncWaiting: "Anki sync: on, after the next new card",
-    ankiSyncRunning: "Anki sync: syncing…",
-    ankiSyncLast: (when) => `Anki sync: last ${when}`,
-    ankiSyncFailed: (why) => `Anki sync failed: ${why}`,
+    ownTemplate: "Shisu-ko portal (set up here)",
+    templateSummary: (t) => `${t.deck} · ${t.note_type}`,
+    templateFields: (fields) => `Fills ${fields}.`,
+    noNoteTypes: "JuraCore cannot list Anki's note types yet: pick one of its card templates.",
     fieldEmpty: "Empty",
     fieldCustom: "Custom template…",
     groupPortal: "From the video",
     groupYomitan: "From the dictionary",
+    ankiSyncOff: "Anki sync: off in JuraCore",
+    ankiSyncWaiting: "Anki sync: on, after the next new card",
+    ankiSyncRunning: "Anki sync: syncing…",
+    ankiSyncLast: (when) => `Anki sync: last ${when}`,
+    ankiSyncFailed: (why) => `Anki sync failed: ${why}`,
     devicesNone: "No devices paired yet.",
     deviceForget: "Forget",
     deviceThis: "this device",
@@ -223,12 +241,25 @@
     exitFullscreen: "Exit full screen",
   };
 
+  // JuraCore's access, when the portal has none yet (the page's sync answer says why).
+  function accessText(access) {
+    const S = STRINGS;
+    return { waiting: S.waitingAccess, offline: S.coreOffline, offline_legacy: S.legacyOffline, denied: S.coreDenied, error: S.coreDenied, contract: S.coreContract, unverified: S.coreUnverified }[access] || null;
+  }
+
+  // Bridge to the Shisu-ko server: delete with server/ (and the `name` arguments above).
+  function serverName(d) {
+    return d && d.backend === "shisuko" ? "Shisu-ko server" : "JuraCore";
+  }
+
   function statusText(view) {
     const S = STRINGS;
+    if (accessText(view.access)) return { text: accessText(view.access), error: true };
     if (view.offline) return { text: S.reconnectingDetail(view.error), error: true };
     if (view.error) return { text: S.reconnectingError(view.error), error: true };
     const d = view.data;
     if (!d) return { text: S.connecting, error: false };
+    if (d.transcription === false) return { text: S.noTranscription, error: true };
     if (d.model_error) return { text: S.modelProblem(d.model_error), error: true };
     if (d.language_paused) return { text: S.languagePausedDetail(d.heard), error: false };
     if (d.model_loading && d.status !== "error") return { text: S.loadingModel(d.model_loading), error: false };
@@ -239,8 +270,8 @@
       case "decoding":
         return { text: S.decodingAudio, error: false };
       case "error": {
-        const when = d.retrying === false ? S.gaveUp : Number.isFinite(d.retry_in) ? S.retryingIn(Math.round(d.retry_in)) : S.retryingLower;
-        return { text: S.serverError(when, d.error), error: true };
+        const when = d.retrying === false || d.working === false ? S.gaveUp : Number.isFinite(d.retry_in) ? S.retryingIn(Math.round(d.retry_in)) : S.retryingLower;
+        return { text: S.serverError(when, d.error, serverName(d)), error: true };
       }
       case "ready": {
         const ahead = coveredUntil(d.covered, view.t);
@@ -251,29 +282,40 @@
         return { text: S.readyTo(formatTime(ahead), d.busy), error: false };
       }
       default:
-        return { text: d.status ? S.serverState(d.status) : S.waitingForServer, error: false };
+        // A state this page has no words for (JuraCore's set is open): named as it is, and
+        // `working` alone says whether more is on its way.
+        if (d.status && d.working === false && !d.done) return { text: S.serverState(d.status, serverName(d)), error: true };
+        return { text: d.status ? S.serverState(d.status, serverName(d)) : S.waitingForServer(serverName(d)), error: false };
     }
   }
 
   // What the watch view says about the server: only what changes what the viewer does next.
   // {text, busy} or null; null means healthy, and nothing is shown.
+  // The session states the page has words for; JuraCore may send others (its set is open).
+  const KNOWN_STATES = ["pending", "downloading", "decoding", "transcribing", "ready", "error", "evicted", "connecting"];
+
   function watchStatus(view) {
     const S = STRINGS;
     // The heartbeat keeps going in every one of these states; the words only say what happens next.
+    if (accessText(view.access)) return { text: accessText(view.access), busy: view.access === "waiting" };
     if (view.offline || view.error) return { text: S.reconnecting, busy: true };
     const d = view.data;
     if (!d) return { text: S.connecting, busy: true };
+    if (d.transcription === false) return { text: S.noTranscription, busy: false };
     if (d.language_paused) return { text: S.languagePaused, busy: false };
     if (d.status === "error") {
-      // Only a server that says it gave up makes the error final. One that says nothing (before
-      // server-side backoff) retries the fetch when a later heartbeat arrives, so it is retrying too.
-      if (d.retrying === false) return { text: S.unavailable, busy: false };
+      // Only a server that says it gave up makes the error final (no retry, or JuraCore not
+      // working toward the need). One that says nothing retries the fetch when a later heartbeat
+      // arrives, so it is retrying too.
+      if (d.retrying === false || d.working === false) return { text: S.unavailable, busy: false };
       const left = retryLeft(view);
       return { text: left === null ? S.retrying : S.retryingCountdown(left), busy: true };
     }
     if (d.model_loading || ["pending", "downloading", "decoding", "connecting"].includes(d.status)) {
       return { text: S.transcribing, busy: true };
     }
+    // A state the page does not know: JuraCore's closed facts decide.
+    if (d.status && !KNOWN_STATES.includes(d.status) && d.working === true) return { text: S.transcribing, busy: true };
     if (d.status === "ready") {
       const duration = d.duration || 0;
       if (coveredUntil(d.covered, view.t) === null && !(duration && view.t >= duration - 1)) {
@@ -735,14 +777,14 @@
     return parts;
   }
 
-  // Settings > Anki's line: the server's Anki sync (its /health anki_sync, {state, last, error}).
-  // "" for a server without one. `clock(ms)` writes the time.
+  // Settings > Anki's line: JuraCore's Anki sync after mining (GET /v1/anki/status's `sync`,
+  // {state: off | idle | waiting | syncing | error, last, error}). "" without one. `clock(ms)` writes the time.
   function ankiSyncText(sync, clock = (at) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })) {
     const S = STRINGS;
     if (!sync || typeof sync.state !== "string") return "";
     if (sync.state === "off") return S.ankiSyncOff;
     if (sync.state === "syncing") return S.ankiSyncRunning;
-    if (sync.error) return S.ankiSyncFailed(sync.error);
+    if (sync.error || sync.state === "error") return S.ankiSyncFailed(sync.error || "unknown");
     if (typeof sync.last === "number") return S.ankiSyncLast(clock(sync.last));
     return S.ankiSyncWaiting;
   }
@@ -841,14 +883,15 @@
 
   // ------------------------------------------------------------ word colours
   //
-  // The server reads the Anki deck and sends its rows with /sync (`deck`), [id, word, reading,
-  // status, pitch] each: every row the first time, the changed ones after that. The page keeps
-  // them as the extension's background does and turns them into the entries words.js's
-  // buildIndex() takes; words.js marks the line, as on YouTube.
+  // JuraCore reads the Anki deck (GET /v1/deck); the portal passes its rows on with /api/sync
+  // (`deck`), [id, word, reading, status, pitch] each: every row the first time, the changed ones
+  // after that. The page keeps them as the extension's background does and turns them into the
+  // entries words.js's buildIndex() takes; words.js marks the line, as on YouTube.
 
-  // The rows held after the server's `deck` answer: {token, status, rows (Map id -> row)}.
+  // The rows held after a `deck` answer: {token, status, rows (Map id -> row)}.
   function applyDeck(held, answer) {
     if (!answer || typeof answer !== "object" || typeof answer.token !== "string") return held;
+    if (answer.unchanged) return { ...held, token: answer.token };
     const status = typeof answer.status === "string" ? answer.status : "error";
     const rows = status !== "ok" || answer.full ? new Map() : new Map(held.rows);
     if (status === "ok") {
@@ -1073,6 +1116,29 @@
     };
   }
 
+  // ------------------------------------------------------------ the cue diff
+  //
+  // /api/sync's `cues` is what changed since the cursor the page sent: {cursor, full, remove, add}
+  // in page ids, which the portal never reuses within a session. `full` replaces everything held.
+  // Which held ids go, and which of `add` are new; a cue already held is replaced only when it is
+  // removed and added in the same diff (JuraCore's way of saying its content changed). The cursor
+  // is JuraCore's view cursor, an opaque string the page echoes.
+  const VIEW_CURSOR_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+  function cueDiff(heldIds, diff) {
+    const add = Array.isArray(diff && diff.add) ? diff.add : [];
+    const remove = new Set();
+    if (diff && diff.full) {
+      const kept = new Set(add.map((c) => Number(c && c.id)));
+      for (const id of heldIds) if (!kept.has(id)) remove.add(id);
+    } else {
+      for (const id of Array.isArray(diff && diff.remove) ? diff.remove : []) if (heldIds.has(Number(id))) remove.add(Number(id));
+    }
+    const fresh = add.filter((c) => c && (remove.has(Number(c.id)) || !heldIds.has(Number(c.id))));
+    const cursor = diff && typeof diff.cursor === "string" && VIEW_CURSOR_RE.test(diff.cursor) ? diff.cursor : null;
+    return { remove, add: fresh, cursor };
+  }
+
   function hasKanji(text) {
     return /[㐀-鿿豈-﫿々]/.test(String(text || ""));
   }
@@ -1085,7 +1151,7 @@
     SCHEDULES, backoffDelay, isTransient, withRetry, retryLeft,
     evenUnitTimes, isJapanese, segmentWords, tokensUseful, steadyTime, focusIdentity, focusMotion,
     moraCount, unitWeight, estimateUnitTimes, unitTimesFromWords, cueUnits, unitTimes, spokenCount,
-    ankiSyncText, applyDeck, deckEntries, statusAt, markedSegs, nearestBox, entrySpan, scanText, candidateTabs, lookupResume, LOOKUP_LEAD_S,
+    ankiSyncText, applyDeck, deckEntries, cueDiff, accessText, statusAt, markedSegs, nearestBox, entrySpan, scanText, candidateTabs, lookupResume, LOOKUP_LEAD_S,
     watchHistoryText, newWatchLog, watchAt, watchClose, watchDrain, watchNextMs, clientInfo, viewPoint, viewDelta, viewRect, shouldTurn,
     shieldTap, tapZone, TAP_MIDDLE, sideShare, stepTarget, framePlayhead, DOUBLE_TAP_MS,
     CAPTION_CHOICES, captionStyle, captionVars,

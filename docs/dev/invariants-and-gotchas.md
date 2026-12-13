@@ -75,9 +75,11 @@ AGENTS.md states each rule in a line or two; this is the full text of each, with
   `added:2`, not `added:1`: Anki's day boundary empties `added:1`, and a note made seconds before
   it would leave the query before the next look found it. Its first answer is the baseline, never
   synced for. `addon/tests/settings.test.js` holds that `addon/` names no `sync` action, no
-  `alarms` and no `ankiAutoSync`; `portal/tests/test_portal.py` that the portal names no `sync`.
-  A stored `ankiAutoSync` (0.20.0, 0.21.0) is inert, and a leftover `auto_sync` in `portal.json`
-  is accepted with one warning (`RETIRED_KEYS`), where any other unknown key stops the portal.
+  `alarms` and no `ankiAutoSync`; `portal/tests/test_juracore.py` that the portal names no
+  AnkiConnect action at all (it is a JuraCore client, and JuraCore syncs). A stored
+  `ankiAutoSync` (0.20.0, 0.21.0) is inert, and a leftover `auto_sync` in `portal.json` is one of
+  the retired keys accepted with one warning (`RETIRED_KEYS`), where any other unknown key stops
+  the portal.
 - The server attaches; the extension never writes to Anki. `Miner` in `server.py` fills a new
   Yomitan note's empty picture and audio fields and never overwrites a filled one but the
   sentence: `grow_sentence()` replaces a fragment of the matched cue (Yomitan cuts at 。！？) with
@@ -423,6 +425,11 @@ AGENTS.md states each rule in a line or two; this is the full text of each, with
   then takes the request as a local program's and asks no `requestPermission`, which only browser
   origins need (the server's `anki_connect()`). Find the newest card with `findNotes("added:1")`.
 - `data_collection_permissions` in the manifest requires `strict_min_version` 140 or later.
+- Firefox's default policy for an MV3 extension's pages carries `upgrade-insecure-requests`, and
+  Firefox applies it to a WebSocket even on loopback (`fetch()` to loopback is exempt): the
+  background's `ws://127.0.0.1` became `wss://` and closed with 1015. The manifest states
+  `content_security_policy.extension_pages` as `script-src 'self'` alone; the Chrome build drops
+  the key and keeps Chrome's default (`settings.test.js`, `build.test.mjs`).
 - GitHub allows sixty unauthenticated API requests an hour per address, shared with everything
   else on the connection: hence the server's one check a day, cached in
   `~/.shisu-ko/update-check.json` so restarts ask nothing, and a backoff after a failure (15 min,
@@ -453,10 +460,17 @@ AGENTS.md states each rule in a line or two; this is the full text of each, with
   arguments. Firefox keeps the host in a job object: a child that does not
   `CREATE_BREAKAWAY_FROM_JOB` dies with the host. And cmd.exe splits a quoted path holding `&`,
   `(` or `^`: name the launcher relative to `cwd`.
-- Chrome adds `chrome.runtime.sendNativeMessage` only once the optional `nativeMessaging` is
-  granted, which the popup does while the service worker runs, possibly on a `chrome.runtime`
-  rebuilt for it. `browser-api.js` therefore looks the method up on `chrome.runtime` at each use
-  (a getter); a copy taken at load read "permission missing" until the worker restarted.
+- Chrome puts `chrome.runtime.sendNativeMessage` only into pages and workers that start after the
+  optional `nativeMessaging` is granted. The popup grants it while the service worker runs, and
+  neither of them ever gets the method: measured on Chromium 156 and Chrome for Testing 153, the
+  first Start click read "permission missing" right after Allow, and so did every click until the
+  idle worker was stopped. A page loaded after the grant has it. So the popup whose click made
+  the grant loads itself again, the start carried in `sessionStorage` (`START_AFTER_RELOAD`), and
+  answers the background's `nativeRelay` messages with its own `sendNativeMessage`
+  (`relayNativeMessage()`); the background relays only while the permission is held and its own
+  method is missing (`relayNative()`), and an error comes back as the browser's words, so the
+  launcher-missing fallback still reads it. `browser-api.js` keeps looking the method up at each
+  use: a worker started after the grant has it and sends itself.
 - `scripts/browser-smoke.mjs` waits for `#server-status` to read exactly `Server offline` and
   then `Server online`; keep those badge texts.
 - The toolbar popup's document dies with the click outside it that closes it, and a text field's

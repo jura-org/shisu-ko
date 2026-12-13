@@ -17,8 +17,8 @@ const SOURCE_PATH = path.join(__dirname, "..", "content.js");
 const OPEN = "(() => {";
 const CLOSE = "})();";
 const EXPORTS =
-  "  return { state, shouldSync, coveredRange, coveredEnd, findActiveCue, jumpTarget, ankiForSync, takeMined, pendingMine," +
-  " getVideoIdFromUrl, mergeCues, cueById," +
+  "  return { state, shouldSync, coveredRange, coveredEnd, coveredSpans, findActiveCue, jumpTarget, ankiForSync, mineRequest, pumpMine," +
+  " takeMine, mineDoneText, newOperationId, getVideoIdFromUrl, mergeCues, applyCues, statusOf, cueById," +
   " currentCueForMining, liveClock, updateLiveClock, playhead, seekPlayhead, onKeyDown, onMineClick, onTranscriptClick, onSubtitleEnter," +
   " onSubtitleLeave, onPlayerMouseMove, onPlayerMouseLeave, modelForSync, fontStack, sync, onVideoChanged, setSubtitle, updateStatus, statusText, isShortsUrl," +
   " startTimeFromUrl, findPlayer, discover, mineCurrent," +
@@ -145,6 +145,8 @@ function loadContent(overrides = {}) {
     setInterval: () => 0,
     clearInterval: () => {},
     URL,
+    // The mine's operation id comes from the page's crypto.
+    crypto: require("node:crypto").webcrypto,
     Map,
     Set,
     Date,

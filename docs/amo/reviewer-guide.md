@@ -3,6 +3,20 @@ version (reviewer-notes.md, AMO takes at most 3,000 characters) are a summary th
 
 WHAT THE ADD-ON IS
 
+Since 0.31.0 the extension can use JuraCore (x86-64 Windows and Linux), a local daemon on
+http://127.0.0.1:8780. At each
+check the extension asks JuraCore's /v1/info first and the server's /health only when JuraCore
+does not answer, and uses whichever answered (JuraCore when both do). JuraCore lets the extension
+in only after the user approves it (`juracore clients approve`), and gets its key only after it
+proved itself with a nonce. Everything below about the server holds for the server path; with
+JuraCore the same data goes to JuraCore's API v1 instead (docs/amo/privacy-policy.md lists it).
+addon/legacy-server.js and addon/legacy-popup.js hold the server path and go when the server
+does. For the JuraCore test, follow the install guide (docs/juracore.md) when the installer is
+available, then open the popup ("Waiting for access"), and approve the request in the tray or run
+`juracore clients approve <id> --always`. The popup reads "JuraCore online". You can also test
+subtitles with the Shisu-ko server as below. The extension has no control over JuraCore's own
+terminal updater.
+
 Shisu-ko shows live Japanese subtitles on YouTube. It is one half of a two-part program: a
 companion server (server/server.py in the same repository, Python, Apache-2.0) runs on the user's own
 computer, listens on http://127.0.0.1:8790, downloads the audio track of the video the user is
@@ -23,9 +37,13 @@ sends each card's word, state and pitch accent back with the cues. The text stay
 inside inline spans that carry only two data attributes.
 
 Nothing is sent to us or to any third party. The extension only ever contacts youtube.com (as a
-content script), the local server and, once the viewer allows it for the Start server button,
-the native-messaging host "shisuko" that the server's setup registers (nativeMessaging, under
-PERMISSIONS); it makes no remote request at all. The update check is
+content script), the local server and, after permission, the native launchers "juracore" and "shisuko"; it makes no remote request at all. Its one WebSocket is
+JuraCore's event stream on loopback (ws://127.0.0.1:8780/v1/events, at the address the popup
+holds to 127.0.0.1 or localhost), read only for the toast that says a mined card got its audio
+and picture. The manifest states content_security_policy.extension_pages as script-src 'self'
+alone: Firefox's default for MV3 pages adds upgrade-insecure-requests, and Firefox applies that
+to a WebSocket even on loopback, so the socket was dialled as wss:// and closed at once. The
+extension loads nothing remote, so the upgrade protected nothing. The update check is
 the server's (one anonymous GET of GitHub's public API a day, see PERMISSIONS), reported to the
 extension in /health. It contains no remote code, no
 minified or generated code, no third-party libraries and no build step: the uploaded zip is the
@@ -199,7 +217,7 @@ PERMISSIONS
   the manifest has no update_url, so updates of the extension come from addons.mozilla.org.
 - nativeMessaging (optional_permissions; requested with browser.permissions.request from the
   click on the popup's "Start server" button, which is shown only while the companion server
-  does not answer): background.js sends {cmd: "start"} to the native-messaging host "shisuko"
+  does not answer): background.js first sends {cmd: "start"} to "juracore". The Windows and Linux hosts start the installed JuraCore with fixed arguments. If that host is unregistered, the extension asks "shisuko"
   with browser.runtime.sendNativeMessage. That host is server/native_host.py in the same
   repository (Python standard library only), registered for this extension id by the server's
   setup script, and it can do exactly one thing: start the companion server's own launcher

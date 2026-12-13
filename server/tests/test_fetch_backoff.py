@@ -8,6 +8,7 @@ download a minute on worked. Transient failures are now retried at 2, 4, 8, 16 .
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 import types
 from types import SimpleNamespace
 
@@ -227,6 +228,67 @@ def test_a_403_fetches_fresh_format_urls_and_tries_again_at_once(monkeypatch, tm
     path = fetcher.download(server.Session(video_id=VIDEO, url="u"))
     assert path == tmp_path / f"{VIDEO}.webm"
     assert FakeYoutubeDL.log == ["extract", "download", "extract", "download"]
+
+
+@pytest.mark.parametrize(
+    "browser, expired, first, fresh, anonymous, expected",
+    [
+        (True, True, FORBIDDEN, FORBIDDEN, None, None),
+        (False, True, FORBIDDEN, FORBIDDEN, None, None),
+        (True, True, FORBIDDEN, FORBIDDEN, "ERROR: Private video", FORBIDDEN),
+        (True, False, FORBIDDEN, FORBIDDEN, None, FORBIDDEN),
+        (True, True, "HTTP Error 403: Forbidden", FORBIDDEN, None, FORBIDDEN),
+        (True, True, FORBIDDEN, "HTTP Error 429: Too Many Requests", None, "HTTP Error 429: Too Many Requests"),
+        (True, True, "ERROR: Members-only video", None, None, "ERROR: Members-only video"),
+    ],
+    ids=["browser", "file", "anonymous-private", "valid-cookies", "metadata-403", "rate-limit", "members-only"],
+)
+def test_anonymous_fallback_after_expired_cookies_and_two_media_403s(
+    monkeypatch, tmp_path, browser, expired, first, fresh, anonymous, expected
+):
+    fetcher = fake_ytdlp(monkeypatch, tmp_path, first)
+    if browser:
+        fetcher.args.cookies_from_browser = "firefox"
+    else:
+        fetcher.args.cookies = "/some/cookies.txt"
+    attempts = []
+    signed_partial = tmp_path / f"{VIDEO}.webm.part"
+
+    def download(ydl, info, download=True):
+        signed_in = "cookiesfrombrowser" in ydl.opts or "cookiefile" in ydl.opts
+        attempts.append((signed_in, ydl.opts["continuedl"]))
+        output = Path(ydl.opts["outtmpl"].replace("%(ext)s", "webm"))
+        if signed_in:
+            if expired:
+                ydl.opts["logger"].warning("The provided YouTube account cookies are no longer valid.")
+            signed_partial.write_bytes(b"signed-in partial")
+            raise RuntimeError(first if len(attempts) == 1 else fresh)
+        assert signed_partial.read_bytes() == b"signed-in partial"
+        assert output.parent != tmp_path
+        if anonymous:
+            output.with_suffix(".webm.part").write_bytes(b"anonymous partial")
+            raise RuntimeError(anonymous)
+        output.write_bytes(b"anonymous track")
+
+    def fresh_download(ydl, urls):
+        download(ydl, ydl.extract_info(urls[0]))
+
+    monkeypatch.setattr(FakeYoutubeDL, "process_ie_result", download)
+    monkeypatch.setattr(FakeYoutubeDL, "download", fresh_download)
+    session = server.Session(video_id=VIDEO, url="u")
+    if expected is None:
+        assert fetcher.download(session).read_bytes() == b"anonymous track"
+        assert not signed_partial.exists()
+    else:
+        with pytest.raises(RuntimeError) as error:
+            fetcher.download(session)
+        assert str(error.value) == expected
+        assert signed_partial.read_bytes() == b"signed-in partial"
+    assert attempts == [(True, True)] + ([(True, True)] if fresh else []) + (
+        [(False, False)] if expired and first == fresh == FORBIDDEN else []
+    )
+    assert not list(tmp_path.glob(".anon-*"))
+    assert fetcher.cookies_note()
 
 
 @pytest.mark.parametrize("message", ["HTTP Error 429: Too Many Requests", "ERROR: Private video"])

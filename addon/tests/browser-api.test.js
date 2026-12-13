@@ -15,6 +15,7 @@ function loadChrome() {
     runtime: {
       lastError: null,
       getURL: () => "chrome-extension://test/",
+      getPlatformInfo(callback) { callback({ os: "win", arch: "x86-64" }); },
       sendMessage(msg, callback) { calls.push(["sendMessage", msg]); callback({ echoed: msg }); },
       sendNativeMessage(application, msg, callback) { calls.push(["sendNativeMessage", application, msg]); callback({ ok: true, started: true }); },
       onMessage: { addListener(fn) { listeners.push(fn); } },
@@ -73,6 +74,7 @@ test("Chrome browser alias is bridged even when it is already present", async ()
 test("Chrome callback APIs become promises", async () => {
   const { browser } = loadChrome();
   assert.deepEqual(await browser.runtime.sendMessage({ type: "ping" }), { echoed: { type: "ping" } });
+  assert.deepEqual(await browser.runtime.getPlatformInfo(), { os: "win", arch: "x86-64" });
   assert.deepEqual(await browser.tabs.query({ active: true }), [{ id: 7, q: { active: true } }]);
   assert.equal(await browser.permissions.contains({ origins: ["*"] }), true);
   // 0.22.0 dropped `downloads` with the Downloads fallback: nothing bridges it any more.

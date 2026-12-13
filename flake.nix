@@ -8,15 +8,28 @@
       systems = [ "x86_64-linux" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f system);
 
-      # yt-dlp 2026.11.23 is the first that reads the players YouTube rolled out in November 2026
-      # (YTDLP_MIN_VERSION in server/server.py): the locked nixpkgs has 2026.08.19, whose challenge
-      # solver crashes on them, and nixos-unstable had 2026.10.26 when this was written. nixpkgs' own
-      # build of the newer source (the hash is nixpkgs master's for that tag); a lock whose yt-dlp is
-      # as new or newer keeps its own, so this can go once the lock has moved past it.
-      ytDlpVersion = "2026.11.23";
+      # Match requirements.txt while the locked nixpkgs ships an older downloader and solver.
+      ytDlpVersion = "2026.12.12";
+      ejsVersion = "0.9.0";
       ytDlpOverlay = final: prev: {
         pythonPackagesExtensions = prev.pythonPackagesExtensions ++ [
           (pyFinal: pyPrev: {
+            yt-dlp-ejs =
+              if nixpkgs.lib.versionOlder pyPrev.yt-dlp.version ytDlpVersion
+                && pyPrev.yt-dlp-ejs.version != ejsVersion then
+                pyFinal.buildPythonPackage {
+                  pname = "yt-dlp-ejs";
+                  version = ejsVersion;
+                  format = "wheel";
+                  src = final.fetchurl {
+                    url = "https://files.pythonhosted.org/packages/96/5b/283da7401a1450e3da44781dc95c6877ffb66769094e4cccf2a3f5443a66/yt_dlp_ejs-0.9.0-py3-none-any.whl";
+                    hash = "sha256-JmRePG74z5/h7Nmfu8VsTiVx7gDQ5AW/BCuM7u1VZZs=";
+                  };
+                  pythonImportsCheck = [ "yt_dlp_ejs" ];
+                  inherit (pyPrev.yt-dlp-ejs) meta;
+                }
+              else
+                pyPrev.yt-dlp-ejs;
             yt-dlp =
               if nixpkgs.lib.versionOlder pyPrev.yt-dlp.version ytDlpVersion then
                 pyPrev.yt-dlp.overrideAttrs (old: {
@@ -25,7 +38,7 @@
                     owner = "yt-dlp";
                     repo = "yt-dlp";
                     tag = ytDlpVersion;
-                    hash = "sha256-BpxnzY9GOs9sTv/ZWAwYiiJS7VfaMtp5HHOtXDAGgc0=";
+                    hash = "sha256-5cO2Eoym8PiAx0fk77C59Yrlk2+YcVaSwNdH7OT4Vzg=";
                   };
                 })
               else
@@ -74,7 +87,9 @@
           '';
         };
 
-        # The phone portal: yt-dlp for the video, PyAV for the card's picture; no Whisper.
+        # The phone portal: yt-dlp for the video. With JuraCore, JuraCore makes the card's picture
+        # and audio; PyAV is for the bridge to the Shisu-ko server (portal/legacy.py), which takes
+        # the picture itself: drop it with server/.
         portalPython = pkgs.python3.withPackages (ps: with ps; [ yt-dlp av pytest ]);
         portal = pkgs.writeShellApplication {
           name = "shisu-ko-portal";

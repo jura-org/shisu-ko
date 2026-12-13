@@ -59,39 +59,14 @@ def test_host_allowed():
     assert not portal.host_allowed(None, hosts)
 
 
-def test_build_cloze_escapes_and_splits():
-    assert portal.build_cloze("今日は寿司を食べた", 3, 5) == ("今日は", "寿司", "を食べた")
-    assert portal.build_cloze("<a>&b", 0, 3) == ("", "&lt;a&gt;", "&amp;b")
-    for start, end in ((2, 2), (-1, 2), (0, 99), (3, 1)):
-        with pytest.raises(ValueError):
-            portal.build_cloze("abcdef", start, end)
-    with pytest.raises(ValueError):
-        portal.build_cloze("", 0, 1)
-
-
-def test_spans_count_utf16_units_as_the_page_does():
-    # 𠮟 (U+20B9F) is one Python character and two JavaScript ones. The page's span [3, 6) in
-    # 先生に𠮟られた is 𠮟ら: counted in code points, the cloze would bold 𠮟られ.
+def test_matches_count_utf16_units_as_the_page_does():
+    # 𠮟 (U+20B9F) is one Python character and two JavaScript ones; the page counts the latter.
     text = "先生に𠮟られた"
     assert portal.utf16_length(text) == 8 and len(text) == 7
-    assert portal.build_cloze(text, 3, 6) == ("先生に", "𠮟ら", "れた")
-    assert portal.build_cloze(text, 3, 5) == ("先生に", "𠮟", "られた")
-    assert portal.build_cloze(text, 0, 8)[1] == text
-    for start, end in ((3, 4), (4, 6), (0, 9)):  # half of 𠮟, or past the end
-        with pytest.raises(ValueError):
-            portal.build_cloze(text, start, end)
     # The entry's match is reported in the same units, so the page's span ends after 𠮟る.
     entries = portal.compact_entries({"dictionaryEntries": [_entry("𠮟る", "しかる", "𠮟られた"), _entry("𠮟る", "しかる", "𠮟ら")]})
     assert entries[0]["matched"] == 5
     assert portal.match_length(_entry("𠮟", "しつ", "𠮟")) == 2
-
-
-def test_render_template_and_markers():
-    values = {"cloze-prefix": "a", "cloze-body": "b", "cloze-suffix": "c"}
-    assert portal.render_template("{cloze-prefix}<b>{cloze-body}</b>{cloze-suffix}", values) == "a<b>b</b>c"
-    assert portal.render_template("{missing}", values) == ""
-    markers = portal.template_markers({"Front": "{expression}", "Picture": "{portal-picture}", "Hint": ""})
-    assert "expression" in markers and "portal-picture" in markers
 
 
 def test_sc_to_html_drops_everything_unsafe():
@@ -179,13 +154,11 @@ def test_compact_entries_groups_dictionaries():
     assert entry["freqs"] == [{"name": "JPDB", "value": "184"}]
 
 
-def test_valid_video_id_and_frame_time():
+def test_valid_video_id():
     assert portal.valid_video_id("abcDEF_-12")
     assert not portal.valid_video_id("../etc")
     assert not portal.valid_video_id("abc")
     assert not portal.valid_video_id(None)
-    assert portal.frame_time(10.0, 11.0) == 10.5
-    assert portal.frame_time(10.0, 20.0) == 10.75
 
 
 def _entry(term, reading, matched):
@@ -275,60 +248,7 @@ def test_retry_stops_on_success_and_on_permanent_errors():
     assert len(calls) == 3
 
 
-class FakeAnki:
-    """AnkiConnect enough for addNote, findNotes and notesInfo; can lose the answer to an add."""
-
-    def __init__(self, lose_answers=0, fail_before_add=0):
-        self.notes = {}
-        self.lose_answers = lose_answers
-        self.fail_before_add = fail_before_add
-        self.queries = []
-
-    def __call__(self, action, **params):
-        if action == "addNote":
-            if self.fail_before_add:
-                self.fail_before_add -= 1
-                raise portal.UpstreamError("unreachable", 503)
-            note_id = 1000 + len(self.notes)
-            self.notes[note_id] = params["note"]
-            if self.lose_answers:
-                self.lose_answers -= 1
-                raise portal.UpstreamError("timed out after the add", 503)
-            return note_id
-        if action == "findNotes":
-            self.queries.append(params["query"])
-            return list(self.notes)
-        if action == "notesInfo":
-            return [{"noteId": i, "fields": {k: {"value": v} for k, v in self.notes[i]["fields"].items()}} for i in params["notes"]]
-        raise AssertionError(action)
-
-
-NOTE = {"deckName": "Mining", "fields": {"Front": "天気", "Back": "今日は<b>天気</b>がいいですね"}}
-
-
-def test_add_note_once_never_adds_twice_when_the_answer_was_lost():
-    fake = FakeAnki(lose_answers=1)
-    assert portal.add_note_once(NOTE, "Front", "Back", call=fake, sleep=lambda s: None) == 1000
-    assert len(fake.notes) == 1
-    assert fake.queries == ['"deck:Mining" "Front:天気"']
-
-
-def test_add_note_once_adds_when_the_first_try_never_arrived():
-    fake = FakeAnki(fail_before_add=2)
-    assert portal.add_note_once(NOTE, "Front", "Back", call=fake, sleep=lambda s: None) == 1000
-    assert len(fake.notes) == 1
-
-
-def test_find_same_note_needs_the_same_sentence():
-    fake = FakeAnki()
-    fake.notes[7] = {"fields": {"Front": "天気", "Back": "another sentence"}}
-    assert portal.find_same_note(NOTE, "Front", "Back", call=fake) is None
-    fake.notes[8] = {"fields": dict(NOTE["fields"])}
-    assert portal.find_same_note(NOTE, "Front", "Back", call=fake) == 8
-
-
-def test_search_quote_and_apple_icons():
-    assert portal.search_quote('a"b*c_d\\e') == 'a\\"b\\*c\\_d\\\\e'
+def test_apple_icons():
     for path in ("/apple-touch-icon.png", "/apple-touch-icon-precomposed.png", "/apple-touch-icon-240x240.png",
                  "/apple-touch-icon-240x240-precomposed.png", "/apple-touch-icon-180x180.png"):
         assert portal.APPLE_ICON_RE.match(path), path
@@ -531,96 +451,6 @@ def test_api_position_keep_order_is_a_bool(tmp_path, monkeypatch):
         httpd.server_close()
 
 
-def test_validate_card():
-    card = portal.validate_card({"deck": "Mining", "note_model": "Basic",
-                                 "fields": {"Front": "{expression}", "Back": portal.SENTENCE_CLOZE}})
-    assert card["first_field"] == "Front" and card["sentence_field"] == "Back"
-    assert card["tags"] == ["shisu-ko-portal"] and card["duplicate_scope"] == "deck"
-    assert portal.validate_card({"deck": "x"}, partial=True) == {"deck": "x"}
-    basic = portal.validate_card({"deck": "x", "note_model": "Basic", "fields": {"Front": "{expression}", "Back": "{glossary}"}})
-    assert basic["sentence_field"] == ""  # no sentence field: still a valid setup
-    assert portal.validate_card(basic) == basic  # and it validates again once saved
-    for bad in ({"dek": "x"}, {"deck": "x", "note_model": "y"}, {"deck": "", "note_model": "y", "fields": {"F": ""}},
-                {"deck": "x", "note_model": "y", "fields": {}}, {"deck": "x", "note_model": "y", "fields": {"F": ""}, "tags": ["a b"]},
-                {"deck": "x", "note_model": "y", "fields": {"F": ""}, "first_field": "G"}):
-        with pytest.raises(ValueError):
-            portal.validate_card(bad)
-    with pytest.raises(ValueError):
-        portal.validate_card(["not", "an", "object"])
-
-
-def test_read_card_file(tmp_path):
-    assert portal.read_card_file(tmp_path / "missing.json") is None
-    (tmp_path / "portal.json").write_text('{"deck": "Mining"}', encoding="utf-8")
-    assert portal.read_card_file(tmp_path / "portal.json") == {"deck": "Mining"}
-    (tmp_path / "portal.json").write_text('{"dek": "Mining"}', encoding="utf-8")
-    with pytest.raises(ValueError):
-        portal.read_card_file(tmp_path / "portal.json")
-
-
-def test_a_leftover_auto_sync_is_accepted_warned_about_and_ignored(tmp_path, caplog):
-    # 0.20.0 and 0.21.0 read auto_sync from portal.json; the server syncs Anki now. A file that
-    # still holds it, with any value, must not stop the portal: unknown keys do, this one warns.
-    path = tmp_path / "portal.json"
-    for value in (False, True, "on"):
-        path.write_text(json.dumps({"deck": "Fixture deck", "auto_sync": value}), encoding="utf-8")
-        caplog.clear()
-        with caplog.at_level("WARNING", logger="portal"):
-            assert portal.read_card_file(path) == {"deck": "Fixture deck"}
-        warnings = [r.getMessage() for r in caplog.records]
-        assert len(warnings) == 1 and "auto_sync" in warnings[0] and "ignored" in warnings[0]
-    path.write_text('{"auto_sync": false}', encoding="utf-8")
-    assert portal.read_card_file(path) == {}
-    path.write_text('{"deck": "Fixture deck"}', encoding="utf-8")
-    caplog.clear()
-    with caplog.at_level("WARNING", logger="portal"):
-        portal.read_card_file(path)
-    assert caplog.records == []
-
-
-def test_health_passes_on_the_servers_anki_sync(tmp_path, monkeypatch):
-    services = make_services(tmp_path, "local")
-    sync = {"state": "watching", "last": 1_700_000_000_000, "error": None}
-    monkeypatch.setattr(portal, "request", lambda *a, **kw: (200, json.dumps({"version": "0.21.1", "anki_sync": sync}).encode()))
-    monkeypatch.setattr(portal, "yomitan", lambda *a, **kw: {"version": "1"})
-    monkeypatch.setattr(portal, "anki", lambda *a, **kw: 6)
-    shisuko = services.health()["services"]["shisuko"]
-    assert shisuko == {"ok": True, "version": "0.21.1", "anki_sync": sync}
-    # A server from before the move has no anki_sync: None, and Settings shows no line.
-    monkeypatch.setattr(portal, "request", lambda *a, **kw: (200, b'{"version": "0.21.0"}'))
-    assert services.health()["services"]["shisuko"]["anki_sync"] is None
-
-
-def test_the_portal_never_calls_ankiconnects_sync():
-    source = PATH.read_text(encoding="utf-8")
-    assert '"sync"' not in source.replace('"/sync"', "")
-    assert "/api/anki/sync" not in source
-    for name in ("app.js", "lib.js", "index.html"):
-        assert "/api/anki/sync" not in (PATH.parent / "static" / name).read_text(encoding="utf-8")
-
-
-def test_guess_fields_for_a_rich_note_type():
-    names = ["Expression", "Reading", "Furigana", "Meaning", "Definition (JP)", "Sentence", "Sentence Audio",
-             "Word Audio", "Image", "Pitch Accent", "Pitch Graph", "Pitch Position", "Selected Definition",
-             "Frequency", "Notes"]
-    assert portal.guess_fields(names) == {
-        "Expression": "{expression}", "Reading": "{reading}", "Furigana": "{furigana}", "Meaning": "{glossary}",
-        "Definition (JP)": "{glossary}", "Sentence": portal.SENTENCE_CLOZE, "Sentence Audio": "{portal-sentence-audio}",
-        "Word Audio": "{audio}", "Image": "{portal-picture}", "Pitch Accent": "{pitch-accents}",
-        "Pitch Graph": "{pitch-accent-graphs}", "Pitch Position": "{pitch-accent-positions}",
-        "Selected Definition": "{popup-selection-text}", "Frequency": "{frequency-harmonic-rank}", "Notes": ""}
-
-
-def test_guess_fields_for_basic_and_other_names():
-    assert portal.guess_fields(["Front", "Back"]) == {"Front": "{expression}", "Back": "{glossary}"}
-    assert portal.guess_fields(["Expression", "Meaning", "Sentence Audio", "Screenshot"]) == {
-        "Expression": "{expression}", "Meaning": "{glossary}", "Sentence Audio": "{portal-sentence-audio}",
-        "Screenshot": "{portal-picture}"}
-    assert portal.guess_fields(["Vocab-Kana", "image"])["Vocab-Kana"] == "{reading}"
-    # Nothing recognisable: the first field still gets the word (Anki checks duplicates on it).
-    assert portal.guess_fields(["Feld 1", "Feld 2"]) == {"Feld 1": "{expression}", "Feld 2": ""}
-
-
 def test_host_names_from_tailscale_status():
     status = {"Self": {"HostName": "desk", "DNSName": "desk.example.ts.net.", "TailscaleIPs": ["100.101.1.1"]}}
     names = portal.host_names(["127.0.0.1"], ["phone-alias"], status)
@@ -721,43 +551,6 @@ def test_service_address():
     assert portal.service_address(":9999", ("127.0.0.1", 1)) == ("127.0.0.1", 9999)
 
 
-# ---------------------------------------------------------------- pictures with PyAV
-
-
-def synthetic_ts(seconds=2, fps=10):
-    """A tiny MPEG-TS clip whose frame brightness encodes its time: frame n is grey level 10*n."""
-    av = pytest.importorskip("av")
-    import io
-    buf = io.BytesIO()
-    with av.open(buf, "w", format="mpegts") as out:
-        stream = out.add_stream("mpeg2video", rate=fps)
-        stream.width, stream.height, stream.pix_fmt = 64, 48, "yuv420p"
-        for n in range(seconds * fps):
-            frame = av.VideoFrame(64, 48, "gray")
-            frame.planes[0].update(bytes([min(255, 10 * n)]) * frame.planes[0].buffer_size)
-            frame = frame.reformat(format="yuv420p")
-            frame.pts = n
-            for packet in stream.encode(frame):
-                out.mux(packet)
-        for packet in stream.encode(None):
-            out.mux(packet)
-    return buf.getvalue()
-
-
-def test_frame_jpeg_from_a_segment():
-    av = pytest.importorskip("av")
-    import io
-    data = synthetic_ts()
-    jpeg = portal.frame_jpeg(data, 1.0, relative=True)
-    assert jpeg.startswith(b"\xff\xd8")
-    with av.open(io.BytesIO(jpeg)) as img:
-        frame = next(img.decode(video=0))
-        assert (frame.width, frame.height) == (64, 48)
-        level = float(frame.to_ndarray(format="gray").mean())
-    assert 90 <= level <= 115  # the frame at 1.0 s (n = 10, grey 100), not the first one
-    assert portal.frame_jpeg(data, 99, relative=True).startswith(b"\xff\xd8")  # past the end: the last frame
-
-
 def test_with_start_marks_a_resume_in_master_and_media_playlists():
     master, _, _ = portal.rewrite_master(MASTER, "/api/hls/TOKEN/")
     started = portal.with_start(master, 482)
@@ -775,34 +568,6 @@ def test_with_start_marks_a_resume_in_master_and_media_playlists():
 
 
 # ---------------------------------------------------------------- word colours
-
-
-def test_sync_asks_the_server_for_the_card_setups_deck_only_when_the_page_does(tmp_path, monkeypatch):
-    services = make_services(tmp_path, "local")
-    sent = []
-
-    def request(base, method, path, body=None, headers=None, timeout=None):
-        if path == "/health":
-            return 200, b'{"model": "tiny"}'
-        sent.append(json.loads(body))
-        reply = {"ok": True, "cues": []}
-        if "deck" in sent[-1]:
-            reply["deck"] = {"token": "e1.1", "status": "ok", "full": True, "notes": [[1, "猫", "", "new", None]], "removed": []}
-        return 200, json.dumps(reply).encode()
-
-    monkeypatch.setattr(portal, "request", request)
-    plain = services.sync({"video_id": "dQw4w9WgXcQ", "t": 1})
-    assert "deck" not in sent[-1] and "deck" not in plain
-    monkeypatch.setattr(services, "card", lambda: {"deck": "Fixture deck"})
-    answer = services.sync({"video_id": "dQw4w9WgXcQ", "t": 1, "deck": {"since": "e1.0"}})
-    assert sent[-1]["deck"] == {"name": "Fixture deck", "since": "e1.0"}
-    assert answer["deck"]["notes"] == [[1, "猫", "", "new", None]]
-    # The page names a token, never a deck; anything else it sends is dropped.
-    services.sync({"video_id": "dQw4w9WgXcQ", "t": 1, "deck": {"since": "bad token!", "name": "Other"}})
-    assert sent[-1]["deck"] == {"name": "Fixture deck", "since": None}
-    monkeypatch.setattr(services, "card", lambda: None)
-    services.sync({"video_id": "dQw4w9WgXcQ", "t": 1, "deck": {}})
-    assert sent[-1]["deck"] == {"name": "", "since": None}  # no card setup: the server's automatic deck
 
 
 def test_the_page_gets_the_extensions_own_words_js():

@@ -154,14 +154,14 @@
       <p class="group-note">Listening mode hides the text while the video plays.</p>
       <h3 class="group-label">Anki</h3>
       <div class="group">
-        <button id="set-anki" class="row-item link" type="button"><span id="set-anki-text">Deck and note type</span><span class="chevron" aria-hidden="true"></span></button>
+        <button id="set-anki" class="row-item link" type="button"><span id="set-anki-text">Card template</span><span class="chevron" aria-hidden="true"></span></button>
         <div id="set-anki-sync-status" class="row-item status-text" hidden></div>
       </div>
       <div id="devices-group" hidden>
         <h3 class="group-label">Paired devices</h3>
         <div id="devices" class="group"></div>
       </div>
-      <h3 class="group-label">Server</h3>
+      <h3 class="group-label">JuraCore</h3>
       <div class="group">
         <div id="set-status" class="row-item status-text"></div>
         <div id="set-watch-history" class="row-item status-text" hidden></div>
@@ -195,15 +195,32 @@
     </div>
     <div class="sheet-scroll">
       <p id="anki-message" class="group-note" role="status" hidden></p>
-      <h3 class="group-label">Cards go to</h3>
+      <h3 class="group-label">Card template</h3>
       <div class="group">
-        <label class="row-item">Deck<select id="anki-deck" class="select"></select></label>
-        <label class="row-item">Note type<select id="anki-model" class="select"></select></label>
+        <label class="row-item">Template<select id="anki-template" class="select"></select></label>
       </div>
-      <h3 class="group-label">Fields</h3>
-      <div id="anki-fields" class="group"></div>
-      <p class="group-note">Each field gets a part of the word's dictionary entry, the sentence, its audio or a
-        picture of the video. Fields left empty stay empty.</p>
+      <p class="group-note">JuraCore adds each card from a template: a deck, a note type, and the field for each part.</p>
+      <div id="anki-chosen" hidden>
+        <div class="group">
+          <div id="anki-chosen-summary" class="row-item status-text"></div>
+          <div id="anki-chosen-fields" class="row-item status-text"></div>
+        </div>
+        <p class="group-note">Change it in JuraCore.</p>
+      </div>
+      <div id="anki-own" hidden>
+        <h3 class="group-label">Cards go to</h3>
+        <div class="group">
+          <label class="row-item">Deck<select id="anki-deck" class="select"></select></label>
+          <label class="row-item">Note type<select id="anki-note-type" class="select"></select></label>
+          <label class="row-item">Tags<input id="anki-tags" class="select" autocomplete="off" spellcheck="false"></label>
+          <label class="row-item">Duplicates in<select id="anki-scope" class="select">
+            <option value="deck">This deck</option><option value="collection">All decks</option></select></label>
+        </div>
+        <h3 class="group-label">Fields</h3>
+        <div id="anki-fields" class="group"></div>
+        <p class="group-note">Each field gets a part of the word's dictionary entry, the sentence, its audio or a
+          picture of the video. Fields left empty stay empty.</p>
+      </div>
       <div class="sheet-foot">
         <button id="anki-save" class="mine" type="button">Save</button>
       </div>

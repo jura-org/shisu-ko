@@ -112,8 +112,9 @@ send them: setup asks once, where Firefox is installed, and
 no setup, or `nix run . -- ...` in a checkout) sets it at any time. That reads Firefox's cookie
 store once to check that it holds YouTube cookies (only their names are looked at), writes
 `"cookies_from_browser": "firefox"` to `~/.shisu-ko/config.json` and exits; from the next start
-on, every download sends Firefox's YouTube cookies, whether the server was started by hand or
-with the popup's **Start server** button. `--save-cookies-from-browser none` forgets it, and
+on, downloads first send Firefox's YouTube cookies, whether the server was started by hand or
+with the popup's **Start server** button. If yt-dlp reports expired cookies and YouTube refuses
+the audio twice with HTTP 403, the Shisu-ko server tries once without cookies. `--save-cookies-from-browser none` forgets it, and
 `--cookies-from-browser none` leaves it out for one start. `run.cmd --check`
 (`nix run github:Multysquid/shisu-ko#check` with Nix) says which browser is used.
 

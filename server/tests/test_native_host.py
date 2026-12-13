@@ -502,8 +502,8 @@ def test_the_popup_list_tells_the_two_looks_for_a_newer_version_apart():
 def test_the_popup_list_says_what_the_popup_offers_a_server_started_with_no_update(monkeypatch):
     """Under run.cmd / run.sh too, App.update_blocker() gives --no-update as a reason, since the
     launcher would restart the server without updating it, so /health's `launcher` is false, as for
-    a server they did not start: decideUpdate() in background.js calls that "cannot", and
-    renderUpdate() in popup.js offers no Update button for it, only a banner saying the server was
+    a server they did not start: decideUpdate() in legacy-server.js calls that "cannot", and
+    renderUpdate() in legacy-popup.js offers no Update button for it, only a banner saying the server was
     not started by run.cmd / run.sh. Nothing is offered, so nothing is refused; the option's line
     says what the viewer sees, and changes with that banner."""
     from types import SimpleNamespace
@@ -516,9 +516,9 @@ def test_the_popup_list_says_what_the_popup_offers_a_server_started_with_no_upda
     assert server.App.update_blocker(SimpleNamespace(args=server.parse_args([]))) is None
     assert "--no-update" in server.App.update_blocker(SimpleNamespace(args=server.parse_args(["--no-update"])))
     assert '"launcher": self.update_blocker() is None,' in (SERVER_DIR / "server.py").read_text(encoding="utf-8")
-    background = (ROOT / "addon" / "background.js").read_text(encoding="utf-8")
+    background = (ROOT / "addon" / "legacy-server.js").read_text(encoding="utf-8")
     assert 'else if (serverLauncher === false) decision.server = "cannot";' in background
-    popup = (ROOT / "addon" / "popup.js").read_text(encoding="utf-8")
+    popup = (ROOT / "addon" / "legacy-popup.js").read_text(encoding="utf-8")
     cannot = re.search(r'\} else if \(decision\.server === "cannot"\) \{(.*?)\} else if', popup, re.S)
     assert cannot, "renderUpdate() has a branch for a server that cannot update itself"
     assert "showUpdate" not in cannot.group(1), cannot.group(1)

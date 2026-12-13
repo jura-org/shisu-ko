@@ -9,6 +9,11 @@
 const SHISUKO_DEFAULT_SETTINGS = Object.freeze({
   // subtitles
   enabled: true,
+  // JuraCore's address. Loopback only: background.js uses nothing else, since the token goes with
+  // every request (coreBase()).
+  coreUrl: "http://127.0.0.1:8780",
+  // Bridge: the old Shisu-ko server's address (server/), asked when JuraCore does not answer.
+  // Goes with server/.
   serverUrl: "http://127.0.0.1:8790",
   fontScale: 1.0,
   pauseOnHover: true,
@@ -39,21 +44,23 @@ const SHISUKO_DEFAULT_SETTINGS = Object.freeze({
   showMiningButtons: true,
   transcriptSide: "right", // "right" | "left"
   // transcription
-  // The Whisper model the server should use: a faster-whisper size (large-v3, large-v3-turbo,
-  // distil-large-v3, medium, small, base, tiny, ...) or the Hugging Face repo id "owner/name" of a
-  // CTranslate2 model (kotoba-tech/kotoba-whisper-v2.0-faster). Empty means the server's --model.
-  // The sizes name the same weights on an Apple GPU, where the server loads their MLX build
-  // instead; a repo id must then be an MLX one (mlx-community/whisper-large-v3-mlx).
+  // The model JuraCore's session asks for, exactly (a name from its registry, GET /v1/models, or a
+  // Hugging Face repo id "owner/name"). Empty means JuraCore's own default_model.
   model: "",
   // Server options the popup's Start server button passes to run.cmd / run.sh, as typed, from the
   // list in start-options.js (SHISUKO_START_OPTIONS), which server/native_host.py checks again.
   // Empty starts the server with its defaults, as the button always did.
   startOptions: "",
   // sentence mining
-  // The server attaches a line's audio and picture to a new Yomitan note when it matches a line of
+  // JuraCore attaches a line's audio and picture to a new Yomitan note when it matches a line of
   // the video playing; off, it attaches only what the viewer mines by hand (Alt+Shift+M). The
-  // field names and the clip settings below go to the server inside every /sync.
+  // field names and the clip settings below are the session's enrichment registration
+  // (PUT /v1/sessions/{id}/anki).
   autoMine: true,
+  // A JuraCore card template ("default", say): with one, Alt+Shift+M and a line's button create a
+  // card from it (POST /v1/actions/anki.mine, kind create). Empty, they fill the newest card (kind attach,
+  // newest), which is what Yomitan just made. There is no built-in template.
+  mineTemplate: "",
   ankiImageField: "Picture",
   ankiAudioField: "SentenceAudio",
   ankiSentenceField: "",

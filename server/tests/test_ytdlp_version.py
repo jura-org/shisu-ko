@@ -4,7 +4,7 @@ The incident behind it (0.30.0): YouTube rolled out new players in November 2026
 others), yt-dlp's challenge solver crashed on them in Deno ("a.addOnDisposeCallback is not a
 function"), every format went missing and each download ended in "The page needs to be
 reloaded", which the viewer saw on the video and the server retried every 30 s for ever. yt-dlp
-2026.11.23 reads those players. requirements.txt now names it as the floor, update.py installs it
+2026.11.23 reads those players. requirements.txt names the release floor, update.py installs it
 (test_update.py), and the server tells an unsolved challenge from other failures: it is
 permanent, and its message says to update yt-dlp, not to reload the page.
 """
@@ -170,13 +170,14 @@ def test_the_update_hint_fits_the_install(monkeypatch):
 
 def test_the_start_names_the_yt_dlp_or_what_stops_it(monkeypatch):
     monkeypatch.setattr(server, "ytdlp_update_hint", lambda: "HINT")
-    level, line = server.ytdlp_status("2026.11.23", ["deno", "node"])
+    floor = server.YTDLP_MIN_VERSION
+    level, line = server.ytdlp_status(floor, ["deno", "node"])
     # It names the runtimes it hands yt-dlp, never that yt-dlp takes them: that is their versions' say.
-    assert level == logging.INFO and line == ("yt-dlp 2026.11.23 fetches the audio; JavaScript runtimes for it: "
+    assert level == logging.INFO and line == (f"yt-dlp {floor} fetches the audio; JavaScript runtimes for it: "
                                               "deno, node (it takes Deno 2.3+ or Node.js 22+; --check says which)")
     level, line = server.ytdlp_status("2026.10.26", ["deno"])
-    assert level == logging.WARNING and "yt-dlp 2026.10.26 is older than 2026.11.23" in line and line.endswith(": HINT")
-    level, line = server.ytdlp_status("2026.11.23", [])
+    assert level == logging.WARNING and f"yt-dlp 2026.10.26 is older than {floor}" in line and line.endswith(": HINT")
+    level, line = server.ytdlp_status(floor, [])
     assert level == logging.WARNING and "no JavaScript runtime" in line and "Deno 2.3+ or Node.js 22+" in line
     assert "the browser's PATH" in line, "a runtime installed while the browser runs is not on it yet"
     level, line = server.ytdlp_status(None, ["deno"])
@@ -341,7 +342,7 @@ def test_an_unsolved_challenge_says_what_to_do(monkeypatch):
 def test_signed_in_without_a_runtime_yt_dlp_takes_the_remedy_is_a_runtime(monkeypatch):
     # Signed in, yt-dlp never says "No supported JavaScript runtime": its clients all need one, and
     # with Node 20 (refused since 2026.06.09) or none at all it only says the challenge stayed unsolved.
-    monkeypatch.setattr(server, "installed_ytdlp_version", lambda: "2026.11.23")
+    monkeypatch.setattr(server, "installed_ytdlp_version", lambda: server.YTDLP_MIN_VERSION)
     for ydl in (ydl_with(node=Runtime("20.11.0", supported=False)), ydl_with(deno=Runtime(None)), ydl_with(bun=None)):
         exc = unsolved(UNAVAILABLE, N_FAILED, ydl=ydl)
         assert exc.no_runtime and server.friendly_error(exc).startswith("yt-dlp finds no JavaScript runtime it supports")

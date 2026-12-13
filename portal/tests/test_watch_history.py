@@ -97,7 +97,6 @@ def test_no_cookies_or_the_container_leave_it_inactive_with_a_reason(home, monke
 
 def test_info_tells_the_page(home, monkeypatch):
     with_cookies(home)
-    monkeypatch.setattr(portal.Services, "language", lambda self: "ja")
     on = portal.Services(SimpleNamespace(mode="local", config=home / "portal.json", watch_history="on"))
     on.state = portal.PortalState(home / "state.json")
     assert on.info()["watch_history"] == "on" and on.hls.capture_tracking

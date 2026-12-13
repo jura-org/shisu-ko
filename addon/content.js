@@ -5,14 +5,15 @@
  *
  * Responsibilities:
  *  - find the player and <video>, follow YouTube's single-page navigation
- *  - every second, tell the local Whisper server which video and playhead we are at
- *    and collect the timestamped cues it has produced so far
+ *  - every second, tell JuraCore (through the background, which holds the token and the session)
+ *    which video and playhead we are at, and apply what changed in its cues since our cursor
  *  - render the active cue as ordinary DOM text over the player so dictionary
  *    extensions such as Yomitan can scan it; pause the video while the text is hovered
  *  - optional transcript panel listing every cue (also plain text)
- *  - sentence mining is the server's: it attaches a line's audio and picture to the card Yomitan
- *    made from it. This script sends the popup's Anki settings with every /sync, the viewer's own
- *    mine (Alt+Shift+M, a line's button) with the next one, and toasts what the server reports
+ *  - sentence mining is JuraCore's: it attaches a line's audio and picture to the card Yomitan
+ *    made from it. This script hands the popup's Anki settings to the background with every sync
+ *    (the session's enrichment registration), sends the viewer's own mine (Alt+Shift+M, a line's
+ *    button) as one JuraCore operation, and toasts its outcome
  */
 
 (() => {
@@ -29,8 +30,8 @@
   const SYNC_INTERVAL_MS = 1000;
   const RENDER_INTERVAL_MS = 100;
   const DISCOVER_INTERVAL_MS = 750;
-  // Heartbeat while a paused video needs nothing: slow enough to be free, far below the server's
-  // 30 s client timeout (it stops transcribing for a session nobody has synced since then).
+  // Heartbeat while a paused video needs nothing: slow enough to be free, far below the 60 s after
+  // which JuraCore lets an enrichment registration lapse (every sync renews it).
   const SYNC_IDLE_INTERVAL_MS = 5000;
   const RESUME_DELAY_MS = 350;
   const TOAST_MS = 3500;
@@ -39,12 +40,22 @@
   const STATUS_ERROR_MAX_CHARS = 160;
   const STATUS_NAME_MAX_CHARS = 100;
   const MINE_RECENT_WINDOW_S = 6;
-  // A mine the server has not answered by then is given up: it waits up to a minute for audio
-  // still being fetched, and a server older than 0.22.0 never answers one at all.
+  // A mine JuraCore has not brought to a final state by then is given up on here: it waits for
+  // audio still being fetched, and an uncertain Anki write is reconciled before it answers.
   const MINE_TIMEOUT_MS = 90000;
+  // JuraCore answers 202 while a mine is pending or uncertain; the same body goes again this often
+  // (it never starts a second write for one operation id).
+  const MINE_RETRY_MS = 1500;
+  // A JuraCore card template id (CreateOptions.template in api/openapi.yaml).
+  const TEMPLATE_RE = /^[a-z0-9_-]{1,40}$/;
+  // The session's view of cues, as background.js names it when it opens the session
+  // (addon/tests/popup-copies.test.js keeps the two equal).
+  const CUE_VIEW = "subs";
+  // JuraCore's codes for "no Anki to mine into" and "no mining here": the line goes to Downloads.
+  const NO_ANKI = new Set(["anki_unavailable", "not_implemented"]);
   // The deck index behind the word colours is asked for this often. The background answers from
-  // the rows the server sent with the last /sync, so most asks come back "unchanged" for the price
-  // of a message, and a card just made shows within seconds; a failing ask is logged this often.
+  // the rows JuraCore's deck sent last, so most asks come back "unchanged" for the price of a
+  // message, and a card just made shows within seconds; a failing ask is logged this often.
   const WORD_INDEX_REFRESH_MS = 2000;
   const WORD_INDEX_LOG_MS = 60000;
   // The settings the deck index depends on: a change to any of them starts it over.
@@ -60,8 +71,8 @@
   // A blank shorter than this reads as a flicker rather than a pause, so the text is held instead.
   const MIN_BLANK_S = 0.3;
   const CUE_LEAD_IN_S = 0.15;
-  // A playhead less than this far past a covered end is the server catching up, not a seek into
-  // an untranscribed stretch: the server's own --window, the 40 s of speech it takes at a time. A
+  // A playhead less than this far past a covered end is JuraCore catching up, not a seek into
+  // an untranscribed stretch: its window, the 40 s of speech it takes at a time. A
   // live stream's covered end trails the edge by the LIVE_MIN_WINDOW it waits for there, the tail
   // segment the next window takes over and the transcription itself, while the viewer sits 10-40 s
   // behind that edge; a plain video's, whenever a window takes longer to transcribe than to play.
@@ -142,24 +153,35 @@
     transcriptEl: null,
     transcriptList: null,
     cues: [],
-    cueById: new Map(), // id -> cue, so no hot path scans the cue array
-    // Counts the times the cues and `since` started over; a /sync answer from before the last
+    // A cue's `id` here is this page's own number for it, never reused: JuraCore names a cue by
+    // its item id in the view (`key`), an opaque string, and one session can mix results.
+    cueById: new Map(), // local id -> cue, so no hot path scans the cue array
+    cueKeys: new Map(), // item id -> local id
+    nextCueId: 1,
+    // Counts the times the cues and the cursor started over; a sync answer from before the last
     // one was asked with a cursor that means nothing now, however the video id compares.
     cueGeneration: 0,
-    since: 0,
+    // The cue view's cursor of the last answer applied, null for none: JuraCore answers what
+    // changed since, or everything for a cursor it did not issue last.
+    cursor: null,
     covered: [],
     duration: 0,
     serverStatus: "idle",
     serverError: null,
     offline: false,
+    offlineText: null, // bridge: the background's offline line for this system, or null
     serverSession: null,
-    // The background refused this tab's /sync: another tab holds the server. Nothing in such an
-    // answer came from the server, so nothing about the server is known while this is true.
+    // The background refused this tab's sync: another tab holds JuraCore. Nothing in such an answer
+    // came from JuraCore, so nothing about it is known while this is true.
     standby: false,
-    languagePaused: false, // the server stopped transcribing: the speech is not the subtitle language
-    heard: null, // the language code the server hears instead, when it names one
-    modelLoading: null, // name of the model the server is loading right now; cues wait for it
+    // What stands between this tab and JuraCore, {text, error}: no access yet, a contract this
+    // build does not speak, a capability it lacks. null when nothing does.
+    coreProblem: null,
+    noEngine: false, // JuraCore runs but has no transcription engine: nothing will come
+    languagePaused: false, // JuraCore stopped transcribing: the speech is not the subtitle language
+    heard: null, // the language code JuraCore hears instead, when it names one
     modelError: null, // why the model this client asked for cannot be used
+    modelNotice: null, // a model outcome JuraCore reported: another accepted model served instead
     activeCueId: null,
     activeLineEl: null,
     transcriptDirty: true,
@@ -187,12 +209,10 @@
     // The playhead on the video's own clock as of the last request outside an ad, or where the
     // video will start before the first: what is sent while an ad runs on its clock (see sync).
     contentPlayhead: 0,
-    // The viewer's own mine until the server answers it: { cue_id, nonce, session, at, generation },
-    // sent with every /sync (see mineCue), or null.
+    // The viewer's own mine until JuraCore gives it a final state: { body, at, sentAt, inFlight,
+    // videoId, cue, frame } (see mineCue), or null.
     mining: null,
-    // The cursor into the server's mining log (/sync's `mined_next`); null asks where it stands.
-    minedSince: null,
-    ankiError: null, // the last `anki_error` the server gave, toasted once
+    ankiError: null, // the last refusal of the enrichment registration, toasted once
     // The deck's words as SHISUKO_WORDS.buildIndex() holds them, for the word colours: `at` is the
     // background's timestamp of the entries it was built from (the `since` of the next ask), `key`
     // a fingerprint of those entries, so an index refetched unchanged does not redraw the transcript.
@@ -221,14 +241,14 @@
     videoListeners: null,
     lastSeekSync: 0,
     lastSyncAt: 0,
-    sentPaused: null, // the `paused` the last /sync carried
+    sentPaused: null, // the `paused` the last sync carried
     lastHref: null,
     rediscover: true, // re-query the player and video on the next discover() tick
     // A live stream's cues sit on the stream's media clock, which the player exposes as
     // getProgressState().current; video.currentTime restarts from an arbitrary point on every load.
     live: false,
     liveOffset: 0, // media clock minus video.currentTime, refreshed on every sync
-    // What the server calls the session (`live` in every /sync answer). The player's API above
+    // What JuraCore calls the source (`source.live` in every sync answer). The player's API above
     // answers only in Firefox and is not read through an ad; this one is for the status line
     // alone and never moves the clock.
     serverLive: false,
@@ -308,7 +328,7 @@
     }
   }
 
-  // The server's own words about a session, or null: anything that is not a string is not shown.
+  // JuraCore's own words about a session, or null: anything that is not a string is not shown.
   function errorText(value) {
     return typeof value === "string" && value ? value : null;
   }
@@ -423,11 +443,11 @@
     const next = Object.assign({}, DEFAULT_SETTINGS, changes.settings.newValue || {});
     // A verdict belongs to the name it was given for. Keeping it under a corrected name would show
     // "model large-v3: not a model name" until the next round trip, up to five seconds while paused,
-    // so the old verdict goes now and the server is asked about the new name at once.
+    // so the old verdict goes now and JuraCore is asked about the new name at once.
     const modelChanged = modelForSync(next) !== modelForSync(state.settings);
     if (modelChanged) {
       state.modelError = null;
-      state.modelLoading = null;
+      state.modelNotice = null;
     }
     // The index belongs to a deck and the fields a word and its pitch are read from; with any of
     // them changed, or a colour switched, the lines go back to plain text now and the new deck is
@@ -495,8 +515,8 @@
     return family ? `"${family}", ${preset}` : preset;
   }
 
-  // The model name the server is asked for: the setting, trimmed; anything that is not a string
-  // is the server's default. Pure. The server validates the name itself; this only cleans it.
+  // The model name the session asks for: the setting, trimmed; anything that is not a string is
+  // JuraCore's default. Pure. The background checks the name against the contract's rule.
   function modelForSync(settings) {
     const model = settings && settings.model;
     return typeof model === "string" ? model.trim() : "";
@@ -1082,15 +1102,15 @@
     }
   }
 
-  // Forget every cue and everything keyed by a cue id: the transcript lines, the active line, the
-  // hover frame, the covered ranges and the `since` cursor. Cue ids start at 0 again in every
-  // fresh session (another video, a server restart, a model switch), so a stale entry in cueById
-  // would make mergeCues() drop the new cue with the same id and cueById() answer with old text.
+  // Forget every cue and everything keyed by a cue: the transcript lines, the active line, the
+  // hover frame, the covered ranges and the cursor. A full answer, another video and a new session
+  // all start here, so no cue of before can answer for one of now.
   function dropCues() {
     state.cues = [];
     state.cueById.clear();
+    state.cueKeys.clear();
     state.cueGeneration++;
-    state.since = 0;
+    state.cursor = null;
     state.covered = [];
     state.transcriptDirty = true;
     state.transcriptRebuild = true;
@@ -1103,6 +1123,7 @@
   }
 
   function onVideoChanged(id) {
+    const left = state.videoId;
     state.videoId = id;
     dropCues();
     state.duration = 0;
@@ -1111,12 +1132,13 @@
     state.offline = false;
     state.serverSession = null;
     state.standby = false;
-    state.mining = null; // its cue is the last video's
-    state.minedSince = null; // another video is another session, with a log of its own
+    state.coreProblem = null;
+    state.noEngine = false;
+    state.mining = null; // its line is the last video's
     state.languagePaused = false;
     state.heard = null;
-    state.modelLoading = null;
     state.modelError = null;
+    state.modelNotice = null;
     state.hoverPaused = false;
     state.awaitingPlayerMove = false;
     state.lastSyncAt = 0;
@@ -1128,10 +1150,12 @@
     clearResumeTimer();
     renderTranscript();
     updateStatus();
+    // Off a video the session has nothing left to do; another video's sync replaces it by itself.
+    if (left && !id) sendMessage({ type: "closeSession" });
     if (id) sync();
   }
 
-  // ------------------------------------------------------------ server sync
+  // ------------------------------------------------------------ JuraCore sync
 
   // The covered range the playhead sits in, or null when this position is not covered. Pure: the
   // covered list and a time in, one of its ranges out.
@@ -1151,13 +1175,34 @@
     return range ? range[1] : null;
   }
 
-  // Should the tick actually talk to the server? While the video plays, always: the playhead moves
+  // JuraCore's coverage as the plain ranges the rest of this script reads. Each span names the
+  // result that serves it, and spans of two results can meet end to end: to the viewer that is
+  // one transcribed stretch, so spans that touch (or overlap) become one range. Pure: the sync's
+  // `coverage` in, sorted [start, end] pairs out.
+  function coveredSpans(coverage) {
+    const spans = [];
+    for (const item of Array.isArray(coverage) ? coverage : []) {
+      const span = item && Array.isArray(item.span) ? item.span.map(Number) : null;
+      if (!span || span.length !== 2 || !Number.isFinite(span[0]) || !Number.isFinite(span[1]) || span[1] < span[0]) continue;
+      spans.push(span);
+    }
+    spans.sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (const span of spans) {
+      const last = merged[merged.length - 1];
+      if (last && span[0] <= last[1] + 0.05) last[1] = Math.max(last[1], span[1]);
+      else merged.push([span[0], span[1]]);
+    }
+    return merged;
+  }
+
+  // Should the tick actually talk to JuraCore? While the video plays, always: the playhead moves
   // and cues are wanted. While it is paused, every tick only until the playhead's line is covered
   // (the viewer is waiting for it), then a slow heartbeat that still notices a restart, an error or
-  // a late cue, and keeps the server from dropping the session for want of a client. How far ahead
-  // the server transcribes is its own business (--lookahead): a paused viewer needs none of it now.
-  // A mine the viewer asked for goes out, and is answered, on the next tick, and so does a pause
-  // or a resume: the server looks at Anki every second while a viewer mining has paused.
+  // a late cue, and renews the session's enrichment registration. How far ahead JuraCore
+  // transcribes is its own business: a paused viewer needs none of it now. A pause or a resume goes
+  // out on the next tick, and so does every tick while the viewer's own mine is open: JuraCore
+  // looks at Anki more often while a client mining has paused.
   // Pure: { mining, paused, sentPaused, t, status, covered, lastSyncAt, standby } and a clock in,
   // a decision out.
   function shouldSync(st, now) {
@@ -1165,7 +1210,7 @@
     if (now - (st.lastSyncAt || 0) >= SYNC_IDLE_INTERVAL_MS) return true;
     // Standing by, paused: the heartbeat above is the whole cadence. Its status was left wherever
     // the last real answer put it, so without this the rule below would make the tab ask every
-    // tick for a server it is not allowed to reach. A playing tab already returned true: that is
+    // tick for a JuraCore it is not allowed to reach. A playing tab already returned true: that is
     // what makes taking the right back immediate the moment the viewer looks at it.
     if (st.standby) return false;
     if (st.status !== "ready") return true; // still fetching, decoding, erroring: keep watching
@@ -1176,6 +1221,7 @@
     const video = state.video;
     if (!video) return;
     pollWordIndex();
+    pumpMine();
     const decision = {
       mining: !!state.mining,
       paused: !!video.paused,
@@ -1189,6 +1235,13 @@
     if (shouldSync(decision, Date.now())) sync();
   }
 
+  // What the background says stands between this tab and JuraCore, as the status line puts it.
+  // Waiting for the viewer's answer in JuraCore is no error; the rest are. Pure.
+  function coreProblemOf(result) {
+    if (!result || !result.core) return null;
+    return { text: errorText(result.error) || "JuraCore refused", error: !(result.core === "access" && result.access && result.access.state === "pending") };
+  }
+
   async function sync() {
     const s = state.settings;
     if (!s.enabled || !state.videoId || !state.video || state.syncInFlight) return;
@@ -1196,15 +1249,14 @@
     const generation = state.cueGeneration;
     // An ad runs on a clock of its own, so the position sent while one shows is the video's: where
     // it was at the last request outside an ad, or where it will start before the first (the
-    // link's t=, else 0). The request itself still goes out: the server hears of a new video only
-    // through /sync, so a pre-roll ad used to hold up the audio fetch and the first window by its
-    // whole length, and a long mid-roll let the session time out.
+    // link's t=, else 0). The request itself still goes out: JuraCore hears of a new video only
+    // through a sync, so a pre-roll ad would hold up the audio fetch and the first window by its
+    // whole length, and a long mid-roll would let the session idle out.
     const ad = isAdPlaying();
     if (!ad) {
       updateLiveClock();
       state.contentPlayhead = playhead();
     }
-    const mine = pendingMine();
     const paused = !!state.video.paused;
     state.syncInFlight = true;
     state.lastSyncAt = Date.now();
@@ -1212,140 +1264,203 @@
     let result;
     try {
       result = await sendMessage({
-        type: "api",
-        path: "/sync",
+        type: "syncTab",
         body: {
           video_id: videoId,
-          url: location.href,
-          t: state.contentPlayhead,
+          playhead: state.contentPlayhead,
           paused,
-          since: state.since,
+          cursor: state.cursor,
           model: modelForSync(s),
           anki: ankiForSync(s),
-          mined_since: state.minedSince,
-          ...(mine ? { mine } : {}),
         },
       });
     } finally {
       state.syncInFlight = false;
     }
     // Another video now, or this one again after a detour (A -> B -> A while the request hung):
-    // the cues started over meanwhile, and taking this answer's `next` as the cursor would leave
-    // everything before it unfetched for good. The tick asks again with the fresh cursor.
+    // the cues started over meanwhile, and this answer's diff is against a set no longer held.
+    // The tick asks again with the fresh cursor.
     if (videoId !== state.videoId || generation !== state.cueGeneration) return;
-    // The background refused this tab: another tab holds the server, and this answer never left
-    // the browser. So nothing is written down here -- not the cues, not `since`, not the covered
-    // ranges, and least of all "the server is reachable". A standby tab that recorded that would
-    // be unable to tell waiting for its turn from a dead server.
-    if (result && result.ok && result.data && result.data.status === "standby") {
+    // The background refused this tab: another tab holds JuraCore, and this answer never left the
+    // browser. So nothing is written down here -- not the cues, not the cursor, not the covered
+    // ranges, and least of all "JuraCore is reachable". A standby tab that recorded that would
+    // be unable to tell waiting for its turn from a JuraCore that is not running.
+    if (result && result.ok && result.standby === true) {
       state.standby = true;
       updateStatus();
       return;
     }
+    const modelChanged = modelForSync(s) !== modelForSync(state.settings);
     if (!result || !result.ok) {
       // Not standby, so the election let this request through: the background answers standby
       // only with ok: true. A flag left by the last refused tick would rank above the verdict
       // below in statusText().
       state.standby = false;
       // The language verdict came from the last answer that was one; this one says nothing about
-      // the session, so it goes, as on a restart, or statusText() would show the pause in place of
-      // the error below. The next real answer brings it back.
+      // the session, so it goes, or statusText() would show the pause in place of the error below.
       state.languagePaused = false;
       state.heard = null;
-      // Only an answer the server itself gave carries `data` (null for an empty body). Without it
-      // nothing of ours answered: the server unreachable, something else on its port (not JSON),
-      // or the background gone (sendMessage's own {ok, error} during a reload or a worker restart),
-      // and every other message would fail the same way.
-      if (!result || result.offline || !("data" in result)) {
-        if (state.mining) {
-          state.mining = null; // nobody to mine it: said now, not at the timeout
-          showToast("Mining failed: " + (errorText(result && result.error) || "Server unreachable"), "error", 6000);
-        }
-        state.offline = true;
-        state.serverStatus = "offline";
-        state.serverError = errorText(result && result.error) || "Server unreachable";
-      } else {
-        // The server is up and refused this request (a 400 for an odd id, a 500 from a broken
-        // cache): its own words, in the error style. It is not offline.
+      state.coreProblem = coreProblemOf(result);
+      if (state.coreProblem) {
+        state.offline = false;
+        state.serverStatus = "core";
+        state.serverError = state.coreProblem.text;
+      } else if (result && typeof result.modelError === "string") {
+        // The model this viewer asked for was refused: the popup's to fix, said under its name.
+        state.offline = false;
+        if (!modelChanged) state.modelError = result.modelError;
+        state.serverStatus = "error";
+        state.serverError = result.modelError;
+      } else if (result && typeof result.code === "string") {
+        // JuraCore is up and refused this request: its own words, in the error style. It is not
+        // offline.
         state.offline = false;
         state.serverStatus = "error";
         state.serverError = errorText(result.error) || "error";
+      } else {
+        // Nothing of ours answered: JuraCore not running, something else on its port, or the
+        // background gone (sendMessage's own {ok, error} during a reload or a worker restart).
+        state.offline = true;
+        state.serverStatus = "offline";
+        state.serverError = errorText(result && result.error) || "JuraCore is not running";
+        // bridge: the background names the server to start for this system (JuraCore on Linux,
+        // the old server elsewhere); without its line, the default below.
+        state.offlineText = result ? errorText(result.offlineText) : null;
       }
       updateStatus();
       return;
     }
     state.standby = false;
     state.offline = false;
+    state.coreProblem = null;
+    state.noEngine = !!result.noEngine;
+    // bridge: the old server's automatic attaches, which it reports in its sync. JuraCore's come
+    // on its event stream, which the background reads and hands on as "enriched" (enrichedToast()).
+    for (const toast of Array.isArray(result.toasts) ? result.toasts : []) {
+      if (toast && typeof toast.text === "string" && toast.text) showToast(toast.text, "ok");
+    }
     const data = result.data || {};
-    // Before the session check: the log belongs to the video, not to one session token.
-    takeMined(data);
-    // Read before the session check: a model switch ends in a fresh session, and the status must
-    // already say what is being loaded while the old one's cues are dropped. An older server sends
-    // neither key, which is the same as nothing loading and nothing wrong. Both are judged for the
-    // name this request carried: when the settings changed it while the request was out, the
-    // storage listener dropped that name's verdict and could not ask about the new one (this
-    // request was in flight), so this answer's verdict stays out and the new name goes right after.
-    const modelChanged = modelForSync(s) !== modelForSync(state.settings);
-    if (!modelChanged) {
-      state.modelLoading = typeof data.model_loading === "string" && data.model_loading ? data.model_loading : null;
-      state.modelError = typeof data.model_error === "string" && data.model_error ? data.model_error : null;
-    }
-    if (typeof data.session === "string" && data.session !== state.serverSession) {
-      const restarted = state.serverSession !== null;
-      state.serverSession = data.session;
-      if (restarted) {
-        // The server started a fresh session for this video (restart, model change): its cue ids
-        // begin at 0 again, so drop what we have (the held sentences too) and fetch the new
-        // transcript from the start. The cues in this answer were asked for with the old session's
-        // `since`, so they are not taken; the status is the new session's and can be shown right away.
-        dropCues();
-        state.serverStatus = data.status || "unknown";
-        state.serverError = errorText(data.error);
-        state.languagePaused = false;
-        state.heard = null;
-        renderTranscript();
-        updateStatus();
-        if (modelChanged) sync();
-        return;
-      }
-    }
-    state.serverStatus = data.status || "unknown";
-    state.serverError = errorText(data.error);
-    // The server gave up on this video's language and stopped transcribing. An older server sends
-    // neither key, which reads as "still listening".
-    state.languagePaused = data.language_paused === true;
-    state.heard = typeof data.heard === "string" ? data.heard : null;
-    if (typeof data.live === "boolean") state.serverLive = data.live; // an older server sends no key: unchanged
-    if (typeof data.duration === "number") state.duration = data.duration;
-    if (Array.isArray(data.covered)) state.covered = data.covered;
-    if (Array.isArray(data.cues) && data.cues.length) mergeCues(data.cues);
-    if (typeof data.next === "number") state.since = data.next;
+    // The enrichment registration JuraCore refused (a field name it will not take): said once.
+    const refused = typeof result.ankiError === "string" && result.ankiError ? result.ankiError : null;
+    if (refused && refused !== state.ankiError) showToast("JuraCore refused the Anki settings: " + refused, "error", 6000);
+    state.ankiError = refused;
+    // Judged for the name this request carried: when the settings changed it while the request
+    // was out, the storage listener dropped that name's verdict, so this answer's stays out and
+    // the new name goes right after.
+    if (!modelChanged) takeNotices(data.notices, modelForSync(s));
+    if (typeof data.session === "string") state.serverSession = data.session;
+    const status = data.status && typeof data.status === "object" ? data.status : {};
+    state.serverStatus = statusOf(status);
+    state.serverError = status.error && typeof status.error === "object" ? errorText(status.error.message) : null;
+    // JuraCore gave up on this video's language and stopped transcribing.
+    state.languagePaused = !!(data.language && data.language.paused === true);
+    state.heard = data.language && typeof data.language.heard === "string" ? data.language.heard : null;
+    const source = data.source && typeof data.source === "object" ? data.source : {};
+    if (typeof source.live === "boolean") state.serverLive = source.live;
+    if (Number.isFinite(source.duration)) state.duration = source.duration;
+    const diff = data.views && typeof data.views === "object" ? data.views[CUE_VIEW] : null;
+    applyCues(diff);
+    if (Array.isArray(data.coverage)) state.covered = coveredSpans(data.coverage);
     updateStatus();
     render();
-    if (modelChanged) sync(); // after this answer is applied, so the new request carries the right `since`
+    if (modelChanged) sync(); // after this answer is applied, so the new request carries the right cursor
+  }
+
+  // The session's status as this script's own word for it. JuraCore's `done` (the need served) and
+  // `working` (it moves toward the need by itself) are closed facts, and decide; its `state` is
+  // open text, used only to say which known step a working session is at. Pure.
+  //   ready: done. error: an error is reported (retrying or not). pending / downloading /
+  //   decoding: working, at that step of the audio. transcribing: working, any other step.
+  //   stopped: neither, with nothing to say why (the language pause and a missing engine are
+  //   reported on their own).
+  function statusOf(status) {
+    if (!status || typeof status !== "object") return "stopped";
+    if (status.error && typeof status.error === "object") return "error";
+    if (status.done === true) return "ready";
+    if (status.working !== true) return "stopped";
+    return ["pending", "downloading", "decoding"].includes(status.state) ? status.state : "transcribing";
+  }
+
+  // The model outcomes JuraCore reports for this session: another accepted model served a window
+  // (a notice, not an error), or none could (an error under the model's name).
+  function takeNotices(notices, model) {
+    state.modelError = null;
+    state.modelNotice = null;
+    for (const notice of Array.isArray(notices) ? notices : []) {
+      if (!notice || typeof notice.message !== "string" || !notice.message) continue;
+      if (model && typeof notice.requested === "string" && notice.requested !== model) continue;
+      if (notice.actual === null) state.modelError = notice.message;
+      else state.modelNotice = notice.message;
+    }
+  }
+
+  // The view's diff (ViewDiff in api/openapi.yaml), applied to what this tab holds: with `full`,
+  // everything goes and `add` is the list; otherwise the ids in `remove` go, then `add` comes in
+  // (an item whose content changed is in both). Its cursor is the one the next sync sends. A diff
+  // that is not one changes nothing and keeps the cursor, so the next answer is against what is held.
+  function applyCues(diff) {
+    if (!diff || typeof diff !== "object" || typeof diff.cursor !== "string" || !diff.cursor) return;
+    if (diff.full) {
+      dropCues(); // moves the generation and clears the cursor; the cursor is taken below
+    } else {
+      const remove = new Set((Array.isArray(diff.remove) ? diff.remove : []).filter((id) => typeof id === "string"));
+      if (remove.size) removeCues((cue) => remove.has(cue.key));
+    }
+    if (Array.isArray(diff.add) && diff.add.length) mergeCues(diff.add);
+    state.cursor = diff.cursor;
+  }
+
+  // Take the cues `gone` says out of everything that holds them; the transcript is drawn anew.
+  function removeCues(gone) {
+    const kept = [];
+    let removed = false;
+    for (const cue of state.cues) {
+      if (!gone(cue)) {
+        kept.push(cue);
+        continue;
+      }
+      removed = true;
+      state.cueById.delete(cue.id);
+      state.cueKeys.delete(cue.key);
+      if (state.activeCueId === cue.id) setSubtitle(null);
+    }
+    if (!removed) return;
+    state.cues = kept;
+    state.transcriptDirty = true;
+    state.transcriptRebuild = true;
+    state.transcriptAppendFrom = null;
+    renderTranscript();
   }
 
   function mergeCues(incoming) {
-    const seen = state.cueById; // already holds every cue: no need to rebuild an id set per response
+    // An id already held comes again only with other content: the old line makes way for it.
+    const replaced = new Set();
+    for (const raw of incoming) {
+      if (raw && typeof raw.id === "string" && state.cueKeys.has(raw.id)) replaced.add(raw.id);
+    }
+    if (replaced.size) removeCues((cue) => replaced.has(cue.key));
     const before = state.cues.length;
     let lastStart = before ? state.cues[before - 1].start : -Infinity;
     let inOrder = true;
     let added = false;
     for (const raw of incoming) {
-      if (!raw || typeof raw.text !== "string") continue;
-      // The server stamps every cue with the `seg` of the Whisper segment it came from; nothing
-      // here reads it, because a segment is not a sentence: a mined card gets exactly its cue.
+      if (!raw || typeof raw.text !== "string" || typeof raw.id !== "string" || !raw.id) continue;
+      // JuraCore's cue is exactly what a mined card gets: one cue, never a segment around it.
       const cue = {
-        id: Number(raw.id),
+        id: 0,
+        key: raw.id,
+        result: typeof raw.result === "string" ? raw.result : "",
         start: Number(raw.start) || 0,
         end: Number(raw.end) || 0,
         text: raw.text.trim(),
       };
       // JSON.parse turns 1e999 into Infinity: a cue that never ends, or a seek target the video
-      // element throws on. Nothing a server has a reason to send, so it is dropped like a bad id.
-      if (!cue.text || !Number.isFinite(cue.id) || seen.has(cue.id)) continue;
+      // element throws on. Nothing JuraCore has a reason to send, so it is dropped like a bad id.
+      if (!cue.text || state.cueKeys.has(cue.key)) continue;
       if (!Number.isFinite(cue.start) || !Number.isFinite(cue.end) || cue.end < cue.start) continue;
-      seen.set(cue.id, cue);
+      cue.id = state.nextCueId++;
+      state.cueKeys.set(cue.key, cue.id);
+      state.cueById.set(cue.id, cue);
       if (cue.start <= lastStart) inOrder = false;
       lastStart = cue.start;
       state.cues.push(cue);
@@ -1400,7 +1515,7 @@
     const lingerEnd = last.end + linger;
     // The blank the viewer would see runs from the end of the linger to the moment the next line
     // shows, 0.05 s before its start (above); that is what is judged against MIN_BLANK_S, not the
-    // gap between the cues, or the gaps just over the 0.5 s the server leaves open, the commonest
+    // gap between the cues, or the gaps just over the 0.5 s the cue builder leaves open, the commonest
     // kind, would still blink for a render tick or two.
     const until = next && next.start - 0.05 - lingerEnd < MIN_BLANK_S ? next.start : lingerEnd;
     return t <= until ? last : null;
@@ -1419,9 +1534,9 @@
   }
 
   // Where Left/Right should land. Pure: `cues` sorted by start, `t` the playhead, `direction`
-  // -1 or +1, `covered` the server's ranges (left out, every position counts as transcribed).
+  // -1 or +1, `covered` JuraCore's ranges (left out, every position counts as transcribed).
   // Returns the time to seek to, or null when YouTube's own five second seek is the right thing:
-  // no line lies that way, there is no cue at all (the server offline, the first window still
+  // no line lies that way, there is no cue at all (JuraCore offline, the first window still
   // out), or the target sits outside the covered range around the playhead, because the last
   // known line before an untranscribed stretch is not the previous line, and Left stepping back
   // minutes to it is not what the key means. The playhead's range is the one it sits in, or the
@@ -1468,7 +1583,7 @@
   }
 
   // A seek lands a shade before the line so its first syllable survives, but the lead-in may only
-  // eat silence. `normalise_gaps` on the server closes every gap under 0.5 s to 0.1 s, shorter
+  // eat silence. The cue builder's `normalise_gaps` closes every gap under 0.5 s to 0.1 s, shorter
   // than the lead-in itself, so reaching back through one lands inside the previous line and
   // flashes its tail before the line that was asked for. Where there is no room, land on the line.
   function leadIn(start, prevEnd) {
@@ -1543,11 +1658,12 @@
   // What the status line should say, and whether it is an error. Pure: a plain view in,
   // { text, isError } out.
   //
-  // Precedence. "Offline" and a refused model are verdicts about the server this tab last reached,
-  // and they outrank a local standby: a tab that cannot see the server has worse news than a tab
+  // Precedence. "Offline", what stands between the tab and JuraCore (access, contract,
+  // capabilities) and a refused model are verdicts about the JuraCore this tab last reached, and
+  // they outrank a local standby: a tab that cannot use JuraCore has worse news than a tab
   // waiting for its turn. The language pause comes next, above the status switch and not inside
   // `case "ready"`: it is a property of the video, not a stage of the work, and nesting it would
-  // let it vanish the moment the server reported it beside any other status. Both of the new lines
+  // let it vanish the moment JuraCore reported it beside any other status. Both of the new lines
   // are shown even with progress messages off, because they are the only answer to "why is nothing
   // appearing?" -- but neither is an error, so `always`, not `isError`, is what carries them past
   // the setting.
@@ -1557,10 +1673,17 @@
     let always = false;
     if (view.enabled && view.videoId) {
       if (view.offline || view.status === "offline") {
-        text = "Shisu-ko server offline. Start it with server/run.cmd or docker/up.cmd";
+        text = view.offlineText || "JuraCore is not running. Start it from the Shisu-ko popup, or install it";
         isError = true;
+      } else if (view.coreProblem) {
+        // No access yet (JuraCore waits for the viewer to allow Shisu-ko), a contract this build
+        // does not speak, a capability or a scope missing. Waiting for the answer is no error, but
+        // it is the only answer to "why is nothing appearing?", so it shows like the standby line.
+        text = "Shisu-ko: " + truncate(view.coreProblem.text, STATUS_ERROR_MAX_CHARS);
+        isError = !!view.coreProblem.error;
+        always = true;
       } else if (view.modelError) {
-        // The model this viewer asked for is unusable: an error like the server's own, so it shows
+        // The model this viewer asked for is unusable: an error like JuraCore's own, so it shows
         // even with progress messages off. The fix is in the popup, so the name goes in the text;
         // both are capped like a toast, since neither is ours.
         const name = truncate(view.model, STATUS_NAME_MAX_CHARS);
@@ -1573,15 +1696,17 @@
         const heard = typeof view.heard === "string" && view.heard ? ` (hearing ${truncate(view.heard, STATUS_NAME_MAX_CHARS)})` : "";
         text = "Shisu-ko paused: the speech is not in the subtitle language" + heard;
         always = true;
-      } else if (view.modelLoading && view.status !== "error") {
-        // Transcription waits for the load, whatever the session's status says meanwhile. A session
-        // that failed is the exception: no load makes an audio fetch succeed, and its error must
-        // not sit behind minutes of "Loading model" (or, with progress messages off, behind nothing).
-        text = `Loading model ${view.modelLoading}… (a first use downloads it)`;
+      } else if (view.noEngine && view.status !== "error") {
+        // JuraCore runs without a transcription engine: the session opens, and nothing will come.
+        text = "JuraCore has no transcription engine yet: no subtitles will come";
+        always = true;
+      } else if (view.modelNotice && view.status !== "error") {
+        // Another accepted model served in the requested one's place: the work goes on.
+        text = "Shisu-ko: " + truncate(view.modelNotice, STATUS_ERROR_MAX_CHARS);
       } else {
         switch (view.status) {
           case "connecting":
-            text = "Connecting to the Shisu-ko server…";
+            text = "Connecting…"; // JuraCore or the old server: unknown until a sync answers
             break;
           case "pending":
           case "downloading":
@@ -1590,11 +1715,17 @@
           case "decoding":
             text = "Decoding audio…";
             break;
+          case "stopped":
+            text = "JuraCore is not transcribing this video now";
+            break;
           case "error":
-            // The server's words, capped like the model error: a 500 carries the raw exception.
+            // JuraCore's words, capped like the model error: an error can carry a raw exception.
             text = "Shisu-ko: " + truncate(view.error || "error", STATUS_ERROR_MAX_CHARS);
             isError = true;
             break;
+          // JuraCore's `transcribing`: the audio is here and the need (the 5 s ahead of the
+          // playhead) is not served yet. To the viewer that reads as a ready session still at work.
+          case "transcribing":
           case "ready": {
             const t = view.t;
             const ahead = view.ahead;
@@ -1606,7 +1737,7 @@
             // "Transcribing…", so it obeys the setting. A live stream's cues keep coming: never there.
             // And `ahead` is the end of the range the playhead sits in, which need not begin at the
             // start: a video resumed near its end (the saved position, a t= link) gets one window
-            // from the playhead on and nothing before it, the server never planning backwards, so
+            // from the playhead on and nothing before it, JuraCore never planning backwards, so
             // the verdict about the whole video needs that range to run from the start as well
             // (the first window opens half a second before the playhead).
             else if (
@@ -1624,8 +1755,8 @@
     }
     if (!view.showStatus && !isError && !always) text = null;
     // The badge switched off (Alt+Shift+H, or the popup's switch) shows nothing at all, errors and
-    // the standby and pause lines included: the viewer asked for the red "server offline" to go
-    // too. The popup's header still says how the server is.
+    // the standby and pause lines included: the viewer asked for the red "JuraCore is not running"
+    // to go too. The popup's header still says how JuraCore is.
     if (view.statusBadge === false) text = null;
     return { text, isError };
   }
@@ -1634,7 +1765,7 @@
     const el = state.statusEl;
     if (!el) return;
     const s = state.settings;
-    // An ad runs on its own clock; the video's position is what the server works around.
+    // An ad runs on its own clock; the video's position is what JuraCore works around.
     const t = isAdPlaying() ? state.contentPlayhead : playhead();
     const range = coveredRange(state.covered, t);
     const { text, isError } = statusText({
@@ -1646,17 +1777,20 @@
       status: state.serverStatus,
       error: state.serverError,
       offline: state.offline,
+      offlineText: state.offlineText,
       standby: state.standby,
       languagePaused: state.languagePaused,
       heard: state.heard,
-      modelLoading: state.modelLoading,
+      coreProblem: state.coreProblem,
+      noEngine: state.noEngine,
+      modelNotice: state.modelNotice,
       modelError: state.modelError,
       duration: state.duration,
       t,
       ahead: range ? range[1] : null,
       coveredFrom: range ? range[0] : null,
       cueCount: state.cues.length,
-      // The player's own API says live only in Firefox, and not through an ad; the server's flag
+      // The player's own API says live only in Firefox, and not through an ad; JuraCore's flag
       // says it everywhere, so a stream's waiting screen never reads as a video without speech.
       live: state.live || state.serverLive,
     });
@@ -1729,7 +1863,7 @@
       for (let i = from; i < state.cues.length; i++) frag.appendChild(transcriptLine(state.cues[i]));
       list.appendChild(frag);
     } else if (!rebuild && rendered) {
-      // Cues sorted in among the rendered ones: the server transcribes forward from a seek back
+      // Cues sorted in among the rendered ones: JuraCore transcribes forward from a seek back
       // behind the known lines, so every window it finishes there arrives like this for minutes.
       // Each new cue gets its line before the line of the next cue that has one; walking from the
       // end, that is the last line put in. A map lookup per cue, against a rebuild of every line.
@@ -1995,7 +2129,7 @@
   // from every tab, the home page and the player kept off a watch page included): the background
   // answers from its cache, and "unchanged" when it still holds what this tab was last given.
   // A tab standing by for another (state.standby) asks like any other: the index is the deck's,
-  // which the server sends with the holder tab's /sync and the background keeps for every tab;
+  // which the background reads from JuraCore and keeps for every tab;
   // the standby tab keeps its lines on screen, and a card reviewed must recolour them there too.
   async function pollWordIndex() {
     if (!wordColoursOn() || !state.video || !state.videoId || state.wordIndexInFlight) return;
@@ -2365,25 +2499,54 @@
     return best;
   }
 
-  // The popup's mining settings as /sync carries them (`anki`): the server attaches with them, and
-  // validates them, since nothing the browser sends is trusted there. Pure: the settings in, the
-  // object out.
+  // The popup's mining settings as the session's enrichment registration (PUT
+  // /v1/sessions/{id}/anki, through the background): JuraCore attaches with them to the notes
+  // Yomitan makes, and validates them, since nothing the browser sends is trusted there. Pure: the
+  // settings in, the registration out.
   function ankiForSync(s) {
     return {
       auto: !!s.autoMine,
-      picture: String(s.ankiImageField || "").trim(),
-      audio: String(s.ankiAudioField || "").trim(),
-      sentence: String(s.ankiSentenceField || "").trim(),
-      word: String(s.ankiWordField || "").trim(),
-      pad_ms: Math.max(0, Math.min(2000, Math.round(Number(s.clipPaddingMs) || 0))),
-      format: s.clipFormat === "wav" ? "wav" : "mp3",
+      fields: {
+        word: String(s.ankiWordField || "").trim(),
+        sentence: String(s.ankiSentenceField || "").trim(),
+        sentence_audio: String(s.ankiAudioField || "").trim(),
+        picture: String(s.ankiImageField || "").trim(),
+      },
+      audio: {
+        format: s.clipFormat === "wav" ? "wav" : "mp3",
+        pad_ms: Math.max(0, Math.min(2000, Math.round(Number(s.clipPaddingMs) || 0))),
+      },
       ...(s.includeMiningContext === true ? { context: true } : {}),
     };
   }
 
-  // A mine's name in the server's log: unique enough within one session, which is all it needs.
-  function newNonce() {
-    return Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+  // A mine's operation id: 128 random bits as hex, one per user action. JuraCore keeps one record
+  // per id, so every retry of this mine carries the same one and none writes twice; and it tags an
+  // uncertain create with the id's first characters, which is why nothing fixed precedes them.
+  function newOperationId() {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  // The request a mine of `cue` sends (MineRequest in api/openapi.yaml), or {error}. The selection
+  // is the cue's item, with the line's text and times as the viewer saw them, and the session it
+  // was read in when there is one; the background anchors it on the video's source and the view's
+  // definition, so it holds after the session closed. JuraCore refuses an item its view no longer
+  // holds before writing anything. With a card template set in the popup, the mine creates a card
+  // from it, the word selected in the line (if any) as its word; without, it fills the newest
+  // card, explicitly, in the popup's fields. Pure but for the operation id.
+  function mineRequest(cue, s) {
+    const selection = { item: cue.key, range: [cue.start, cue.end], text: cue.text };
+    if (state.serverSession) selection.session = state.serverSession;
+    const template = String(s.mineTemplate || "").trim();
+    const operation_id = newOperationId();
+    if (!template) return { operation_id, kind: "attach", selection, attach: { newest: true, fields: ankiForSync(s).fields } };
+    if (!TEMPLATE_RE.test(template)) return { error: `The card template ${truncate(template, 40)} is not a template name (lower-case letters, digits, - and _)` };
+    const create = { template };
+    const word = selectedText();
+    if (word && cue.text.includes(word)) create.word = word;
+    return { operation_id, kind: "create", selection, create };
   }
 
   // One canvas for every frame read back. A DRM-protected video taints it for good, so a failed
@@ -2409,69 +2572,124 @@
     }
   }
 
-  // The server's answers that mean there is no Anki to mine into: AnkiConnect did not answer, or
-  // the server mines nothing. The line then goes to Downloads (saveMine in background.js).
-  const NO_ANKI = new Set(["unreachable", "off"]);
-
-  // The viewer's own mine: this cue into the newest Anki card. The server does the work; the next
-  // /sync carries the request, and every /sync after it until the answer's `mined` reports it
-  // (takeMined), so a lost answer costs a resend, never a second card. The frame is taken now,
-  // while the video still shows the line, for the case the answer says there is no Anki.
+  // The viewer's own mine: one JuraCore operation (POST /v1/actions/anki.mine), asked again with the same body
+  // while JuraCore answers that it is pending or uncertain (pumpMine). The frame is taken now,
+  // while the video still shows the line, for the case JuraCore has no Anki to mine into.
   function mineCue(cue) {
     if (!cue || !state.videoId || !state.settings.enabled) return;
     if (state.mining) {
       showToast("Still mining the last line…", "info");
       return;
     }
-    state.mining = { cue_id: cue.id, nonce: newNonce(), session: state.serverSession, at: Date.now(), generation: state.cueGeneration,
-      cue: { start: cue.start, end: cue.end }, videoId: state.videoId, frame: captureFrame(state.video) };
+    const body = mineRequest(cue, state.settings);
+    if (body.error) {
+      showToast(body.error, "error", 6000);
+      return;
+    }
+    state.mining = { body, at: Date.now(), sentAt: 0, inFlight: false, cue: { start: cue.start, end: cue.end }, videoId: state.videoId, frame: captureFrame(state.video) };
     showToast("Mining…", "info", 15000);
     resumeAfterMining(state.video);
-    sync();
+    pumpMine();
   }
 
-  // What the next /sync asks for, or nothing: a mine whose cues were dropped meanwhile (a new
-  // session) is given up, since its cue id now names another line.
-  function pendingMine() {
+  // Send the open mine, or send it again: at once the first time, then every MINE_RETRY_MS while
+  // JuraCore has no final answer, until MINE_TIMEOUT_MS. Runs from every tick.
+  async function pumpMine() {
     const m = state.mining;
-    if (!m) return null;
-    if (m.generation !== state.cueGeneration) {
+    if (!m || m.inFlight) return;
+    // Off is off: a mine still open when the switch went off is dropped, and nothing is saved.
+    if (!state.settings.enabled) {
       state.mining = null;
-      showToast("Nothing mined: the subtitles changed", "warn");
-      return null;
+      return;
     }
-    if (Date.now() - m.at > MINE_TIMEOUT_MS) {
+    const now = Date.now();
+    if (now - m.at > MINE_TIMEOUT_MS) {
       state.mining = null;
-      showToast("Mining failed: no answer from the server (a server older than 0.22.0 cannot mine)", "error", 6000);
-      return null;
+      showToast("Mining did not finish: JuraCore gave no final answer; look at the newest card in Anki", "error", 6000);
+      return;
     }
-    return { cue_id: m.cue_id, nonce: m.nonce, session: m.session };
+    if (m.sentAt && now - m.sentAt < MINE_RETRY_MS) return;
+    m.inFlight = true;
+    m.sentAt = now;
+    let res;
+    try {
+      res = await sendMessage({ type: "mine", videoId: m.videoId, body: m.body });
+    } finally {
+      m.inFlight = false;
+    }
+    if (state.mining === m) takeMine(m, res);
   }
 
-  // The server's mining log since the last answer: the outcome of the viewer's own mine, which
-  // ends it, and each note the server attached to by itself. The word colours need no word here:
-  // the server reads the new card's deck and sends its row with the next /sync.
-  function takeMined(data) {
-    if (typeof data.mined_next === "number") state.minedSince = data.mined_next;
-    const refused = typeof data.anki_error === "string" ? data.anki_error : null;
-    if (refused && refused !== state.ankiError) showToast("The server refused the Anki settings: " + refused, "error", 6000);
-    state.ankiError = refused;
-    for (const event of Array.isArray(data.mined) ? data.mined : []) {
-      if (!event || typeof event !== "object") continue;
-      const own = !!state.mining && event.nonce === state.mining.nonce;
-      if (own && !event.ok && NO_ANKI.has(event.status)) {
-        // An answer that lands after the switch went off saves nothing: off is off.
-        if (state.settings.enabled) saveMine(state.mining);
+  // What a finished operation did, in a toast, and what it could not do: JuraCore's `warnings`
+  // ("no picture: the note has no field \"Picture\""), joined and capped like an error, make it a
+  // warning. Pure.
+  function mineDoneText(op) {
+    const done = mineOutcomeText(op);
+    const warnings = Array.isArray(op.warnings) ? op.warnings.filter((w) => typeof w === "string" && w.trim()).map((w) => w.trim()) : [];
+    if (!warnings.length) return done;
+    return { text: `${done.text}. ${truncate(warnings.join("; "), STATUS_ERROR_MAX_CHARS)}`, kind: "warn" };
+  }
+
+  function mineOutcomeText(op) {
+    const fields = Array.isArray(op.fields) ? op.fields.filter((f) => typeof f === "string" && f) : [];
+    switch (op.outcome) {
+      case "created":
+        return { text: "Created a card in Anki", kind: "ok" };
+      case "duplicate":
+        return { text: "Anki already has this card; nothing was created", kind: "warn" };
+      case "nothing_to_fill":
+        return { text: "The newest Anki card already has its audio and picture", kind: "warn" };
+      default:
+        // bridge: the old server says what it did in words of its own (`message`), and a mine it
+        // refused without writing (no card today, a field missing) as a warning (`warn`).
+        if (!fields.length && typeof op.message === "string" && op.message) return { text: op.message, kind: op.warn ? "warn" : "ok" };
+        return { text: fields.length ? `Added ${fields.join(" + ")} to the newest Anki card` : "Mined", kind: "ok" };
+    }
+  }
+
+  // JuraCore attached a note Yomitan made by itself (its `mining.outcome` for this tab's session,
+  // handed on by the background): what it did, in its own words.
+  function enrichedToast(msg) {
+    const text = errorText(msg.message);
+    if (!text) return;
+    if (msg.status === "attached") showToast(text, "ok");
+    else if (msg.status === "error") showToast("Could not add the line to the new Anki card: " + text, "error", 6000);
+    else showToast(text, "warn", 6000);
+  }
+
+  // JuraCore's answer to the open mine. A final state ends it; pending, uncertain or a request that
+  // timed out leave it open for the next pump, with the same operation id.
+  function takeMine(m, res) {
+    // An answer that lands after the switch went off saves nothing, and says nothing: off is off.
+    if (!state.settings.enabled) {
+      state.mining = null;
+      return;
+    }
+    if (res && res.ok) {
+      const op = res.data && typeof res.data === "object" ? res.data : {};
+      if (op.state === "done") {
         state.mining = null;
-        continue;
+        const done = mineDoneText(op);
+        showToast(done.text, done.kind, done.kind === "ok" ? undefined : 6000);
+      } else if (op.state === "failed") {
+        state.mining = null;
+        const error = op.error && typeof op.error === "object" ? op.error : {};
+        if (NO_ANKI.has(error.code)) saveMine(m);
+        else showToast("Mining failed: " + (errorText(error.message) || "unknown error"), "error", 6000);
       }
-      if (own) state.mining = null;
-      // An automatic attach that went wrong is the server log's business, not a toast's.
-      if (own || (event.ok && !event.nonce)) {
-        const text = String(event.message || (event.ok ? "Mined" : "unknown error"));
-        if (event.ok) showToast(text, "ok");
-        else showToast(own && event.status === "error" ? "Mining failed: " + text : text, "warn", 6000);
-      }
+      return;
+    }
+    if (res && res.timedOut) return;
+    state.mining = null;
+    if (res && res.fallback) {
+      saveMine(m);
+    } else if (res && res.code === "stale_item") {
+      // The line is no longer in the view (a model switch, the creator's subtitles applied):
+      // nothing was written, and the next sync fetches the whole list again.
+      state.cursor = null;
+      showToast("Nothing mined: the subtitles changed. Mine the line again once it is back", "warn", 6000);
+    } else {
+      showToast("Mining failed: " + (errorText(res && res.error) || "JuraCore is not running"), "error", 6000);
     }
   }
 
@@ -2482,7 +2700,7 @@
   }
 
   function resumeAfterMining(video) {
-    // Keep watching while the server cuts the audio clip and the frame. Only a pause
+    // Keep watching while JuraCore cuts the audio clip and the frame. Only a pause
     // caused by hovering the subtitle is undone here; a pause the viewer chose stays.
     if (!state.hoverPaused || !video || !video.paused) return;
     state.hoverPaused = false;
@@ -2596,6 +2814,10 @@
   // ------------------------------------------------------------ keyboard commands
 
   browser.runtime.onMessage.addListener((msg) => {
+    if (msg && msg.type === "enriched") {
+      if (state.settings.enabled) enrichedToast(msg);
+      return undefined;
+    }
     if (!msg || msg.type !== "command") return undefined;
     // Off means nothing happens on a YouTube page; only the switch itself keeps working. The cues
     // outlive the switch (applySettings only hides the overlay), so a mine would still find one and

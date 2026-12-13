@@ -42,7 +42,7 @@ REQUIREMENT_FILES = ("requirements.txt", KITSUNE_REQUIREMENTS)  # under server/,
 # The oldest Python today's yt-dlp installs on (since 2026.10.26): YTDLP_MIN_PYTHON in server.py,
 # held equal by test_ytdlp_version.py.
 MIN_PYTHON = (3, 11)
-# requirements.txt's yt-dlp line, `yt-dlp[default]>=2026.11.23`: the floor ensure_ytdlp() holds the
+# requirements.txt's yt-dlp line: the floor ensure_ytdlp() holds the
 # environment to. A line with an environment marker is not this one.
 YTDLP_REQUIREMENT = re.compile(r"^\s*yt-dlp(?:\[[^\]]*\])?\s*>=\s*(\d[\d.]*)\s*(?:#.*)?$", re.MULTILINE | re.IGNORECASE)
 

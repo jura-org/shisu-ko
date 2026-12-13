@@ -12,15 +12,15 @@ Shisu-ko shows live Japanese subtitles on YouTube in Firefox. A small server on 
 - **A Start button for the server.** When the server is not running, the popup starts it for you; Firefox asks once for permission to talk to the small launcher that the server's setup registers.
 - **Updates without leaving the browser.** The popup tells you when a newer release is out, and one click makes the server update itself and restart; the extension itself is updated by Firefox from this listing.
 
-**You need the companion server**
+**You need JuraCore or the companion server**
 
-The extension does nothing on its own. Download the server from the project page, start it, and the extension finds it at http://127.0.0.1:8790:
+Shisu-ko needs a local program to transcribe. On x86-64 Windows or Linux, check for the JuraCore installer in the project’s installation guide. Start JuraCore and approve Shisu-ko when it asks. The extension finds JuraCore at http://127.0.0.1:8780. For anyone without the JuraCore installer, download the Shisu-ko server from the project page and start it at http://127.0.0.1:8790:
 
 - Windows: run `server\setup.cmd` once, then `server\run.cmd`.
-- Linux and macOS: `bash server/setup.sh` once, then `server/run.sh`.
+- Linux and macOS: `bash server/setup.sh` once, then `bash server/run.sh`.
 - Also available as a Nix flake and as a Docker image with GPU support.
 
-Requirements: Python 3.11 or newer, Deno 2.3+ or Node.js 22+ (yt-dlp needs a JavaScript runtime for YouTube), and a GPU for the large models: an NVIDIA card with about 4 GB of free VRAM, or any Apple Silicon Mac, where the server decodes on the Mac's own GPU with large-v3-turbo. On Windows and Linux the server can use a recent AMD graphics card instead, experimental and not yet tested on AMD hardware by the maintainer: Radeon RX 7000 and 9000, on Linux also RX 6800 and 6900, and the graphics of Ryzen AI 300 (Radeon 890M, 880M) and Ryzen AI Max; setup offers it when it finds one. Without any of them, pick the small model at setup and run on the CPU. Optional: Yomitan for lookups, Anki with the AnkiConnect add-on for mining and the word colours.
+Shisu-ko server requirements: Python 3.11 or newer, Deno 2.3+ or Node.js 22+ (yt-dlp needs a JavaScript runtime for YouTube), and a GPU for the large models: an NVIDIA card with about 4 GB of free VRAM, or any Apple Silicon Mac, where the server decodes on the Mac's own GPU with large-v3-turbo. On Windows and Linux the server can use a recent AMD graphics card instead, experimental and not yet tested on AMD hardware by the maintainer: Radeon RX 7000 and 9000, on Linux also RX 6800 and 6900, and the graphics of Ryzen AI 300 (Radeon 890M, 880M) and Ryzen AI Max; setup offers it when it finds one. Without any of them, pick the small model at setup and run on the CPU. Optional: Yomitan for lookups, Anki with the AnkiConnect add-on for mining and the word colours.
 
 **Shortcuts**
 
@@ -33,6 +33,6 @@ Requirements: Python 3.11 or newer, Deno 2.3+ or Node.js 22+ (yt-dlp needs a Jav
 
 **Privacy**
 
-The extension talks to the server on your own computer and, once you allow it for the Start server button, to the launcher that the server's setup registers, and to nothing else there; mining and the word colours' deck are the server's, which talks to Anki itself. It makes no remote request at all: the server looks at GitHub for the newest release, anonymously, once a day, and the extension reads the answer from it (the server's start scripts, run.cmd and run.sh, also look before each start, and install a newer version unless started with --no-update). It has no account, no analytics and no remote code. The server sends YouTube the cookies of your YouTube sign-in with its downloads only if you allow it (setup asks, for when YouTube refuses downloads without one); started with --allow-remote-ejs as well, it also sends GitHub that browser's GitHub cookies when yt-dlp fetches its challenge-solver script there. The privacy policy on this page lists exactly what is exchanged with those programs.
+The extension talks to JuraCore or the server on your own computer and, with your permission, to the launcher for the Start button; mining and the word colours' deck are theirs, and they talk to Anki themselves. It makes no remote request at all: the Shisu-ko server checks GitHub for the newest release once a day, anonymously, and the extension reads its answer. The Shisu-ko start scripts also check before each start and install updates unless started with --no-update. JuraCore's desktop program checks its GitHub release feed when you run its update command or start an eligible installation from an interactive terminal. This does not send anything from the extension. The extension has no account, analytics or remote code. The server sends YouTube the cookies of your YouTube sign-in with its downloads only if you allow it (setup asks, for when YouTube refuses downloads without one); started with --allow-remote-ejs as well, it also sends GitHub that browser's GitHub cookies when yt-dlp fetches its challenge-solver script there. The privacy policy on this page lists exactly what is exchanged with those programs.
 
 Shisu-ko is free software under the Apache License 2.0. Source code, setup guide, server options and troubleshooting: https://github.com/Multysquid/shisu-ko

@@ -13,6 +13,8 @@ const vm = require("node:vm");
 const SETTINGS_PATH = path.join(__dirname, "..", "settings.js");
 const START_OPTIONS_PATH = path.join(__dirname, "..", "start-options.js");
 const SOURCE_PATH = path.join(__dirname, "..", "background.js");
+// Bridge to the old Shisu-ko server: loaded before background.js, as the manifest does.
+const LEGACY_PATH = path.join(__dirname, "..", "legacy-server.js");
 
 function makeMemoryStorage(initial) {
   let store = { ...(initial || {}) };
@@ -56,8 +58,6 @@ function notifyingStorage(storage, listeners) {
   };
 }
 
-const MANIFEST_VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "manifest.json"), "utf8")).version;
-
 function loadBackground(overrides = {}) {
   const source = fs.readFileSync(SOURCE_PATH, "utf8");
   const storage = overrides.storage || makeMemoryStorage();
@@ -66,12 +66,13 @@ function loadBackground(overrides = {}) {
   const session = overrides.session === null ? undefined : overrides.session || makeMemoryStorage();
   const listeners = { onMessage: [], onCommand: [], onChanged: [], onTabRemoved: [], onStartup: [], onInstalled: [], onNotificationClicked: [],
     onTabActivated: [], onWindowFocusChanged: [] };
-  // What the update nudges did: the badge calls and the notifications, in order. A test passes
+  // What the access nudges did: the badge calls and the notifications, in order. A test passes
   // null for `action` or `notifications` to play a browser (or a service worker) without the API.
   const badge = [];
   const notifications = [];
   // The no-Anki fallback's saves: {url, filename, ...}, with the object URLs made and revoked.
   const downloads = [];
+  const opened = []; // the pages tabs.create opened (the nag's link)
   const objectUrls = { made: [], revoked: [] };
   const action = overrides.action === null ? undefined : {
     setBadgeText: async (details) => badge.push(["text", details.text]),
@@ -108,16 +109,28 @@ function loadBackground(overrides = {}) {
 
   const sandbox = {
     console,
-    setTimeout: overrides.setTimeout || setTimeout,
+    // Unref'd: a timer the code under test leaves behind (an object URL's revoke, two minutes on)
+    // must not hold the test process open.
+    setTimeout: overrides.setTimeout || ((fn, ms) => {
+      const timer = setTimeout(fn, ms);
+      timer.unref();
+      return timer;
+    }),
     clearTimeout,
     AbortController,
     Blob,
     atob,
     btoa,
     URL: urlApi,
+    URLSearchParams,
+    // The server proof's SHA-256 and HMAC, and its nonce (proveServer()).
+    crypto: require("node:crypto").webcrypto,
+    TextEncoder,
     fetch: overrides.fetch || (async () => {
       throw new Error("fetch() was not mocked for this test");
     }),
+    // JuraCore's event stream; absent unless a test supplies one, as in a browser without it.
+    ...(overrides.WebSocket ? { WebSocket: overrides.WebSocket } : {}),
     browser: {
       storage: {
         local: notifyingStorage(storage, listeners),
@@ -125,22 +138,33 @@ function loadBackground(overrides = {}) {
         onChanged: { addListener: (fn) => listeners.onChanged.push(fn) },
       },
       runtime: {
+        id: overrides.runtimeId || "shisu-ko@multysquid.github.io",
         getURL: (path = "") => (overrides.runtimeURL || "moz-extension://test/") + path,
-        getManifest: () => ({ version: overrides.extensionVersion || MANIFEST_VERSION }),
         onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
         onStartup: { addListener: (fn) => listeners.onStartup.push(fn) },
         onInstalled: { addListener: (fn) => listeners.onInstalled.push(fn) },
         // Absent unless a test supplies one: that is what Firefox shows a background page whose
         // nativeMessaging permission was never granted.
         sendNativeMessage: overrides.sendNativeMessage,
+        // What reaches the extension's pages (the popup); absent unless a test supplies it.
+        ...(overrides.runtimeSendMessage ? { sendMessage: overrides.runtimeSendMessage } : {}),
+        // The system, for the bridge's nag and offline line; absent unless a test names one.
+        ...(overrides.os ? { getPlatformInfo: async () => ({ os: overrides.os, arch: overrides.arch }) } : {}),
+        getManifest: () => ({ version: overrides.extensionVersion || "0.29.0" }),
       },
+      // Absent unless a test names the grants: a browser that cannot say, read as not granted.
+      ...(overrides.granted ? { permissions: { contains: async (p) => (p.permissions || []).every((x) => overrides.granted.includes(x)) } } : {}),
       commands: {
         onCommand: { addListener: (fn) => listeners.onCommand.push(fn) },
       },
       tabs: {
         // The election asks which tab a window is showing; a test supplies the answer.
         query: overrides.tabsQuery || (async () => []),
-        sendMessage: async () => {},
+        create: async (details) => {
+          opened.push(details.url);
+          return { id: 99 };
+        },
+        sendMessage: overrides.tabsSendMessage || (async () => {}),
         onRemoved: { addListener: (fn) => listeners.onTabRemoved.push(fn) },
         onActivated: { addListener: (fn) => listeners.onTabActivated.push(fn) },
       },
@@ -160,6 +184,7 @@ function loadBackground(overrides = {}) {
   // manifest loads it before background.js in Firefox.
   new vm.Script(fs.readFileSync(SETTINGS_PATH, "utf8"), { filename: SETTINGS_PATH }).runInContext(sandbox);
   new vm.Script(fs.readFileSync(START_OPTIONS_PATH, "utf8"), { filename: START_OPTIONS_PATH }).runInContext(sandbox);
+  new vm.Script(fs.readFileSync(LEGACY_PATH, "utf8"), { filename: LEGACY_PATH }).runInContext(sandbox);
   new vm.Script(source, { filename: SOURCE_PATH }).runInContext(sandbox);
   // Top-level `const`/`let` (DEFAULT_SETTINGS, REQUEST_TIMEOUT_MS, START_WINDOW_MS) live in the global
   // *lexical* environment, not as globalThis properties, but that environment is shared across
@@ -168,11 +193,14 @@ function loadBackground(overrides = {}) {
   new vm.Script(
     "globalThis.DEFAULT_SETTINGS = DEFAULT_SETTINGS; globalThis.REQUEST_TIMEOUT_MS = REQUEST_TIMEOUT_MS;" +
       " globalThis.NATIVE_TIMEOUT_MS = NATIVE_TIMEOUT_MS; globalThis.LAUNCHER_HINT = LAUNCHER_HINT;" +
-      " globalThis.START_WINDOW_MS = START_WINDOW_MS;" +
-      " globalThis.UPDATE_WINDOW_MS = UPDATE_WINDOW_MS; globalThis.UPDATE_POLL_MS = UPDATE_POLL_MS;" +
-      " globalThis.SERVER_TOO_OLD_TEXT = SERVER_TOO_OLD_TEXT; globalThis.deckState = () => deckState;" +
+      " globalThis.START_WINDOW_MS = START_WINDOW_MS; globalThis.deckState = () => deckState;" +
       " globalThis.HOLD_TIMEOUT_MS = HOLD_TIMEOUT_MS; globalThis.FOCUS_STALE_MS = FOCUS_STALE_MS;" +
-      " globalThis.syncers = syncers; globalThis.activeTabs = activeTabs;",
+      " globalThis.syncers = syncers; globalThis.activeTabs = activeTabs; globalThis.tabSessions = tabSessions;" +
+      " globalThis.ACCESS_POLL_MS = ACCESS_POLL_MS; globalThis.DECK_POLL_MS = DECK_POLL_MS; globalThis.SCOPES = SCOPES;" +
+      " globalThis.ACCESS_KEY = ACCESS_KEY; globalThis.MODEL_NAME_HINT = MODEL_NAME_HINT; globalThis.INFO_TTL_MS = INFO_TTL_MS;" +
+      " globalThis.NATIVE_HOST = NATIVE_HOST; globalThis.UNVERIFIED_TEXT = UNVERIFIED_TEXT;" +
+      // bridge: legacy-server.js's
+      " globalThis.UPDATE_WINDOW_MS = UPDATE_WINDOW_MS; globalThis.BACKEND_TTL_MS = BACKEND_TTL_MS; globalThis.MIGRATION_URL = MIGRATION_URL;",
     { filename: SOURCE_PATH }
   ).runInContext(sandbox);
 
@@ -216,7 +244,7 @@ function loadBackground(overrides = {}) {
     return Promise.all(listeners.onWindowFocusChanged.slice().map((fn) => fn(windowId)));
   }
 
-  return { sandbox, storage, session, listeners, dispatch, closeTab, badge, notifications, downloads, objectUrls, startup, clickNotification, setNow,
+  return { sandbox, storage, session, listeners, dispatch, closeTab, badge, notifications, downloads, objectUrls, startup, clickNotification, setNow, opened,
     activateTab, focusWindow };
 }
 

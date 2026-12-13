@@ -8,41 +8,35 @@ const FIELDS = Object.keys(SHISUKO_DEFAULT_SETTINGS);
 // current tab, for that visit). The banner makes the missing grant visible and fixable.
 const YOUTUBE_ORIGINS = ["*://www.youtube.com/*", "*://m.youtube.com/*", "*://youtube.com/*"];
 
-// The server's own rule for a model name (MODEL_NAME_RE in server.py), mirrored for an early hint
-// only: the server decides, and a name the rule refuses would otherwise be taken for a directory.
+// The contract's rule for a model name (ModelName in JuraCore's api/openapi.yaml), as background.js
+// has it, mirrored for an early hint only: the background never sends a name it refuses, and
+// JuraCore decides the rest (addon/tests/popup-copies.test.js keeps the copies equal).
 const MODEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}(\/[A-Za-z0-9][A-Za-z0-9._-]{0,95})?$/;
-const MODEL_HINT = "Applies while a video plays. A model not downloaded yet is fetched from Hugging Face on first use (a Kitsune model, or a faster-whisper/CTranslate2 one).";
-const MODEL_NAME_HINT = "Use a model such as kitsune-0.6b or large-v3, or a Hugging Face repo id such as owner/name";
-// A model load takes seconds to minutes; while the popup is open its status line follows along.
-const HEALTH_REFRESH_MS = 2000;
+const MODEL_HINT = "Applies while a video plays. Empty uses the default model.";
+const MODEL_NAME_HINT = "Use a model JuraCore lists, such as large-v3, or a Hugging Face repo id such as owner/name";
+// A card template's id as JuraCore names it (CreateOptions.template in api/openapi.yaml).
+const TEMPLATE_RE = /^[a-z0-9_-]{1,40}$/;
+// The status line follows JuraCore while the popup is open: a start, an approval, a model download.
+const STATUS_REFRESH_MS = 2000;
 // The deck hint is a snapshot of Anki at the last ask, and the options page (the same popup.html)
-// lives for hours: a verdict that Anki or the server is away is asked again this often while a
+// lives for hours: a verdict that Anki or JuraCore is away is asked again this often while a
 // word-colour feature is on (see retryDecks).
 const DECKS_RETRY_MS = 30000;
-const OFFLINE_HINT = "start server/run.cmd or docker/up.cmd";
-// The status line's word for a model the server keeps out of memory until a video needs it
-// (/health's model_loaded false, server.py --model-idle-minutes).
-const MODEL_UNLOADED_TEXT = "loads when a video needs it";
+const OFFLINE_HINT = "install JuraCore and start it";
 
-// The "Start server" button. A server that loads its model at the start (--model-idle-minutes 0,
-// the AMD engine) answers /health only once the model is loaded, and a cold start reads up to
-// 3 GB of weights from disk: 10-40 s on a GPU, longer on a CPU, after the launcher's own venv
-// check, and a first use downloads them before that; one that loads it on demand answers within
-// seconds. The background owns the launch and its 90 s window (START_WINDOW_MS there) and hands
-// the popup the deadline; after it the viewer is sent to the log instead of watching a badge that
-// never changes, and told that the server may still be on its way, so a second start waits for a
-// look at the log. The launcher names the log it opened (SHISUKO_HOME moves it); without one
-// (Windows, where the server has a window, or a launch the launcher did not make) the hint names
-// the usual places.
+// The "Start JuraCore" button. JuraCore answers /v1/info once it listens; its default model may
+// still be loading then, which the status line says. The background owns the launch and its 90 s
+// window (START_WINDOW_MS there) and hands the popup the deadline; after it the viewer is sent to
+// JuraCore's log instead of watching a badge that never changes. The launcher may name the log it
+// opened.
 function startNotUpHint(log) {
-  const where = typeof log === "string" && log ? log : "its window (Windows) or ~/.shisu-ko/server.log";
-  return `No answer from the server after 90 s: look at ${where} before starting it again`;
+  const where = typeof log === "string" && log ? log : "JuraCore's log";
+  return `No answer from JuraCore after 90 s: look at ${where} before starting it again`;
 }
 const START_NOT_UP_HINT = startNotUpHint(null);
-// The launcher checks 127.0.0.1:8790 itself; when it saw a server there and this popup sees none,
-// the two are looking at different addresses.
-const START_ELSEWHERE_HINT = "The launcher finds a server on 127.0.0.1:8790, but the server URL below does not answer; check it under Anki, clips and server";
-const START_PERMISSION_HINT = "Allow Shisu-ko to talk to its launcher to start the server from here";
+// The launcher found JuraCore running and this popup sees none: the two look at different addresses.
+const START_ELSEWHERE_HINT = "The launcher finds JuraCore running, but the JuraCore address below does not answer; check it under Anki, clips and JuraCore";
+const START_PERMISSION_HINT = "Allow Shisu-ko to talk to JuraCore's launcher to start it from here";
 const RUNTIME_URL = (() => {
   try {
     return String(browser.runtime.getURL(""));
@@ -51,13 +45,10 @@ const RUNTIME_URL = (() => {
   }
 })();
 const ON_FIREFOX = /^moz-extension:/.test(RUNTIME_URL);
-// The Chrome Web Store install's id (CHROME_EXTENSION_ID in native_host.py, which names it in
-// Chrome's host manifest; server/tests/test_native_host.py keeps the two equal). Chrome lets only
-// the extensions a host manifest names reach the host, by an id that is fixed only for the store
-// install: an unpacked build's comes from its folder's path, and there the button could only ever
-// answer "launcher not registered" with a hint that cannot help. Firefox's id is the manifest's.
-// Chrome also updates a store install by itself, once the store has reviewed the version; an
-// unpacked build (dist/chrome, the release's Chrome zip) is updated by nothing but the viewer.
+// The Chrome Web Store install's id. Chrome lets only the extensions a host manifest names reach
+// a native host, by an id that is fixed only for the store install: an unpacked build's comes from
+// its folder's path, and there the button could only ever answer "launcher not registered".
+// JuraCore's launcher registration approves this id explicitly (plan, "Native Start button").
 const CHROME_STORE_ID = "ecenifonpkaiccmmknpbllbebbfigjnm";
 const CHROME_STORE_INSTALL = RUNTIME_URL === `chrome-extension://${CHROME_STORE_ID}/`;
 const START_AVAILABLE = ON_FIREFOX || CHROME_STORE_INSTALL;
@@ -96,69 +87,35 @@ const inFlight = new Map();
 // viewer is on YouTube marking words), and a list that skipped those marks would save itself
 // over them at its next edit.
 const typedBaseline = new Map();
-// The debounced save only remembers the last event, so a server-address or model edit leaves a
-// note here that the save flushes: "server" starts the status over, "model" refreshes the hint.
-let serverCheckPending = null;
-// The same for the word colours: a feature just turned on ("feature") or another deck chosen
-// ("deck") asks the server for Anki's decks once the save is through. The save judges "feature"
-// again against the form it writes: a checkbox ticked and unticked inside the debounce is off, and
-// a viewer who uses neither feature has Anki asked nothing on their behalf.
+// The debounced save only remembers the last event, so an address edit leaves a note here that
+// the save flushes: the status starts over at the new address.
+let coreCheckPending = false;
+// The same for the word colours: a feature just turned on ("feature") or another deck typed
+// ("deck") asks JuraCore about the deck once the save is through. The save judges "feature" again
+// against the form it writes: a checkbox ticked and unticked inside the debounce is off, and a
+// viewer who uses neither feature has Anki asked nothing on their behalf.
 let decksCheckPending = null;
-let decksAsked = 0; // questions to Anki so far: an answer overtaken by a later question is dropped
-// The newest question's answer: true when Anki listed its decks, false when it could not (Anki or
-// the server away, an error), null while none has answered (nothing asked, or an ask out).
-let decksOk = null;
-// That answer as the select shows it: the decks Anki listed ([] while it could not) and the deck
-// of the last mined card (undefined before any answer). A deck chosen in the other copy of this
-// form gets its option built here from them (see onStorageChanged).
-let decksListed = [];
-let decksSeen;
-let health = null; // the last /health answer, null while the server is unreachable
-// /health requests so far, and the number of the one under way (0 between two). The interval
-// waits for the answer under way; a first check, after a server-address edit, starts over and
-// drops the answer of the request it overtakes, which the old address may still be holding up.
-let healthAsked = 0;
-let healthInFlight = 0;
+let decksAsked = 0; // questions so far: an answer overtaken by a later question is dropped
+// The newest answer: "ok", "pending" (JuraCore is still reading the deck), "failed", or null
+// while none has answered.
+let decksVerdict = null;
+let core = null; // the background's last coreStatus answer, null before the first
+// coreStatus questions so far, and the number of the one under way (0 between two). The interval
+// waits for the answer under way; a first check, after an address edit, starts over and drops
+// the answer of the question it overtakes, which the old address may still be holding up.
+let coreAsked = 0;
+let coreInFlight = 0;
+let models = null; // the background's last listModels answer, null before the first
 
 // The start flow, one step at a time: idle -> requesting (the permission prompt is up) -> starting
-// (the launcher was asked) -> waiting (it answered; /health is polled until the server does or the
-// deadline passes) -> idle once the server is online, or failed with the reason on the detail line
-// and the button back. Only the click handler moves it forward; the health refresh ends it. The
-// launch itself is the background's: this document dies with a click outside the popup, and the
-// next one picks the flow up at "waiting" from there (resumeStart) rather than at "idle" with a
-// button that would start a second server.
-// `already` and `loading` are the launcher's account of the server it found: one that answers
-// /health, or one that holds its instance lock while its model loads; `log` is the file it opened.
+// (the launcher was asked) -> waiting (it answered; JuraCore is asked until it answers or the
+// deadline passes) -> idle once it answers, or failed with the reason on the detail line and the
+// button back. Only the click handler moves it forward; the status refresh ends it. The launch
+// itself is the background's: this document dies with a click outside the popup, and the next
+// one picks the flow up at "waiting" from there (resumeStart) rather than at "idle" with a button
+// that would start a second JuraCore.
 const startFlow = { state: "idle", deadline: 0, already: false, loading: false, log: null, detail: "" };
 const START_BUSY = new Set(["requesting", "starting", "waiting"]);
-
-// The update flow, the start flow's twin: idle -> requesting (POST /update on its way) ->
-// updating (the server answered and is restarting; /health is polled until the new version
-// answers or the deadline passes) -> done, or stale (the server came back with the old version:
-// update.py could not update, and its window says why), failed (the request was refused or did
-// not get through) or lost (no answer within the window). The request and its record are the
-// background's (UPDATE_WINDOW_MS there), so a reopened popup resumes at "updating"
-// (refreshUpdate); the outcomes live in this document alone, and the banner and the status line
-// read both. `from` and `to` are the versions the request was made from and for.
-const updateFlow = { state: "idle", from: null, to: null, requestedAt: 0, deadline: 0, down: false, refused: false, detail: "", version: "" };
-const UPDATE_BUSY = new Set(["requesting", "updating"]);
-// The old server closes its port within a second of answering /update, so an old version seen
-// this long after the request is the restarted server, whether or not a poll caught it down. The
-// background judges its record by the same rule; this is its copy (popup-copies.test.js).
-const UPDATE_SHUTDOWN_MS = 10000;
-// How long the background waits for the updated server before the record ends: the deadline the
-// popup follows is the background's, this copy only names the wait in the hint (popup-copies.test.js).
-const UPDATE_WINDOW_MS = 120000;
-const UPDATE_LOST_HINT = `No answer from the server ${UPDATE_WINDOW_MS / 1000} s after the update: look at its window (Windows) or ~/.shisu-ko/server.log before starting it again; a restart loads the model again, which takes a while`;
-const RELEASES_URL = "https://github.com/Multysquid/shisu-ko/releases/latest";
-
-function stillOldHint(version) {
-  return `The server restarted but still runs ${version}; look at its window: update.py said why`;
-}
-
-let updateInfo = null; // the background's last updateStatus answer
-let updateKey = null; // the server the answer was about (version, launcher flag, its check), or "offline"
-let updateAsked = 0; // questions asked so far: an answer overtaken by a later question is dropped
 
 function readField(el) {
   if (el.type === "checkbox") return el.checked;
@@ -288,64 +245,82 @@ function renderFontSample() {
 
 // ------------------------------------------------------------------ model
 
+// The server the hints name: the old one while it answers (bridge), else JuraCore.
+function serverName() {
+  return legacyHealth() ? "the server" : "JuraCore";
+}
+
 function modelNameOk(name) {
   return MODEL_NAME_RE.test(name) && !name.includes("..");
 }
 
-// The models already downloaded join the suggestions once the server has listed them.
-function addModelSuggestions(names) {
-  if (!Array.isArray(names)) return;
+// The suggestions are JuraCore's registry and nothing else: a name typed here is only ever one
+// JuraCore listed, or the viewer's own.
+function renderModelSuggestions() {
   const list = document.getElementById("model-suggestions");
-  const known = new Set([...list.options].map((o) => o.value));
-  for (const name of names) {
-    if (typeof name !== "string" || known.has(name) || !modelNameOk(name)) continue;
-    known.add(name);
-    const option = document.createElement("option");
-    option.value = name;
-    list.appendChild(option);
-  }
+  const names = models && models.ok ? models.models.map((m) => m.name).filter((name) => typeof name === "string" && modelNameOk(name)) : [];
+  const known = [...list.options].map((o) => o.value);
+  if (JSON.stringify(known) === JSON.stringify(names)) return;
+  list.replaceChildren(
+    ...names.map((name) => {
+      const option = document.createElement("option");
+      option.value = name;
+      return option;
+    })
+  );
 }
 
-// The server's verdict on the model the field asks for (its own value, or the server's default
-// while it is empty), or null. /health names the model its last failed load was for in the one
-// spelling the server keeps (large-v3, whether the field said large or Systran/faster-whisper-large-v3)
-// and lists the other spellings of the same weights in `names` (model_spellings() in server.py);
-// the field's value must be one of them, compared exactly, since repo ids are case-sensitive. Only
-// that name's verdict belongs under the field: a name the server has not judged shows the plain hint.
-function modelErrorFor(value) {
-  const failed = health && health.model_error;
-  if (!failed || typeof failed.model !== "string" || typeof failed.error !== "string" || !failed.error) return null;
-  const asked = value || (typeof health.default_model === "string" ? health.default_model.trim() : "");
+// What JuraCore says about the model the field asks for (its value, or JuraCore's default while
+// it is empty), or null. Names compare exactly: repo ids are case-sensitive.
+function modelEntryFor(value) {
+  if (!models || !models.ok) return null;
+  const asked = value || models.default || "";
   if (!asked) return null;
-  const names = [failed.model, ...(Array.isArray(failed.names) ? failed.names : [])];
-  return names.some((name) => typeof name === "string" && name.trim() === asked) ? failed.error : null;
+  return models.models.find((m) => m.name === asked) || null;
 }
 
 function renderModelHint() {
   const value = document.getElementById("model").value.trim();
   const hint = document.getElementById("model-hint");
-  const error = modelErrorFor(value);
-  // The verdict on this very name outranks the load in progress: after a failed switch the server
-  // reloads the previous model, and "Loading large-v3…" would hide why the new name was refused
-  // (the badge still says a model is loading).
+  const entry = modelEntryFor(value);
   if (value && !modelNameOk(value)) setHint(hint, MODEL_NAME_HINT, "warn");
-  else if (error) setHint(hint, error, "error");
-  else if (health && health.model_loading) setHint(hint, `Loading ${health.model_loading}…`, "");
+  else if (entry && entry.state === "failed") setHint(hint, entry.error || `${serverName()} could not load ${entry.name}`, "error");
+  else if (entry && entry.state === "downloading") setHint(hint, `Downloading ${entry.name}…${Number.isFinite(entry.progress) ? ` ${Math.round(entry.progress * 100)}%` : ""}`, "");
+  else if (entry && entry.state === "loading") setHint(hint, `Loading ${entry.name}…`, "");
+  else if (models && !models.ok && models.reason === "unsupported") setHint(hint, "JuraCore does not list its models yet; a name typed here is asked for as it is", "");
   else setHint(hint, MODEL_HINT, "");
 }
 
 function renderModelField() {
-  if (health) {
+  if (models && models.ok && typeof models.default === "string" && models.default) {
     const input = document.getElementById("model");
-    if (typeof health.default_model === "string" && health.default_model) {
-      // Guarded like the texts (setText): an attribute set to its own value is a mutation too,
-      // and this runs with every /health answer.
-      const placeholder = `${health.default_model} (server default)`;
-      if (input.placeholder !== placeholder) input.placeholder = placeholder;
-    }
-    addModelSuggestions(health.models);
+    // Guarded like the texts (setText): an attribute set to its own value is a mutation too, and
+    // this runs with every status answer.
+    const placeholder = `${models.default} (${serverName()} default)`;
+    if (input.placeholder !== placeholder) input.placeholder = placeholder;
   }
+  renderModelSuggestions();
   renderModelHint();
+}
+
+// The registry, asked only of a JuraCore that let Shisu-ko in: the models scope is part of the
+// access request, and an answer before it would only say "no access".
+async function refreshModels() {
+  const res = await browser.runtime.sendMessage({ type: "models" }).catch(() => null);
+  models = res && typeof res === "object" ? res : null;
+  renderModelField();
+}
+
+// ------------------------------------------------------------------ mining
+
+// The card template field: empty fills the newest card; a name creates a card from that
+// JuraCore template. A name JuraCore could never have is said at once.
+function renderTemplateHint() {
+  const value = document.getElementById("mineTemplate").value.trim();
+  const hint = document.getElementById("template-hint");
+  if (!value) setHint(hint, "Empty: Alt+Shift+M fills the newest card, the one Yomitan just made.", "");
+  else if (!TEMPLATE_RE.test(value)) setHint(hint, "A template name is lower-case letters, digits, - and _", "warn");
+  else setHint(hint, `Alt+Shift+M creates a card from JuraCore's template ${value}.`, "");
 }
 
 // ------------------------------------------------------------------ start server options
@@ -430,75 +405,9 @@ function toggleStartOptionsList() {
   showStartOptionsList(document.getElementById("start-options-help").getAttribute("aria-expanded") !== "true");
 }
 
-// ------------------------------------------------------------------ someone else's server
-
-// A server that run.cmd / run.sh did not start (/health's `launcher` not true) on the launcher's
-// own address may not be this computer's at all: an old copy, or the Docker container through
-// WSL, whose relay once held 127.0.0.1:8790 with the viewer's server off, so the popup said
-// "Server online", hid the Start button and left a browser restart as the only way out. The
-// launcher tells this computer's own server from another by its instance lock (native_host.py,
-// `other`). It is asked once per server seen, only where the button is, and only once its
-// permission is granted: the background has no sendNativeMessage before that and never prompts.
-const LAUNCHER_ADDRESSES = new Set(["http://127.0.0.1:8790", "http://localhost:8790"]);
-let otherServer = { key: null, other: false }; // the server asked about, and the launcher's verdict
-
-function onLauncherAddress() {
-  const url = String(document.getElementById("serverUrl").value || SHISUKO_DEFAULT_SETTINGS.serverUrl);
-  return LAUNCHER_ADDRESSES.has(url.trim().replace(/\/+$/, "").toLowerCase());
-}
-
-async function checkOtherServer() {
-  if (!health || health.launcher === true || !START_AVAILABLE || !onLauncherAddress()) {
-    otherServer = { key: null, other: false };
-    return;
-  }
-  const key = JSON.stringify([health.version, health.launcher, health.model, health.device]);
-  if (otherServer.key === key) return;
-  const asked = { key, other: false };
-  otherServer = asked;
-  const res = await browser.runtime.sendMessage({ type: "launcherStatus" }).catch(() => null);
-  if (otherServer !== asked) return; // another server, or none, since the question
-  asked.other = !!(res && typeof res === "object" && res.ok === true && res.other === true);
-  if (asked.other) renderStatus();
-}
-
-function otherServerText(h) {
-  const who = typeof h.version === "string" && h.version ? `Shisu-ko ${h.version}` : "A server";
-  return `${who} answers here, not this computer's own: an old copy or the Docker container. Stop it, then start yours`;
-}
-
 // ------------------------------------------------------------------ word colours
 
-const DECK_NONE_HINT = "Automatic: no card mined yet — mine one, or choose a deck";
-
-// The first entry of the deck select. Before Anki has been asked (`seen` undefined) it keeps the
-// page's description: with both features off nothing is asked, and "no card mined yet" would be a
-// claim nobody checked.
-function automaticDeckText(seen) {
-  if (seen === undefined) return "Automatic: the deck of the last mined card";
-  return seen ? `Automatic: ${seen}` : "Automatic: no card mined yet";
-}
-
-// The deck select: the automatic entry first, then Anki's decks. The stored choice keeps an
-// option even when Anki did not list it (Anki closed, or a deck renamed since): a select drops a
-// value it has no option for, and the setting would go with it at the next save.
-function renderDeckOptions(decks, seen, current) {
-  const select = document.getElementById("cardStatusDeck");
-  const auto = select.options[0] || document.createElement("option");
-  auto.value = "";
-  auto.textContent = automaticDeckText(seen);
-  const value = typeof current === "string" ? current : "";
-  const names = new Set(Array.isArray(decks) ? decks.filter((name) => typeof name === "string" && name) : []);
-  if (value) names.add(value);
-  const options = [...names].sort((a, b) => a.localeCompare(b)).map((name) => {
-    const option = document.createElement("option");
-    option.value = name;
-    option.textContent = name;
-    return option;
-  });
-  select.replaceChildren(auto, ...options);
-  select.value = value;
-}
+const DECK_NONE_HINT = "Automatic: no card mined yet — mine one, or name a deck";
 
 // Whether the form has a word-colour feature on: the checkboxes are the form, and what the
 // debounced save writes.
@@ -506,49 +415,36 @@ function wordColoursOn() {
   return document.getElementById("cardStatus").checked || document.getElementById("pitchAccent").checked;
 }
 
-// Ask the server for Anki's decks (the background's ankiDecks, /health?decks=1) and say under the
-// select which one the word colours look at, or what stands in the way. Only asked while one of
-// the two features is on, or when one was just turned on or another deck chosen: a viewer who
-// never uses the feature has Anki asked nothing. The answer names the deck the last mined card
-// went to as well, which is what "automatic" means; without an answer the select
-// keeps the stored deck and the hint says why the colours will not come. The hint is about the
-// colours, so it is painted only while a feature is on: an answer that lands after the viewer
-// unticked both (a slow list) fills the list and says nothing.
+// Ask the background which deck the word colours look at (it asks JuraCore, GET /v1/deck), and say
+// it under the deck field, or what stands in the way. Only asked while one of the two features is
+// on, or when one was just turned on or another deck typed: a viewer who never uses the feature
+// has Anki asked nothing. The hint is about the colours, so it is painted only while a feature is
+// on: an answer that lands after the viewer unticked both says nothing.
 async function refreshDecks() {
   const asked = ++decksAsked;
-  decksOk = null;
-  const res = await browser.runtime.sendMessage({ type: "ankiDecks" }).catch((err) => ({ ok: false, error: String((err && err.message) || err) }));
+  decksVerdict = null;
+  const res = await browser.runtime.sendMessage({ type: "deckStatus" }).catch((err) => ({ ok: false, reason: "error", error: String((err && err.message) || err) }));
   if (asked !== decksAsked) return;
-  const select = document.getElementById("cardStatusDeck");
   const hint = document.getElementById("deck-hint");
-  const ok = !!(res && typeof res === "object" && res.ok);
-  decksOk = ok;
-  // The background's every answer carries `seen`; only a message that failed outright has none,
-  // and then the deck of the last mined card was never looked at (see automaticDeckText).
-  const seen = res && typeof res === "object" && "seen" in res ? (typeof res.seen === "string" && res.seen ? res.seen : null) : undefined;
-  const decks = ok && Array.isArray(res.decks) ? res.decks : [];
-  const value = select.value;
-  decksListed = decks;
-  decksSeen = seen;
-  renderDeckOptions(decks, seen, value);
+  const answer = res && typeof res === "object" ? res : { ok: false, reason: "error" };
+  decksVerdict = answer.ok ? "ok" : answer.reason === "pending" ? "pending" : "failed";
+  const error = typeof answer.error === "string" && answer.error ? answer.error : null;
   if (!wordColoursOn()) setHint(hint, "", "");
-  else if (!ok) setHint(hint, res && typeof res.error === "string" && res.error ? res.error : "Anki gave no answer", "warn");
-  else if (value && !decks.includes(value)) setHint(hint, `No deck named ${value} in Anki`, "error");
-  else if (value) setHint(hint, "", "");
-  // The deck of the last mined card may have been renamed or deleted since: the background would
-  // search it all the same and find nothing, so the colours would not come without a word here.
-  else if (seen && !decks.includes(seen)) setHint(hint, `The last mined card's deck ${seen} is no longer in Anki; mine a card, or choose a deck`, "warn");
-  else if (seen) setHint(hint, `Looking at ${seen}`, "");
-  else setHint(hint, DECK_NONE_HINT, "warn");
+  else if (answer.ok) setHint(hint, `Looking at ${answer.deck || "the deck"}`, "");
+  else if (answer.reason === "pending") setHint(hint, `Waiting for ${serverName()} to read the deck`, "");
+  else if (answer.reason === "no_deck") setHint(hint, error || DECK_NONE_HINT, "warn");
+  else if (answer.reason === "offline") setHint(hint, error ? `Anki does not answer ${serverName()}: ${error}` : `Anki does not answer ${serverName()}: is Anki running with AnkiConnect?`, "warn");
+  else setHint(hint, error || `${serverName()} gave no answer about the deck`, "warn");
 }
 
-// The slow clock behind the deck hint. A failed verdict (Anki or the server closed when the page
-// opened) would otherwise stay on an options page or a popup left open until a word-colour
-// control is touched, while the tab's colours already work: so it is asked again while a feature
-// is on. A good answer is left alone (the viewer's own edits ask for what changes it), and so is
-// an ask still out.
-function retryDecks() {
-  if (decksOk === false && wordColoursOn()) refreshDecks();
+// The clocks behind the deck hint. A failed verdict (Anki or JuraCore closed when the page opened)
+// would otherwise stay on an options page or a popup left open until a word-colour control is
+// touched, while the tab's colours already work: so it is asked again while a feature is on, on
+// the slow clock, and a deck still being read on the fast one. A good answer is left alone (the
+// viewer's own edits ask for what changes it), and so is an ask still out.
+function retryDecks(pendingOnly) {
+  if (!wordColoursOn()) return;
+  if (decksVerdict === "pending" || (!pendingOnly && decksVerdict === "failed")) refreshDecks();
 }
 
 function setField(el, value) {
@@ -572,11 +468,10 @@ async function resetStyle() {
 function onChange(ev) {
   updateOutputs();
   dirty.add(ev.target.id);
-  // A new server address starts over; a new model name only needs the hint brought up to date.
-  if (ev.target.id === "serverUrl") serverCheckPending = "server";
-  else if (ev.target.id === "model" && serverCheckPending !== "server") serverCheckPending = "model";
-  // A word-colour feature turned on, or another deck: the ask waits for the save, like the checks.
   const id = ev.target.id;
+  // A new JuraCore address starts the status over, once the save is through.
+  if (id === "coreUrl") coreCheckPending = true;
+  // A word-colour feature turned on, or another deck: the ask waits for the save, like the check.
   if (id === "cardStatusDeck") decksCheckPending = "deck";
   else if ((id === "cardStatus" || id === "pitchAccent") && ev.target.checked) {
     if (decksCheckPending !== "deck") decksCheckPending = "feature";
@@ -595,9 +490,9 @@ function flushSave() {
   clearTimeout(saveTimer);
   saveTimer = null;
   if (dirty.size === 0) return Promise.resolve();
-  const check = serverCheckPending;
+  const check = coreCheckPending;
   const pending = decksCheckPending;
-  serverCheckPending = null;
+  coreCheckPending = false;
   decksCheckPending = null;
   const patch = {};
   for (const key of dirty) {
@@ -619,7 +514,7 @@ function flushSave() {
     // A later flush may have sent the field again: that one is still waited for.
     for (const key of Object.keys(patch)) if (inFlight.get(key) === patch) inFlight.delete(key);
   });
-  if (check) saved.then(() => checkServer(check === "server"));
+  if (check) saved.then(() => checkCore(true));
   // Both features off: the hint has nothing to be about, whatever the last ask painted (an ask
   // still out for this save, for another deck, lands under two off features and paints none).
   if (!on) setHint(document.getElementById("deck-hint"), "", "");
@@ -646,15 +541,13 @@ function onStorageChanged(changes, area) {
       inFlight.delete(key);
     }
     if (readField(el) === next[key]) continue;
-    // A deck chosen in the other copy of this form has no option here until Anki lists it, and a
-    // select given a value it has no option for shows none: the option first, the value after.
-    if (key === "cardStatusDeck") renderDeckOptions(decksListed, decksSeen, next[key]);
-    else setField(el, next[key]);
+    setField(el, next[key]);
     if (typedBaseline.has(key)) typedBaseline.set(key, readField(el));
     landed.add(key);
   }
   updateOutputs();
   renderModelHint();
+  renderTemplateHint();
   if (landed.has("startOptions")) renderStartOptionsHint();
   // The word colours edited in the other copy of this form: the deck list and the hint follow the
   // rules of an edit made here (see onChange), less the save, which is that copy's. A feature
@@ -672,140 +565,133 @@ function typing(el, key) {
   return typedField(el) && el === document.activeElement && readField(el) !== typedBaseline.get(key);
 }
 
-// The status line answers the popup's first question: can it transcribe right now? The badge word
-// and its dot carry the state, the detail line the evidence (which model, which device) or the fix.
-// The server's answer outranks the start flow: online is online, whoever started it. An update
-// under way outranks the answer: the old server still answers for a moment, and then nobody does.
+// ------------------------------------------------------------------ the status line
+
+// The status line answers the popup's first question: can Shisu-ko use JuraCore right now? The
+// badge word and its dot carry the state, the detail line the evidence (which JuraCore, which
+// contract, what it lacks) or the fix. JuraCore's answer outranks the start flow: online is
+// online, whoever started it.
+function statusView() {
+  const launched = startFlow.state === "starting" || startFlow.state === "waiting";
+  // bridge: the old server answering in JuraCore's place, or an update of it under way.
+  const legacy = legacyStatusView();
+  if (legacy) return legacy;
+  if (!core || !core.reachable) {
+    if (legacyOffline()) {
+      // bridge: nothing answers and the old server is the one to start.
+      if (launched) return { word: "Starting server", cls: "badge", evidence: startFlow.state === "starting" ? "" : "launched, waiting for it to answer", start: true };
+      return { word: "Server offline", cls: "badge bad", evidence: startFlow.state === "failed" ? startFlow.detail : updateFlow.state === "lost" ? updateFlow.detail : core.error || LEGACY_OFFLINE_HINT, start: true };
+    }
+    if (launched) {
+      let evidence = "launched, waiting for it to answer";
+      if (startFlow.state === "starting") evidence = "";
+      else if (startFlow.loading) evidence = "still starting by the launcher's account, waiting for it to answer";
+      else if (startFlow.already) evidence = "already running by the launcher's account, waiting for it to answer";
+      return { word: "Starting JuraCore", cls: "badge", evidence, start: true };
+    }
+    return { word: "JuraCore offline", cls: "badge bad", evidence: startFlow.state === "failed" ? startFlow.detail : OFFLINE_HINT, start: true };
+  }
+  if (!core.compatible) return { word: "JuraCore incompatible", cls: "badge bad", evidence: String(core.error || "") };
+  const access = core.access || { state: "none" };
+  const text = typeof core.accessText === "string" ? core.accessText : "";
+  if (access.state === "pending") {
+    const left = Number.isFinite(access.expiresIn) ? ` (${Math.ceil(access.expiresIn / 60)} min left)` : "";
+    return { word: "Waiting for access", cls: "badge", evidence: text + left };
+  }
+  if (access.state !== "approved") {
+    const wait = access.state === "limited" && access.retryIn > 0;
+    return { word: "No access", cls: "badge bad", evidence: text + (wait ? ` (${access.retryIn} s)` : ""), ask: true, askDisabled: wait };
+  }
+  // Something answers at the address but could not prove it is the viewer's own JuraCore: the
+  // token is not sent to it (background.js, proveServer()).
+  if (core.verified === false) return { word: "JuraCore not verified", cls: "badge bad", evidence: String(core.verifiedText || "JuraCore could not be verified") };
+  const info = core.info || {};
+  const parts = [`JuraCore ${info.version || ""}`.trim(), `contract ${info.contract || "?"}`];
+  if (access.kind === "once") parts.push("allowed once");
+  if (core.missingText) parts.push(core.missingText);
+  return { word: "JuraCore online", cls: "badge ok", evidence: parts.join(" · ") };
+}
+
 function renderStatus() {
   const badge = document.getElementById("server-status");
   const detail = document.getElementById("server-detail");
   const button = document.getElementById("start-server");
-  const launched = startFlow.state === "starting" || startFlow.state === "waiting";
-  const updating = UPDATE_BUSY.has(updateFlow.state);
-  let word;
-  let cls;
-  let evidence;
-  if (updating) {
-    word = "Updating server";
-    cls = "badge";
-    evidence = `Restarting with ${updateFlow.to || "the newest release"}…`;
-  } else if (health && otherServer.other) {
-    // Online, but not the viewer's: the launcher found nobody holding this computer's lock.
-    word = "Other server";
-    cls = "badge bad";
-    evidence = otherServerText(health);
-  } else if (health && health.model_loading) {
-    word = "Loading model";
-    cls = "badge";
-    evidence = String(health.model_loading);
-  } else if (health) {
-    word = "Server online";
-    cls = "badge ok";
-    if (updateFlow.state === "done") evidence = `Updated to ${updateFlow.version}`;
-    else if (updateFlow.state === "stale") evidence = updateFlow.detail;
-    // A server that frees its model when idle (--model-idle-minutes) says so; an older one says
-    // nothing, and its model is loaded.
-    else if (health.model_loaded === false) evidence = `${health.model} · ${health.device} · ${MODEL_UNLOADED_TEXT}`;
-    else evidence = `${health.model} · ${health.device} · ${health.compute_type}`;
-  } else if (launched) {
-    word = "Starting server";
-    cls = "badge";
-    if (startFlow.state === "starting") evidence = "";
-    else if (startFlow.loading) evidence = "still loading by the launcher's account, waiting for it to answer";
-    else if (startFlow.already) evidence = "already running by the launcher's account, waiting for it to answer";
-    else evidence = "launched, waiting for it to answer";
-  } else {
-    word = "Server offline";
-    cls = "badge bad";
-    if (startFlow.state === "failed") evidence = startFlow.detail;
-    else if (updateFlow.state === "lost") evidence = updateFlow.detail;
-    else evidence = OFFLINE_HINT;
-  }
-  setText(badge, word);
-  if (badge.className !== cls) badge.className = cls;
-  setText(detail, evidence);
-  // The button is the fix for one state only. It stays in place, disabled, while a start is under
-  // way, so the line does not jump and a second click cannot launch a second server. An update
-  // hides it: the launcher restarts the server itself, and a start on top would race it.
+  const ask = document.getElementById("ask-access");
+  const view = statusView();
+  setText(badge, view.word);
+  if (badge.className !== view.cls) badge.className = view.cls;
+  setText(detail, view.evidence);
+  // The Start button is the fix for one state only. It stays in place, disabled, while a start is
+  // under way, so the line does not jump and a second click cannot launch a second JuraCore.
   const busy = START_BUSY.has(startFlow.state);
-  button.classList.toggle("hidden", !!health || !START_AVAILABLE || updating);
+  button.classList.toggle("hidden", !view.start || !START_AVAILABLE || !!view.updating);
   if (button.disabled !== busy) button.disabled = busy;
-  setText(button, launched ? "Starting…" : "Start server");
+  setText(button, startFlow.state === "starting" || startFlow.state === "waiting" ? "Starting…" : legacyOffline() ? "Start server" : "Start JuraCore");
+  ask.classList.toggle("hidden", !view.ask);
+  if (ask.disabled !== !!view.askDisabled) ask.disabled = !!view.askDisabled;
   renderModelField();
-  renderUpdate();
+  renderLegacy(); // bridge
 }
 
 // Only the first check announces itself; the refreshes behind it change the text in place. A
-// first check goes out even while a refresh is under way (see healthAsked): the refresh may be
-// held up by the old address for the full request timeout, and its answer is not this server's.
-async function checkServer(first) {
-  if (healthInFlight && !first) return;
+// first check goes out even while a refresh is under way (see coreAsked): the refresh may be held
+// up by the old address for the full request timeout, and its answer is not this JuraCore's.
+async function checkCore(first) {
+  if (coreInFlight && !first) return;
   if (first) {
-    // The flows' outcomes (failed, done, stale, lost) were judged at the address this check
-    // leaves behind: "no answer after 90 s", or the hint naming the very URL just changed, would
-    // otherwise stand in for the offline hint at the new one for as long as it is offline too. A
-    // launch or an update still under way is the background's, and goes on.
+    // A start's failure was judged at the address this check leaves behind; a launch still under
+    // way is the background's, and goes on.
     if (!START_BUSY.has(startFlow.state)) startFlow.state = "idle";
-    if (!UPDATE_BUSY.has(updateFlow.state)) updateFlow.state = "idle";
     const badge = document.getElementById("server-status");
-    setText(badge, "Checking server");
+    setText(badge, "Checking JuraCore");
     badge.className = "badge";
     setText(document.getElementById("server-detail"), "");
   }
-  const asked = ++healthAsked;
-  healthInFlight = asked;
+  const asked = ++coreAsked;
+  coreInFlight = asked;
   let res;
   try {
-    res = await browser.runtime.sendMessage({ type: "api", path: "/health" }).catch(() => null);
+    res = await browser.runtime.sendMessage({ type: "coreStatus", fresh: !!first }).catch(() => null);
   } finally {
-    if (healthInFlight === asked) healthInFlight = 0;
+    if (coreInFlight === asked) coreInFlight = 0;
   }
-  if (asked !== healthAsked) return; // overtaken by a first check: the old address's answer
-  health = res && res.ok && res.data ? res.data : null;
-  // The start flow ends here, one way or the other: the server answered, or it had its 90 s.
-  // A start still in the click handler's hands (requesting, starting) is left to it.
-  if (health) {
-    if (startFlow.state === "waiting" || startFlow.state === "failed") startFlow.state = "idle";
-  } else if (startFlow.state === "waiting" && Date.now() >= startFlow.deadline) {
-    // A server the launcher saw answering is a server at another address; one it saw loading is
-    // as slow as one this popup launched, and gets the same advice.
-    failStart(startFlow.already && !startFlow.loading ? START_ELSEWHERE_HINT : startNotUpHint(startFlow.log));
-  }
-  if (updateFlow.state === "updating") judgeUpdate();
-  // Whose server this is, asked of the launcher once per server that run.cmd / run.sh did not
-  // start. Before the paint: a server other than the one judged drops the old verdict at once
-  // (the call is synchronous up to its question), and the answer paints again for someone else's.
-  checkOtherServer();
-  renderStatus();
-  // The banner follows behind. Most ticks ask nothing (the server's answer is the same), and
-  // paint nothing more.
-  refreshUpdate().then((answered) => {
-    if (answered) renderStatus();
-  });
+  if (asked !== coreAsked) return; // overtaken by a first check: the old address's answer
+  takeCore(res);
 }
 
-// Where an update under way stands after this /health answer. The new version ends it; the old
-// version ends it too, once the server has been seen down or has had the time to close its port,
-// since a restart that brought the old code back means update.py could not update.
-function judgeUpdate() {
-  const now = Date.now();
-  if (!health) {
-    updateFlow.down = true;
-    if (now >= updateFlow.deadline) {
-      updateFlow.state = "lost";
-      updateFlow.detail = UPDATE_LOST_HINT;
-    }
-    return;
+const approved = (answer) => !!(answer && answer.reachable && answer.compatible && answer.access && answer.access.state === "approved" && answer.verified !== false)
+  || !!(answer && answer.backend === "legacy" && answer.reachable); // bridge: the old server needs no access
+
+function takeCore(res) {
+  const wasApproved = approved(core);
+  core = res && typeof res === "object" ? res : null;
+  const up = !!(core && core.reachable);
+  // The start flow ends here, one way or the other: JuraCore answered, or it had its 90 s.
+  // A start still in the click handler's hands (requesting, starting) is left to it.
+  if (up) {
+    if (startFlow.state === "waiting" || startFlow.state === "failed") startFlow.state = "idle";
+  } else if (startFlow.state === "waiting" && Date.now() >= startFlow.deadline) {
+    // A JuraCore the launcher saw running is one at another address; one it saw starting is as
+    // slow as one this popup launched, and gets the same advice.
+    failStart(startFlow.already && !startFlow.loading ? START_ELSEWHERE_HINT : startNotUpHint(startFlow.log));
   }
-  const version = typeof health.version === "string" ? health.version : "";
-  const updated = !!version && (updateFlow.to ? compareVersions(version, updateFlow.to) >= 0 : version !== updateFlow.from);
-  if (updated) {
-    updateFlow.state = "done";
-    updateFlow.version = version;
-  } else if (updateFlow.down || now - updateFlow.requestedAt >= UPDATE_SHUTDOWN_MS || now >= updateFlow.deadline) {
-    updateFlow.state = "stale";
-    updateFlow.detail = stillOldHint(version || updateFlow.from || "the old version");
+  checkOtherServer();
+  legacyTook(); // bridge: judged before the paint, which shows its verdict
+  renderStatus();
+  if (approved(core)) {
+    refreshModels();
+    // A deck verdict reached before the approval only said "no access": asked again at once.
+    if (!wasApproved) retryDecks(false);
   }
+}
+
+// "Ask again": a new access request, which JuraCore puts in front of the viewer.
+async function askAccessFromPopup() {
+  const ask = document.getElementById("ask-access");
+  ask.disabled = true;
+  const res = await browser.runtime.sendMessage({ type: "requestAccess" }).catch(() => null);
+  coreAsked++; // a refresh still out answers from before the new request
+  takeCore(res);
 }
 
 function failStart(detail) {
@@ -823,18 +709,48 @@ function requestNativeMessaging() {
   }
 }
 
-// The click on "Start server". The permission request is issued before anything is awaited: it
+// Chrome puts sendNativeMessage only into pages and workers that start after the nativeMessaging
+// grant: the popup that asked and the service worker running then never get it (Chromium 156,
+// measured). So a popup whose click made the grant loads itself again, the start carried over in
+// sessionStorage, and from then on sends the native messages the background cannot
+// ("nativeRelay", background.js relayNative()).
+const START_AFTER_RELOAD = "shisukoStartAfterReload";
+const RELAY_HOSTS = new Set(["juracore", "shisuko"]);
+
+function relayNativeMessage(msg, sender) {
+  if (!msg || msg.type !== "nativeRelay" || (sender && sender.tab)) return undefined;
+  const send = browser.runtime.sendNativeMessage;
+  if (!RELAY_HOSTS.has(msg.host) || typeof send !== "function") return undefined;
+  return Promise.resolve(send.call(browser.runtime, msg.host, msg.message)).then(
+    (answer) => ({ answer }),
+    (err) => ({ relayError: String((err && err.message) || err) })
+  );
+}
+
+function sessionFlag(take) {
+  try {
+    const set = sessionStorage.getItem(START_AFTER_RELOAD) === "1";
+    if (take) sessionStorage.removeItem(START_AFTER_RELOAD);
+    return set;
+  } catch (err) {
+    return false;
+  }
+}
+
+// The click on "Start JuraCore". The permission request is issued before anything is awaited: it
 // needs the user gesture, which the first await spends. The background then talks to the native
-// host; the popup only watches /health from there on.
-async function startServerFromPopup() {
+// host; the popup only watches JuraCore from there on. `afterReload`: the same start, carried
+// over a reload, with the permission already granted by the click before it.
+async function startServerFromPopup(afterReload = false) {
+  // bridge: an update of the old server is a restart its launcher runs; no start on top of it.
   if (START_BUSY.has(startFlow.state) || UPDATE_BUSY.has(updateFlow.state)) return;
   // Options the launcher would refuse are refused here, before the browser asks for anything.
   const parsed = parseStartOptions(document.getElementById("startOptions").value);
-  if (!parsed.ok) {
+  if (legacyOffline() && !parsed.ok) {
     failStart(`Start server options: ${parsed.error}. ${START_OPTIONS_FIX}`);
     return;
   }
-  const request = requestNativeMessaging();
+  const request = afterReload === true ? Promise.resolve(true) : requestNativeMessaging();
   // The background reads the options from the settings, and an edit of them is saved on a timer:
   // the change event this very click fired (the field gave the focus to the button) goes now.
   const saved = flushSave();
@@ -846,6 +762,15 @@ async function startServerFromPopup() {
     return;
   }
   await saved;
+  if (afterReload !== true && typeof browser.runtime.sendNativeMessage !== "function" && typeof sessionStorage === "object") {
+    try {
+      sessionStorage.setItem(START_AFTER_RELOAD, "1");
+      location.reload();
+      return;
+    } catch (err) {
+      /* no reload: the background answers "permission missing", and a later popup works */
+    }
+  }
   startFlow.state = "starting";
   renderStatus();
   const res = await browser.runtime.sendMessage({ type: "startServer" }).catch((err) => ({ ok: false, error: String((err && err.message) || err) }));
@@ -855,11 +780,11 @@ async function startServerFromPopup() {
     return;
   }
   watchStart(res);
-  checkServer(false); // a server that was already up answers now, not two seconds from now
+  checkCore(false); // a JuraCore that was already up answers now, not two seconds from now
 }
 
 // Follow a launch the background reported, its answer to the click or the one it had under way
-// when the popup opened: /health is polled until the server answers or the deadline passes.
+// when the popup opened: JuraCore is asked until it answers or the deadline passes.
 function watchStart(res) {
   startFlow.state = "waiting";
   startFlow.already = !!res.already;
@@ -871,217 +796,13 @@ function watchStart(res) {
 }
 
 // A start requested from an earlier popup document may still be under way; the background says.
-// So may an update, and it is picked up here rather than from the first updateStatus answer,
-// which may wait ten seconds on GitHub: the first paint must not offer a start on top of it.
 async function resumeStart() {
   const status = await browser.runtime.sendMessage({ type: "startServerStatus" }).catch(() => null);
-  if (!status || typeof status !== "object") return;
-  if (status.starting) watchStart(status);
-  if (status.updating && typeof status.updating === "object") watchUpdate(status.updating);
+  if (status && typeof status === "object" && status.starting) watchStart(status);
+  if (status && typeof status === "object" && status.updating && typeof status.updating === "object") watchUpdate(status.updating); // bridge
 }
 
-// ------------------------------------------------------------------ updates
-
-// The version helpers of background.js, copied: the popup cannot import the background, and it
-// judges the server that comes back from an update by the same rule (addon/tests/popup-copies.test.js
-// keeps the two in step).
-function parseVersion(text) {
-  const parts = String(text || "").trim().replace(/^v/i, "").split(".");
-  return [0, 1, 2].map((i) => {
-    const n = parseInt(parts[i], 10);
-    return Number.isFinite(n) && n >= 0 ? n : 0;
-  });
-}
-
-function compareVersions(a, b) {
-  const va = parseVersion(a);
-  const vb = parseVersion(b);
-  for (let i = 0; i < 3; i++) {
-    if (va[i] !== vb[i]) return va[i] < vb[i] ? -1 : 1;
-  }
-  return 0;
-}
-
-// "checked 3 min ago": the result line says how old the check is, in the coarsest unit that
-// still says something.
-function relativeTime(at, now = Date.now()) {
-  const seconds = Math.max(0, Math.round((now - at) / 1000));
-  if (seconds < 60) return "just now";
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} min ago`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours} h ago`;
-  const days = Math.round(hours / 24);
-  return days === 1 ? "1 day ago" : `${days} days ago`;
-}
-
-function latestVersion() {
-  const latest = updateInfo && updateInfo.latest;
-  return latest && typeof latest.version === "string" && latest.version ? latest.version : "";
-}
-
-// Ask the background what the newest release means for the server this popup sees. The /health
-// answer travels with the question, so the server is not asked twice, and carries the server's
-// update check (`latest`); the question is only asked when that answer changed (version, launcher
-// flag, the check, online or not), since the verdict changes with nothing else. The background's
-// record of an update under way is picked up here: a reopened popup resumes it. Answers can cross, so only the latest question's answer counts, and
-// the questions are numbered for that. Resolves to whether a new answer was taken, which is when
-// the banner needs painting again.
-async function refreshUpdate() {
-  const key = health ? JSON.stringify([health.version, health.launcher, health.latest]) : "offline";
-  if (key === updateKey) return false;
-  updateKey = key;
-  const asked = ++updateAsked;
-  const status = await browser.runtime.sendMessage({ type: "updateStatus", health }).catch(() => null);
-  if (asked !== updateAsked) return false;
-  if (!status || typeof status !== "object" || !status.decision || typeof status.decision !== "object") return false;
-  updateInfo = status;
-  if (status.updating && typeof status.updating === "object" && updateFlow.state === "idle") watchUpdate(status.updating);
-  return true;
-}
-
-// The banner, from the background's verdict and this popup's own flow. Nothing is shown without a
-// release to name or after "Not now" for that release, and nothing about the server when it can
-// update itself at its next start anyway (offline: the launcher runs update.py before every
-// start); an extension behind still gets its line then. While an update is under way the banner
-// stays, its button muted, and goes once the new version answers.
-function renderUpdate() {
-  const banner = document.getElementById("update-banner");
-  const text = document.getElementById("update-text");
-  const update = document.getElementById("update-now");
-  const release = document.getElementById("update-release");
-  const later = document.getElementById("update-later");
-  const latest = latestVersion();
-  const decision = updateInfo && updateInfo.decision;
-  const busy = UPDATE_BUSY.has(updateFlow.state);
-  const server = (updateInfo && updateInfo.server && updateInfo.server.version) || updateFlow.from || "an older version";
-  let message = "";
-  let showUpdate = false;
-  let showRelease = false;
-  let showLater = false;
-  if (latest && decision && (busy || updateInfo.snoozed !== latest)) {
-    if (busy || decision.server === "newer") {
-      message = `Shisu-ko ${latest} is available — the server runs ${server}.`;
-      if (updateFlow.state === "failed") {
-        message += updateFlow.refused ? ` The server cannot update itself: ${updateFlow.detail}` : ` The update failed: ${updateFlow.detail}`;
-      }
-      showUpdate = !(updateFlow.state === "failed" && updateFlow.refused);
-      showLater = !busy;
-    } else if (decision.server === "cannot") {
-      // A plain restart may start the same version again: Docker runs the image it built until
-      // it is rebuilt from the updated folder, and Nix may reuse the revision it fetched last.
-      message = `Shisu-ko ${latest} is available — the server runs ${server} and was not started by run.cmd / run.sh, so it cannot update itself; restart it by hand (Docker: update the folder, then docker compose up -d --build; Nix: nix run --refresh github:Multysquid/shisu-ko)`;
-      showLater = true;
-    } else if (decision.server === "behind") {
-      // A server from before /update (0.8.0): its launcher, if it has one, updates it at the
-      // next start, and nothing here can tell whether it has one.
-      message = `Shisu-ko ${latest} is available — the server runs ${server}, which cannot be updated from here; restart it by hand to update (run.cmd / run.sh update it at start)`;
-      showLater = true;
-    } else if (decision.extension === "newer" && CHROME_STORE_INSTALL) {
-      // The Chrome Web Store updates this install once it has reviewed the version, which can
-      // come days after the GitHub release. The release page is not offered: an unpacked build
-      // from it would be a second extension beside this one, under its own id, and one without
-      // the Start button, which the launcher's host manifest grants the store's id alone.
-      message = `A newer extension (${latest}) is out; the Chrome Web Store updates this one once it has reviewed that version, which can take days after the GitHub release`;
-      showLater = true;
-    } else if (decision.extension === "newer") {
-      // Firefox needs the signed .xpi, which the release gets once AMO has signed it: minutes
-      // after the tag, later for a version AMO holds back. Until the check sees it, the release
-      // page has nothing to install, so it is not offered. Chrome here is an unpacked build (a
-      // store install took the branch above): its zip is there from the start, and no listing
-      // ever updates it, so none is named.
-      const signed = !ON_FIREFOX || !!(updateInfo.latest && updateInfo.latest.xpi);
-      if (!ON_FIREFOX) message = `A newer extension (${latest}) is on the release page; an unpacked build does not update itself`;
-      else if (signed) message = `A newer extension (${latest}) is on the release page (the addons.mozilla.org listing may get it later)`;
-      else message = `A newer extension (${latest}) is out; its signed .xpi reaches the release page once addons.mozilla.org has signed it`;
-      showRelease = signed;
-      showLater = true;
-    }
-  }
-  banner.classList.toggle("hidden", !message);
-  setText(text, message);
-  update.classList.toggle("hidden", !showUpdate);
-  release.classList.toggle("hidden", !showRelease);
-  later.classList.toggle("hidden", !showLater);
-  // One thing at a time: a start and an update both end in a server loading its model.
-  const disabled = busy || START_BUSY.has(startFlow.state);
-  if (update.disabled !== disabled) update.disabled = disabled;
-  setText(update, busy ? "Updating…" : "Update");
-  renderUpdateResult();
-}
-
-function renderUpdateResult() {
-  const line = document.getElementById("update-result");
-  const info = updateInfo;
-  if (!info || typeof info.checkedAt !== "number") setHint(line, "", "");
-  else if (info.error) setHint(line, `The server's update check failed: ${info.error}` + (latestVersion() ? ` (last seen: ${latestVersion()})` : ""), "warn");
-  else if (latestVersion()) setHint(line, `Newest release: ${latestVersion()}, the server checked ${relativeTime(info.checkedAt)}`, "");
-  else setHint(line, `No release found, the server checked ${relativeTime(info.checkedAt)}`, "");
-}
-
-// The click on "Update": the background posts /update; the server answers and exits, its launcher
-// runs update.py and starts it again, and this popup watches /health for the new version.
-async function updateServerFromPopup() {
-  if (UPDATE_BUSY.has(updateFlow.state) || START_BUSY.has(startFlow.state)) return;
-  const now = Date.now();
-  Object.assign(updateFlow, {
-    state: "requesting",
-    from: (updateInfo && updateInfo.server && updateInfo.server.version) || null,
-    to: latestVersion() || null,
-    requestedAt: now,
-    deadline: now,
-    down: false,
-    refused: false,
-    detail: "",
-    version: "",
-  });
-  renderStatus();
-  const res = await browser.runtime.sendMessage({ type: "updateServer" }).catch((err) => ({ ok: false, error: String((err && err.message) || err) }));
-  if (!res || typeof res !== "object" || !res.ok) {
-    updateFlow.state = "failed";
-    updateFlow.refused = !!(res && res.refused);
-    updateFlow.detail = res && typeof res.error === "string" && res.error ? res.error : "the server gave no answer";
-    renderStatus();
-    return;
-  }
-  watchUpdate(res);
-}
-
-// Follow an update the background reported, its answer to the click or the record it held when
-// the popup opened: /health is polled until the new version answers or the deadline passes.
-function watchUpdate(res) {
-  updateFlow.state = "updating";
-  if (typeof res.from === "string") updateFlow.from = res.from;
-  if (typeof res.to === "string") updateFlow.to = res.to;
-  updateFlow.requestedAt = Number.isFinite(res.requestedAt) ? res.requestedAt : Date.now();
-  // The deadline is the background's; without one the wait ends at the next refresh, not never.
-  updateFlow.deadline = Number.isFinite(res.deadline) ? res.deadline : Date.now();
-  updateFlow.down = !!res.down;
-  renderStatus();
-}
-
-// "Not now": the banner goes for this browser session (storage.session in the background), the
-// badge stays, and the next release asks again.
-async function snoozeUpdateFromPopup() {
-  const latest = latestVersion();
-  if (!latest) return;
-  updateInfo.snoozed = latest; // at once; the background's answer would say the same
-  renderStatus();
-  await browser.runtime.sendMessage({ type: "snoozeUpdate", version: latest }).catch(() => {});
-}
-
-// The release page: every release's signed .xpi (and the Chrome zip, for an unpacked build; a
-// Chrome Web Store install is never sent here); the addons.mozilla.org listing gets only the
-// releases published there, later.
-function openReleasePage() {
-  const latest = updateInfo && updateInfo.latest;
-  const url = latest && typeof latest.url === "string" && /^https:\/\//.test(latest.url) ? latest.url : RELEASES_URL;
-  try {
-    Promise.resolve(browser.tabs.create({ url })).catch(() => {});
-  } catch (err) {
-    /* no tabs API: the address is on the release page anyway */
-  }
-}
+// ------------------------------------------------------------------ YouTube permission
 
 // Reloading the open YouTube tabs is what actually injects the content script; a freshly granted
 // permission does not reach pages that are already loaded.
@@ -1119,9 +840,6 @@ async function init() {
   // popup does not advertise a key that is not there (chrome://extensions/shortcuts sets one).
   document.getElementById("statusBadgeKey").classList.toggle("hidden", !ON_FIREFOX);
   const settings = await browser.runtime.sendMessage({ type: "getSettings" });
-  // The deck select has no option for the stored deck until Anki lists it, and a select given a
-  // value it has no option for shows none; the option comes first, the value after.
-  renderDeckOptions([], undefined, settings.cardStatusDeck);
   for (const key of FIELDS) {
     const el = document.getElementById(key);
     if (!el) continue;
@@ -1133,15 +851,20 @@ async function init() {
   for (const key of FIELDS) {
     const el = document.getElementById(key);
     if (!el) continue;
-    // Text fields act once the edit is done (a URL, a model that would start a download, the
+    // Text fields act once the edit is done (an address, a model that would start a download, the
     // known words, whose every save recolours every tab's lines); the font family is the
     // exception, it previews and applies as it is typed, like a slider.
     const live = !typedField(el) || key === "subFontFamily";
     const eventName = live && el.tagName !== "SELECT" ? "input" : "change";
     el.addEventListener(eventName, onChange);
   }
-  // The name hint answers while typing, before the change event saves anything.
+  // The name hints answer while typing, before the change event saves anything.
   document.getElementById("model").addEventListener("input", renderModelHint);
+  document.getElementById("mineTemplate").addEventListener("input", renderTemplateHint);
+  document.getElementById("start-server").addEventListener("click", () => startServerFromPopup());
+  browser.runtime.onMessage.addListener(relayNativeMessage);
+  document.getElementById("ask-access").addEventListener("click", askAccessFromPopup);
+  legacyInit(); // bridge
   // So does the Start server options' hint. The section is there only where the button is.
   document.getElementById("startOptions").addEventListener("input", renderStartOptionsHint);
   document.getElementById("start-options-section").classList.toggle("hidden", !START_AVAILABLE);
@@ -1149,28 +872,28 @@ async function init() {
   showStartOptionsList(false);
   document.getElementById("start-options-help").addEventListener("click", toggleStartOptionsList);
   renderStartOptionsHint();
-  document.getElementById("start-server").addEventListener("click", startServerFromPopup);
-  document.getElementById("update-now").addEventListener("click", updateServerFromPopup);
-  document.getElementById("update-later").addEventListener("click", snoozeUpdateFromPopup);
-  document.getElementById("update-release").addEventListener("click", openReleasePage);
   browser.storage.onChanged.addListener(onStorageChanged);
   // The popup closes with a click outside it, and the document goes with it (see flushSave).
   window.addEventListener("pagehide", flushSave);
   document.addEventListener("visibilitychange", onVisibilityChange);
   renderModelHint();
-  // Anki is asked about its decks only for a viewer who uses the word colours (see refreshDecks).
+  renderTemplateHint();
+  // Anki is asked about the deck only for a viewer who uses the word colours (see refreshDecks).
   if (settings.cardStatus || settings.pitchAccent) refreshDecks();
   await resumeStart();
-  // A resumed start or update has already painted its badge; "Checking server" is for a popup that knows nothing.
-  checkServer(startFlow.state === "idle" && updateFlow.state === "idle");
+  if (sessionFlag(true)) startServerFromPopup(true);
+  // A resumed start has already painted its badge; "Checking JuraCore" is for a popup that knows nothing.
+  checkCore(startFlow.state === "idle");
   // The toolbar popup is in view for its whole life; the same page as the options page lives on
   // in a tab, and a status line nobody sees is not worth a request every two seconds, nor a deck
   // hint nobody sees a knock at Anki every thirty.
   setInterval(() => {
-    if (!document.hidden) checkServer(false);
-  }, HEALTH_REFRESH_MS);
+    if (document.hidden) return;
+    checkCore(false);
+    retryDecks(true);
+  }, STATUS_REFRESH_MS);
   setInterval(() => {
-    if (!document.hidden) retryDecks();
+    if (!document.hidden) retryDecks(false);
   }, DECKS_RETRY_MS);
 }
 
@@ -1179,8 +902,8 @@ async function init() {
 function onVisibilityChange() {
   if (document.hidden) flushSave();
   else {
-    checkServer(false);
-    retryDecks();
+    checkCore(false);
+    retryDecks(false);
   }
 }
 

@@ -1,1 +1,1 @@
-importScripts("browser-api.js", "settings.js", "start-options.js", "background.js");
+importScripts("browser-api.js", "settings.js", "start-options.js", "legacy-server.js", "background.js");

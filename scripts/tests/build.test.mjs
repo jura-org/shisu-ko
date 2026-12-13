@@ -44,10 +44,13 @@ test("build emits Firefox and Chrome packages from the same version", () => {
   const chrome = JSON.parse(readFileSync(join(dist, "chrome/manifest.json")));
   assert.equal(firefox.version, chrome.version);
   assert.ok(firefox.browser_specific_settings.gecko);
-  assert.deepEqual(firefox.background.scripts, ["browser-api.js", "settings.js", "start-options.js", "background.js"]);
+  assert.deepEqual(firefox.background.scripts, ["browser-api.js", "settings.js", "start-options.js", "legacy-server.js", "background.js"]);
   assert.equal(chrome.background.service_worker, "service-worker.js");
   assert.equal(chrome.minimum_chrome_version, "120");
   assert.equal(chrome.browser_specific_settings, undefined);
+  // Firefox states its pages' policy to drop upgrade-insecure-requests; Chrome keeps its default.
+  assert.equal(firefox.content_security_policy.extension_pages, "script-src 'self'");
+  assert.equal(chrome.content_security_policy, undefined);
   // Chrome refuses more than four suggested shortcuts; Firefox takes every one the source names.
   const keyed = (manifest) => Object.entries(manifest.commands).filter(([, cmd]) => cmd.suggested_key).map(([name]) => name);
   assert.deepEqual(Object.keys(chrome.commands), Object.keys(firefox.commands), "every command is there");
@@ -55,13 +58,14 @@ test("build emits Firefox and Chrome packages from the same version", () => {
   assert.deepEqual(keyed(chrome), Object.keys(firefox.commands).slice(0, 4));
   assert.ok(Object.keys(firefox.commands).length > 4, "the limit is exercised");
   for (const name of keyed(chrome)) assert.deepEqual(chrome.commands[name], firefox.commands[name]);
+  // The extension and the old server it still serves are released together (bridge: goes with server/).
   const server = readFileSync(join(root, "server/server.py"), "utf8");
   assert.equal(server.match(/^VERSION = "([^"]+)"/m)?.[1], firefox.version);
   assert.equal(chrome.icons["128"], "icons/icon-128.png");
-  for (const path of ["background.js", "browser-api.js", "content.js", "words.js", "settings.js", "start-options.js", "popup.html", "icons/icon.svg"]) {
+  for (const path of ["background.js", "start-options.js", "legacy-server.js", "legacy-popup.js", "browser-api.js", "content.js", "words.js", "settings.js", "popup.html", "icons/icon.svg"]) {
     assert.deepEqual(readFileSync(join(dist, "firefox", path)), readFileSync(join(dist, "chrome", path)), path);
   }
-  assert.equal(readFileSync(join(dist, "chrome/service-worker.js"), "utf8"), "importScripts(\"browser-api.js\", \"settings.js\", \"start-options.js\", \"background.js\");\n");
+  assert.equal(readFileSync(join(dist, "chrome/service-worker.js"), "utf8"), "importScripts(\"browser-api.js\", \"settings.js\", \"start-options.js\", \"legacy-server.js\", \"background.js\");\n");
   });
 });
 
@@ -97,7 +101,10 @@ test("the Chrome package is one the Chrome Web Store takes at upload", async () 
 // review ("alarms" held 0.21.0 there), so this list must equal the published one and must not
 // change either way without the owner's decision. Each permission kept needs a real use, since
 // reviewers flag unused ones: `downloads` is the no-Anki fallback (saveMine() in background.js),
-// `notifications` the update notification. Never a side effect of a feature.
+// `notifications` the notice that JuraCore waits for the viewer to allow Shisu-ko, and, while the
+// old server answers, its update notification and the one notice that Shisu-ko moved to
+// JuraCore. Never a side effect of a feature. The loopback hosts carry no port, so they match JuraCore's 8780 (and any
+// port the viewer gives it) as they matched the old server's 8790.
 const ALLOWED_PERMISSIONS = Object.freeze({
   permissions: ["storage", "downloads", "tabs", "notifications"],
   optional_permissions: ["nativeMessaging"],

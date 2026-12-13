@@ -5,13 +5,12 @@
 Live Japanese subtitles for YouTube in Firefox and Chrome: transcribed locally,
 readable with [Yomitan](https://yomitan.wiki/).
 
+> [!NOTE]
+> **Shisu-ko 0.31.0 works with JuraCore on x86-64 Windows and Linux.** JuraCore transcribes the audio on your computer. The extension and phone portal show the subtitles. Existing Shisu-ko server installations still work. [Set up JuraCore for Shisu-ko](docs/juracore.md).
+
 ![Shisu-ko on a YouTube video: hovering a subtitle pauses the video, Yomitan looks up シルバーウィーク, adding the card makes Shisu-ko attach the frame and the sentence audio, and Anki shows the finished card](docs/demo.gif)
 
 [with sound](docs/demo.mp4).
-
-Shisu-ko works as a pair of applications. For one there is a server that transcribes audio via an
-ASR model of the user's choosing; additionally there is the Firefox or Chrome addon that allows the
-server to send the transcriptions to the local browser and display them.
 
 **[Install](#install)** · [Using it](#using-shisu-ko) ·
 [Sentence mining](docs/guide.md#sentence-mining) · [Word colours](#word-colours) ·
@@ -20,7 +19,8 @@ server to send the transcriptions to the local browser and display them.
 
 ## Requirements
 
-Setup asks which model to download. Pick the one that fits your computer:
+For JuraCore on x86-64 Windows or Linux, see the [JuraCore requirements](docs/juracore.md#1-install-juracore).
+The Shisu-ko server setup asks which model to download:
 
 | Your computer | Model | Download | Notes |
 |---|---|---|---|
@@ -37,7 +37,7 @@ models that run on an NVIDIA graphics card or on the CPU.
 You also need:
 
 - Firefox 140 or newer, or Chrome 120 or newer.
-- Windows, Linux or macOS with Python 3.11 or newer, and Deno 2.3+ or Node.js 22+ (yt-dlp needs one
+- The Shisu-ko server needs Python 3.11 or newer, and Deno 2.3+ or Node.js 22+ (yt-dlp needs one
   of them for YouTube). Nix (on x86-64 Linux) and Docker work too.
 - Optional: [Yomitan](https://yomitan.wiki/) to look words up, and [Anki](https://apps.ankiweb.net/)
   with the [AnkiConnect](https://ankiweb.net/shared/info/2055492159) add-on for mining.
@@ -48,7 +48,16 @@ You also need:
 > [!NOTE]
 > Only want subtitles? Steps 1 and 2 are all you need. Yomitan and Anki are optional.
 
-### 1. Start the server
+### 1. Start the backend
+
+**Windows and Linux (x86-64):** [Check for the JuraCore installer](docs/juracore.md). After starting
+JuraCore, open the extension popup and approve the request in JuraCore's tray, settings or
+terminal. The popup changes from **Waiting for access** to **JuraCore online**.
+
+**macOS, ARM and anyone without the JuraCore installer:** Use the Shisu-ko server where it runs.
+The extension keeps working with it.
+
+#### Shisu-ko server
 
 First install [Python](https://www.python.org/downloads/) 3.11 or newer, and
 [Deno](https://deno.com/) 2.3 or newer or [Node.js](https://nodejs.org/) 22 or newer. On Windows, tick
@@ -107,6 +116,10 @@ the line's audio and a picture of the video. See [Sentence mining](docs/guide.md
   server is off, the popup shows a **Start server** button. It starts the server with the options
   in the popup's **Start server options** field, none by default; the **?** beside the field
   lists every option it takes, and [the server options](docs/server.md#server-options) say more.
+- **The Start JuraCore button.** JuraCore's installer registers the `juracore` native host.
+  On Linux it starts the user service when installed, or runs `juracore serve`. On Windows it
+  starts the tray. You can also open JuraCore from the Start menu. If the host is unregistered, Shisu-ko tries the
+  old `shisuko` launcher.
 - **Stopping.** Close the server's window, or press Ctrl+C in it. On Linux and macOS, a server the
   button started has no window.
 
@@ -132,7 +145,8 @@ card.
 
 ### Changing the model
 
-Open **Transcription model** in the popup and type a name into **Model**.
+Open **Transcription model** in the popup and pick a model. The Shisu-ko server also accepts
+a model name typed into **Model**.
 
 More about models, Apple Silicon and the server's options: [server.md](docs/server.md). Every
 popup setting is explained in [the guide](docs/guide.md#settings).
@@ -150,10 +164,12 @@ The full rules: [Word colours](docs/guide.md#word-colours).
 
 ## Updating
 
-Shisu-ko mostly keeps itself up to date. On every restart the server pulls the newest version.
+The Shisu-ko launch scripts check for updates on restart. See
+[Updating](docs/install.md#updating) for Docker, Nix and manual installs.
 
 ## Documentation
 
+- [JuraCore installation and migration](docs/juracore.md)
 - [Installing, updating and removing Shisu-ko](docs/install.md)
 - [Using Shisu-ko](docs/guide.md): every setting, sentence mining and the word colours in full,
   live streams and the limitations

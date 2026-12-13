@@ -1,18 +1,18 @@
 Not every release reaches this listing; https://github.com/Multysquid/shisu-ko/releases has them all, with full notes. What changed since 0.7.0:
 
+- 0.31.0: JuraCore on Windows and Linux x86-64, with card templates and missing-field reports. The Shisu-ko server updates yt-dlp and can retry audio without expired cookies.
 - 0.30.0: subtitles on YouTube's November players again (yt-dlp 2026.11.23, Python 3.11+). A mined card can take the lines either side, and its picture survives a refused stream; the subtitle can stay put when the controls hide; the grip and mining buttons can be hidden.
 - 0.29.1: later updates keep run.sh executable; the popup says how to update in Docker or Nix.
-- 0.29.0: Start server options in the popup, listed by a (?); a server that is not yours (an old copy, Docker) shows as "Other server". In Firefox, word colours find a verb fused to the next word (腐った肉).
+- 0.29.0: the popup lists startup options and flags other servers. Firefox finds verbs joined to the next word.
 - 0.28.0: the server holds its model only while a video needs it.
-- 0.27.1, 0.27.2: kotoba-whisper and Kitsune models run again; vertical subtitles stand digits, ? and ! upright.
-- 0.27.0: the phone portal keeps your watch history: a finished video leaves Up next for Watched.
+- 0.27.0 to 0.27.2: portal watch history, upright digits in vertical subtitles, and fixes for kotoba-whisper and Kitsune.
 - 0.26.1: on an NVIDIA GPU the server transcribes 3 minutes ahead, not 15.
 - 0.26.0: the phone portal gets landscape mode, double tap to skip lines, swipe actions and your YouTube history.
 - 0.25.0: a Yomitan card gets its line's audio and picture in about a second.
-- 0.24.0: the server, not the extension, looks for a newer release once a day; without Anki, a mine saves to Downloads again.
+- 0.24.0: the server checks daily for updates; without Anki, a mine saves to Downloads again.
 - 0.21.1 to 0.23.0: the server syncs Anki after mining, fills a Yomitan card's audio and picture and reads your deck for word colours.
 - 0.21.0: a Japanese video with its creator's subtitles shows their text, timed by Whisper.
-- 0.19.1, 0.19.2: subtitles for speech the voice detector misses; no boxes with a hex code.
+- 0.19.1, 0.19.2: subtitles for speech the voice detector misses.
 - 0.19.0: a phone portal: subtitles, lookups, mining on a phone.
 - 0.18.0: drag the subtitle above or below the video, or beside it in vertical text.
 - 0.17.0: an Apple Silicon Mac transcribes on its own GPU; a video in another language is skipped before it downloads.

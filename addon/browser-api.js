@@ -38,13 +38,12 @@
   const browser = Object.create(chromeApi);
   browser.runtime = Object.create(chromeApi.runtime);
   browser.runtime.sendMessage = promiseMethod(chromeApi.runtime, "sendMessage");
+  if (chromeApi.runtime.getPlatformInfo) browser.runtime.getPlatformInfo = promiseMethod(chromeApi.runtime, "getPlatformInfo");
   browser.runtime.onMessage = { addListener: (fn) => chromeApi.runtime.onMessage.addListener(bridge(fn)) };
-  // Only where Chrome offers it: the background, once the optional nativeMessaging permission is
-  // granted. Looked up on chrome.runtime at each use, never copied at load: the popup grants the
-  // permission while the service worker runs, and the method appears only then, possibly on a
-  // chrome.runtime rebuilt for it that neither a copy nor the prototype above would see; the
-  // Start button would read "permission missing" until the worker restarted. background.js
-  // treats a missing method as the permission not granted.
+  // Only where Chrome offers it: a page or a worker started after the optional nativeMessaging
+  // permission was granted. A context running at the grant never gets it (Chromium 156,
+  // measured), so it is looked up at each use, never copied at load: a missing method is either
+  // no grant or a context from before it, which background.js tells apart (relayNative()).
   Object.defineProperty(browser.runtime, "sendNativeMessage", {
     configurable: true,
     enumerable: true,

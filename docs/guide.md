@@ -56,7 +56,11 @@ beside it) pauses the same way, and leaving it for the page around it resumes th
 
 ## Sentence mining
 
-The server mines, not the extension. A card gets two things for its line: an MP3 clip of that
+JuraCore and the Shisu-ko server do the mining. With JuraCore, set a card template in the popup
+to create a card with Alt+Shift+M. Leave the template blank to fill the newest card.
+[JuraCore setup](juracore.md)
+
+The steps below describe the Shisu-ko server. A card gets two things for its line: an MP3 clip of that
 line's audio, cut from the original track with a little padding on both sides, and a picture of
 the video a moment into the line. The clip covers exactly the seconds of that one subtitle,
 unless you turn on **Include neighbouring subtitles in a mined card** in **Anki, clips and
@@ -387,9 +391,10 @@ With the experimental AMD engine on Windows the swap is a restart of the server 
 The last drawer, **Anki, clips and server**, holds the image, audio, sentence, word and pitch
 accent field names (the last one
 empty means the first field named pitch or accent that holds a readable value), the audio
-padding around the sentence, **Include neighbouring subtitles in a mined card** (off unless you
-turn it on), the clip format (MP3 or WAV), the Shisu-ko server URL (default
-`http://127.0.0.1:8790`) and the result of the server's last update check.
+padding around the sentence and the clip format (MP3 or WAV). With JuraCore it shows the
+JuraCore URL (default `http://127.0.0.1:8780`). With the Shisu-ko server it also offers
+**Include neighbouring subtitles in a mined card**, the server URL (default
+`http://127.0.0.1:8790`) and the server's last update check.
 
 ## Limitations
 
